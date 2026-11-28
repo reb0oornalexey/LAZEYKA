@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { emitServiceStatusChanged } from '../utils/status-bus'
 import { writeFileAtomic } from '../utils/atomic-write'
 import path from 'node:path'
@@ -3592,18 +3592,23 @@ export function buildSingBoxOutbound(node: IncyNode, settings: IncySettings): an
  * Кешируется по пути к файлу: ядро в пределах сессии не меняется, а спавнить
  * процесс на каждое подключение незачем.
  */
-const coreVersionCache = new Map<string, string>()
+const coreVersionCache = new Map<string, { mtimeMs: number; size: number; version: string }>()
 
 function readSingBoxVersion(bin: string): Promise<string> {
+  const file = statSync(bin, { throwIfNoEntry: false })
   const cached = coreVersionCache.get(bin)
-  if (cached) return Promise.resolve(cached)
+  if (file && cached?.mtimeMs === file.mtimeMs && cached.size === file.size) {
+    return Promise.resolve(cached.version)
+  }
   return new Promise((resolve) => {
     let out = ''
     let settled = false
     const finish = (v: string): void => {
       if (settled) return
       settled = true
-      coreVersionCache.set(bin, v)
+      if (file && v !== 'неизвестна') {
+        coreVersionCache.set(bin, { mtimeMs: file.mtimeMs, size: file.size, version: v })
+      }
       resolve(v)
     }
     try {

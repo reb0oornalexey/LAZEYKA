@@ -5,7 +5,9 @@ import { BrowserWindow } from 'electron'
 import { dataDir, zapretBundleDir } from '../utils/dirs'
 import {
   ensureWinDivertReady,
+  clearOwnWinwsForProbe,
   getZapretStatus,
+  getWindowsZapretEngine,
   isWinwsRunning,
   killWinws,
   listStrategies,
@@ -77,7 +79,7 @@ interface TestProgress {
 }
 
 let runningPromise: Promise<StrategyTestReport> | null = null
-let cachedReport: StrategyTestReport | null = null
+let cachedReport: { path: string; report: StrategyTestReport } | null = null
 let stopRequested = false
 
 /** Остановить тест после текущей стратегии (результаты сохраняются). */
@@ -101,18 +103,18 @@ export function clearStrategyTestResults(): void {
 }
 
 function resultsPath(): string {
-  return path.join(dataDir(), RESULTS_FILENAME)
+  return path.join(dataDir(), getWindowsZapretEngine() === 'winws2.exe' ? 'zapret2-test-results.json' : RESULTS_FILENAME)
 }
 
 export function getStrategyTestResults(): StrategyTestReport | null {
-  if (cachedReport) return cachedReport
+  const p = resultsPath()
+  if (cachedReport?.path === p) return cachedReport.report
   try {
-    const p = resultsPath()
     if (!existsSync(p)) return null
     const raw = readFileSync(p, 'utf8')
     const parsed = JSON.parse(raw) as StrategyTestReport
     if (parsed && typeof parsed.ranAt === 'number' && parsed.results) {
-      cachedReport = parsed
+      cachedReport = { path: p, report: parsed }
       return parsed
     }
     return null
@@ -123,8 +125,9 @@ export function getStrategyTestResults(): StrategyTestReport | null {
 
 function saveReport(report: StrategyTestReport): void {
   try {
-    writeFileSync(resultsPath(), JSON.stringify(report, null, 2), 'utf8')
-    cachedReport = report
+    const p = resultsPath()
+    writeFileSync(p, JSON.stringify(report, null, 2), 'utf8')
+    cachedReport = { path: p, report }
   } catch (e) {
     console.warn('[zapret-tester] save report failed:', e)
   }
@@ -365,7 +368,10 @@ export function runStrategyTests(opts: StrategyTestOptions = {}): Promise<Strate
       await withZapretLock(async () => {
         const originalLinux = IS_LINUX ? await linuxZapretSystemState() : null
         try {
-          await killWinws()
+          if (!IS_MAC && !IS_LINUX) {
+            const conflict = await clearOwnWinwsForProbe()
+            if (conflict) throw new Error(conflict)
+          }
           await sleep(300)
 
           for (let i = 0; i < strategies.length; i++) {
@@ -422,15 +428,15 @@ export function runStrategyTests(opts: StrategyTestOptions = {}): Promise<Strate
     }
 
     if (IS_LINUX && testError) throw testError
-    if (IS_LINUX && stopRequested) stopped = true
-    if (IS_LINUX && opts.autoSelect && !single && !stopped && bestStrategy) {
+    if (stopRequested) stopped = true
+    if ((IS_LINUX || getWindowsZapretEngine() === 'winws2.exe') && opts.autoSelect && !single && !testError && !stopped && bestStrategy) {
       const selected = cfg?.zapret?.activeStrategy
       if (selected && results[selected]?.score === bestScore) bestStrategy = selected
       if (selected !== bestStrategy) {
         const latest = await getAppConfig()
         if (latest.zapret?.activeStrategy === selected && latest.zapret) {
           await patchAppConfig({ zapret: { ...latest.zapret, activeStrategy: bestStrategy } })
-          if (wasRunning) {
+          if (wasRunning && IS_LINUX) {
             try {
               await startZapret()
             } catch (error) {

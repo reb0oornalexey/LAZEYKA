@@ -137,6 +137,7 @@ export const tgwsCheckWorkers = (): Promise<TgwsWorkerCheck[]> => invoke('tgws:c
 
 export type UpdatableComponent = 'zapret' | 'tgws'
 export interface ComponentReleaseNote {
+  prerelease?: boolean
   tag: string
   version: string
   title: string
@@ -157,6 +158,7 @@ export const componentReleaseHistory = (
 
 // ---- Zapret -----------------------------------------------------------------
 export const zapretStatus = (): Promise<CoreStatus> => invoke('zapret:status')
+export const zapretEngine = (): Promise<'winws.exe' | 'winws2.exe' | undefined> => invoke('zapret:engine')
 export const zapretListStrategies = (): Promise<{ file: string; title: string; description: string }[]> =>
   invoke('zapret:listStrategies')
 export const zapretStart = (): Promise<void> => invoke('zapret:start')

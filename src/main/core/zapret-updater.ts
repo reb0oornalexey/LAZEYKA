@@ -7,6 +7,7 @@ import { loadUpdateCache, saveUpdateCache } from '../utils/update-cache'
 import { fetchLatestGithubRelease, type GhRelease } from '../utils/github-release'
 import { checkMacUpdate, installMacUpdate } from './zapret-mac-updater'
 import { linuxZapretVersion } from './zapret-linux'
+import { updateFetch } from './update-route'
 
 const REPO = 'Flowseal/zapret-discord-youtube'
 const REQUEST_HEADERS: Record<string, string> = {
@@ -35,6 +36,9 @@ export interface ZapretUpdateInfo {
 // correctly (would fail with plain string compare). Non-numeric segments
 // fall back to lexical compare so things like "1.7.7-beta" sort sanely.
 function compareVersion(a: string, b: string): number {
+  const baseA = a.replace(/^v/i, '').split(/[-+]/, 1)[0]
+  const baseB = b.replace(/^v/i, '').split(/[-+]/, 1)[0]
+  if (baseA === baseB && a.includes('-') !== b.includes('-')) return a.includes('-') ? -1 : 1
   const norm = (v: string): (number | string)[] =>
     v
       .replace(/^v/i, '')
@@ -150,12 +154,7 @@ export async function checkZapretUpdate(force = false): Promise<ZapretUpdateInfo
   const tag = release.tag_name || (latest ? `v${latest}` : '')
   const cleanTag = latest || tag.replace(/^v/i, '')
 
-  const assets = release.assets ?? []
-  // Prefer the canonical "zapret-discord-youtube-*.zip" asset, fall back
-  // to any .zip if the maintainer renamed it.
-  const zipAsset =
-    assets.find((a) => /^zapret-discord-youtube.*\.zip$/i.test(a.name)) ??
-    assets.find((a) => /\.zip$/i.test(a.name))
+  const zipAsset = releaseZip(release)
 
   const assetDownloadUrl =
     zipAsset?.browser_download_url ??
@@ -190,7 +189,7 @@ export function parseOfficialZapretAssetUrl(url: string | undefined): { tag: str
   } catch {
     return null
   }
-  if (u.protocol !== 'https:' || u.hostname !== 'github.com' || u.search || u.hash) return null
+  if (u.protocol !== 'https:' || u.host !== 'github.com' || u.username || u.password || u.search || u.hash) return null
   const m = /^\/([^/]+)\/([^/]+)\/releases\/download\/([^/]+)\/([^/]+\.zip)$/i.exec(u.pathname)
   if (!m || `${m[1]}/${m[2]}`.toLowerCase() !== REPO.toLowerCase()) return null
   let tag: string
@@ -205,19 +204,50 @@ export function parseOfficialZapretAssetUrl(url: string | undefined): { tag: str
   return { tag, name }
 }
 
-/** Сумма ассета из API релиза по тегу (если в кэше её нет: проверка шла через запасной путь без API). */
-async function digestForTag(tag: string, assetName: string): Promise<string | null> {
-  try {
-    const res = await fetch(`https://api.github.com/repos/${REPO}/releases/tags/${encodeURIComponent(tag)}`, {
-      headers: REQUEST_HEADERS,
-      signal: AbortSignal.timeout(15_000)
-    })
-    if (!res.ok) return null
-    const rel = (await res.json()) as GhRelease
-    return normalizeSha256(rel.assets?.find((a) => a.name === assetName)?.digest)
-  } catch {
-    return null
+function releaseZip(release: GhRelease) {
+  const assets = release.assets ?? []
+  return assets.find((a) => /^zapret-discord-youtube.*\.zip$/i.test(a.name)) ?? assets.find((a) => /\.zip$/i.test(a.name))
+}
+
+async function releaseForTag(tag: string, allowPrerelease = false): Promise<GhRelease> {
+  const response = await updateFetch(`https://api.github.com/repos/${REPO}/releases/tags/${encodeURIComponent(tag)}`, {
+    headers: REQUEST_HEADERS,
+    signal: AbortSignal.timeout(15_000)
+  })
+  if (!response.ok) throw new Error(`Не удалось получить релиз Zapret ${tag} (HTTP ${response.status})`)
+  const release = (await response.json()) as GhRelease
+  if (release.tag_name !== tag || release.draft || (release.prerelease && !allowPrerelease)) {
+    throw new Error(`Недоступен релиз Zapret ${tag}`)
   }
+  return release
+}
+
+async function resolveInstallAsset(requestedUrl: string, expectedVersion?: string) {
+  const selection = parseOfficialZapretAssetUrl(requestedUrl)
+  if (requestedUrl && !selection) throw new Error('Некорректная ссылка на релиз Zapret')
+  if (selection && expectedVersion && selection.tag.replace(/^v/i, '') !== expectedVersion.replace(/^v/i, '')) {
+    throw new Error('Выбранная версия Zapret не совпадает с тегом ссылки')
+  }
+  hydrateCacheFromDisk()
+  const info = selection ? cache?.data : await checkZapretUpdate(false)
+  const trusted = parseOfficialZapretAssetUrl(info?.assetUrl)
+  if (info?.assetUrl && trusted && (!selection || trusted.tag === selection.tag)) {
+    const version = trusted.tag.replace(/^v/i, '')
+    if (expectedVersion && expectedVersion.replace(/^v/i, '') !== version) throw new Error('Версия релиза Zapret изменилась')
+    let digest = normalizeSha256(info.assetDigest)
+    if (!digest) {
+      const release = await releaseForTag(trusted.tag).catch(() => undefined)
+      digest = normalizeSha256(release?.assets?.find((a) => a.name === trusted.name)?.digest)
+    }
+    return { url: info.assetUrl, version, digest }
+  }
+  if (!selection) throw new Error('Не удалось получить ссылку на архив Zapret')
+  const release = await releaseForTag(selection.tag, true)
+  const zip = releaseZip(release)
+  if (!zip || parseOfficialZapretAssetUrl(zip.browser_download_url)?.tag !== selection.tag) {
+    throw new Error(`В релизе Zapret ${selection.tag} не найден официальный ZIP-архив`)
+  }
+  return { url: zip.browser_download_url, version: selection.tag.replace(/^v/i, ''), digest: normalizeSha256(zip.digest) }
 }
 
 /**
@@ -233,18 +263,7 @@ export async function installZapretUpdate(
   if (process.platform === 'linux') throw new Error('Zapret обновляется вместе с пакетом LAZEYKA для Linux.')
   if (process.platform === 'darwin') return installMacUpdate(requestedUrl, expectedVersion)
 
-  let info = await checkZapretUpdate(false)
-  let asset = parseOfficialZapretAssetUrl(info.assetUrl)
-  if (!asset) {
-    info = await checkZapretUpdate(true)
-    asset = parseOfficialZapretAssetUrl(info.assetUrl)
-  }
-  if (!asset || !info.assetUrl) throw new Error('Не удалось получить ссылку на архив Zapret из релизов GitHub')
-  const assetUrl = info.assetUrl
-  if (requestedUrl && requestedUrl !== assetUrl) {
-    appLog('warn', 'zapret-updater: ссылка из окна не совпала с ответом GitHub — используется ссылка из ответа GitHub')
-  }
-  const digest = normalizeSha256(info.assetDigest) ?? (await digestForTag(asset.tag, asset.name))
+  const { url: assetUrl, version, digest } = await resolveInstallAsset(requestedUrl, expectedVersion)
   if (!digest) appLog('warn', 'zapret-updater: GitHub не отдал SHA-256 архива — зеркало для этой установки отключено')
 
   let buf: Buffer
@@ -260,25 +279,13 @@ export async function installZapretUpdate(
   } catch (e) {
     throw new Error(`Не удалось скачать архив: ${e instanceof Error ? e.message : String(e)}`)
   }
-  expectedVersion = info.latest ?? asset.tag.replace(/^v/i, '')
-
-  const result = await installZapretBundle(new Uint8Array(buf))
-
-  const finalVersion =
-    result.installedVersion ?? expectedVersion ?? undefined
-  const cfg = await getAppConfig()
-  const next: ZapretConfig = {
-    ...(cfg.zapret as ZapretConfig),
-    installedVersion: finalVersion ?? cfg.zapret?.installedVersion,
-    dismissedUpdateTag: undefined
-  }
-  await patchAppConfig({ zapret: next })
+  const result = await installZapretBundle(new Uint8Array(buf), version)
 
   // Invalidate cache so a follow-up check reflects "up to date".
   cache = null
   // Surface the persisted version in the result so the renderer can reflect
   // the new state without an extra round-trip.
-  return { strategies: result.strategies, installedVersion: finalVersion }
+  return result
 }
 
 export async function dismissZapretUpdate(tag: string): Promise<void> {

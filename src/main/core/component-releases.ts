@@ -23,6 +23,7 @@ export interface ComponentReleaseNote {
   url?: string
   /** Архив, который ставит установщик компонента (для «Установить эту версию»). */
   assetUrl?: string
+  prerelease?: boolean
   installed: boolean
 }
 
@@ -45,16 +46,6 @@ function assetUrlFor(component: UpdatableComponent, tag: string, version: string
     zip?.browser_download_url ??
     `https://github.com/${REPOS.zapret}/releases/download/${tag}/zapret-discord-youtube-${version}.zip`
   )
-}
-
-function cmp(a: string, b: string): number {
-  const pa = a.replace(/^v/i, '').split(/[.\-+]/).map((x) => parseInt(x, 10) || 0)
-  const pb = b.replace(/^v/i, '').split(/[.\-+]/).map((x) => parseInt(x, 10) || 0)
-  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
-    const d = (pa[i] ?? 0) - (pb[i] ?? 0)
-    if (d !== 0) return d
-  }
-  return 0
 }
 
 async function installedOf(component: UpdatableComponent): Promise<string | undefined> {
@@ -83,7 +74,7 @@ export async function getComponentReleaseHistory(
     try {
       const raw = await fetchGithubReleases(repo, page, perPage)
       list = raw
-        .filter((r) => !r.draft && !r.prerelease && r.tag_name)
+        .filter((r) => !r.draft && r.tag_name && (!r.prerelease || (component === 'zapret' && process.platform === 'win32')))
         .map((r) => {
           const tag = String(r.tag_name).trim()
           const version = tag.replace(/^v/i, '')
@@ -91,6 +82,7 @@ export async function getComponentReleaseHistory(
             tag,
             version,
             title: r.name?.trim() || tag,
+            prerelease: r.prerelease,
             body: (r.body ?? '').replace(/\r\n/g, '\n').trim(),
             publishedAt: r.published_at,
             url: r.html_url,
@@ -104,5 +96,5 @@ export async function getComponentReleaseHistory(
       else throw new Error(`Не удалось загрузить список изменений: ${e instanceof Error ? e.message : String(e)}`)
     }
   }
-  return list.map((n) => ({ ...n, installed: !!installed && cmp(n.version, installed) === 0 }))
+  return list.map((n) => ({ ...n, installed: n.version === installed?.replace(/^v/i, '') }))
 }

@@ -6,14 +6,15 @@
  * пользователю вместо молчаливого ожидания в очереди.)
  */
 
-export type ZapretBusyKind = 'test' | 'autopick' | 'check'
+export type ZapretBusyKind = 'test' | 'autopick' | 'check' | 'install'
 
 let busy: ZapretBusyKind | null = null
 
 const TEXT: Record<ZapretBusyKind, string> = {
   test: 'Идёт проверка всех стратегий — дождитесь окончания или остановите её',
   autopick: 'Идёт автоподбор стратегии — дождитесь окончания или остановите его',
-  check: 'Идёт проверка стратегии из конструктора — дождитесь окончания'
+  check: 'Идёт проверка стратегии из конструктора — дождитесь окончания',
+  install: 'Устанавливается сборка Zapret — дождитесь окончания'
 }
 
 export function zapretBusy(): ZapretBusyKind | null {

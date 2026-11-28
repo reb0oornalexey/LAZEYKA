@@ -146,21 +146,20 @@ export interface WinwsClassified {
 }
 
 /**
- * «Свой» winws — тот, что лежит в нашей папке, либо файла по его пути уже нет (остаток удалённой установки).
+ * «Свой» winws — тот, что запущен из нашей папки сборки.
  * «Чужой» — живой процесс из другой существующей папки (другая копия LAZEYKA, отдельный Zapret).
  * Путь неизвестен — отдельная группа «unknown» (раньше такие считались своими и убивались).
  */
 export function classifyWinws(
   procs: WinwsProc[],
-  ownExe: string,
-  fileExists: (p: string) => boolean
+  ownExecutables: readonly string[]
 ): WinwsClassified {
   const own: WinwsProc[] = []
   const foreign: WinwsProc[] = []
   const unknown: WinwsProc[] = []
   for (const p of procs) {
     if (!p.path) unknown.push(p)
-    else if (samePath(p.path, ownExe) || !fileExists(p.path)) own.push(p)
+    else if (ownExecutables.some((exe) => samePath(p.path, exe))) own.push(p)
     else foreign.push(p)
   }
   return { own, foreign, unknown }

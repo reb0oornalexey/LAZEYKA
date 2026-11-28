@@ -7,6 +7,8 @@ import { useZapretTestStore } from '@renderer/store/zapret-test-store'
 import { attachZapretLab, useZapretLab, type ZapretTab } from '@renderer/store/zapret-lab-store'
 import {
   zapretListStrategies,
+  zapretEngine,
+  zapretGetStrategyTestResults,
   zapretStart,
   zapretStop,
   zapretRestart,
@@ -81,6 +83,8 @@ const Zapret: React.FC = () => {
   const refreshCustom = useZapretLab((s) => s.refreshCustom)
   const picking = isAutopickRunning(autopick)
   // На macOS конструктора нет — запомненная вкладка «Конструктор» открывает каталог.
+  const [engine, setEngine] = useState<'winws.exe' | 'winws2.exe'>()
+  const isZapret2 = engine === 'winws2.exe'
   const tab: ZapretTab =
     isMac && tabState === 'builder' ? 'strategies' : tabState
   const [focusSignal, setFocusSignal] = useState(0)
@@ -116,6 +120,7 @@ const Zapret: React.FC = () => {
 
   const refreshStrategies = (): void => {
     zapretListStrategies().then(setStrategies).catch(() => setStrategies([]))
+    if (hasWindowsBuilder) void zapretEngine().then(setEngine).catch(() => undefined)
   }
 
   // Своя стратегия сохранена/удалена — список файлов обновляется.
@@ -196,6 +201,8 @@ const Zapret: React.FC = () => {
         style: POWER_ON_BANNER_STYLE
       })
       refreshStrategies()
+      const report = await zapretGetStrategyTestResults().catch(() => null)
+      useZapretTestStore.getState().set({ report, progress: null })
       void refreshCustom()
       if (zapret && active) {
         const fresh = await zapretListStrategies().catch(() => [])
@@ -250,7 +257,7 @@ const Zapret: React.FC = () => {
   }
 
   const startAutopick = (): void => {
-    if (isLinux) {
+    if (isLinux || isZapret2) {
       setTab('strategies')
       startTest(false, undefined, true)
       return
@@ -383,7 +390,7 @@ const Zapret: React.FC = () => {
           labBusy={labBusy}
           busyReason={busyReason}
           picking={picking || catalogAutopickRunning}
-          catalogAutopick={isLinux}
+          catalogAutopick={isLinux || isZapret2}
           testRunning={isTestRunning}
           checking={checking}
           version={version}
@@ -428,7 +435,9 @@ const Zapret: React.FC = () => {
           />
         )}
 
-        {tab === 'builder' && hasWindowsBuilder && <ZapretBuilder disabled={isTestRunning || picking} disabledReason={busyReason} onSaved={refreshStrategies} />}
+        {tab === 'builder' && hasWindowsBuilder && (isZapret2 ? (
+          <p className="lz-onwall text-sm">Конструктор поддерживает Zapret 1. В Zapret 2 можно выбрать готовую стратегию или запустить автоподбор в каталоге.</p>
+        ) : <ZapretBuilder disabled={isTestRunning || picking} disabledReason={busyReason} onSaved={refreshStrategies} />)}
         {tab === 'builder' && isLinux &&
           <LinuxZapretBuilder strategies={strategies} disabled={cardsDisabled} onChanged={refreshStrategies} />}
 

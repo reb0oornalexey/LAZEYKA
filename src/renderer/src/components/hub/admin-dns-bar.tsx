@@ -9,7 +9,7 @@ import {
   adminDnsMarkRestore,
   adminDnsPlan,
   adminDnsPublishPlan,
-  adminDnsStageAddition,
+  adminDnsStageCustomAddition,
   adminDnsUnmark,
   type DnsAddrs,
   type DnsPlan
@@ -36,8 +36,7 @@ const Addrs: React.FC<{ a: DnsAddrs; other: DnsAddrs }> = ({ a, other }) => {
   )
 }
 
-const EMPTY: DnsPlan = { add: [], available: [], edits: [], remove: [], restore: [], removed: [] }
-const splitList = (value: string): string[] => value.split(/[\s,;]+/).filter(Boolean)
+const EMPTY: DnsPlan = { add: [], local: [], available: [], edits: [], remove: [], restore: [], removed: [] }
 
 const Check: React.FC<{ checked: boolean; onChange: (v: boolean) => void; children: React.ReactNode }> = ({ checked, onChange, children }) => (
   <label className="flex cursor-pointer items-center gap-2 text-sm font-semibold">
@@ -59,10 +58,11 @@ const Section: React.FC<{ title: string; children: React.ReactNode }> = ({ title
  * без неё ничего не показывает и в сеть не ходит. Правки берутся локальные, после
  * публикации они снимаются — теперь они в общем каталоге.
  */
-export function AdminDnsBar(): React.JSX.Element | null {
+export function AdminDnsBar({ onCreateCustom }: { onCreateCustom?: () => void }): React.JSX.Element | null {
   const st = useAuthorState()
   const [open, setOpen] = useState(false)
   const [adding, setAdding] = useState(false)
+  const [localId, setLocalId] = useState('')
   const [saving, setSaving] = useState(false)
   const [removeId, setRemoveId] = useState('')
   const [removeReason, setRemoveReason] = useState('')
@@ -122,21 +122,26 @@ export function AdminDnsBar(): React.JSX.Element | null {
     }
   }
 
-  const addDraft = async (event: React.FormEvent<HTMLFormElement>): Promise<void> => {
-    event.preventDefault()
-    if (saving) return
-    const form = new FormData(event.currentTarget)
-    const get = (key: string): string => String(form.get(key) ?? '').trim()
+  const startAdding = async (): Promise<void> => {
+    try {
+      const p = await adminDnsPlan()
+      setPlan(p)
+      setLocalId(p.local.length === 1 ? p.local[0].sourceId : '')
+      setAdding(true)
+    } catch (e) {
+      toast.error('Не удалось загрузить свои DNS', { description: msg(e) })
+    }
+  }
+
+  const local = plan.local.find((p) => p.sourceId === localId)
+  const addDraft = async (): Promise<void> => {
+    if (saving || !local) return
     setSaving(true)
     try {
-      const p = await adminDnsStageAddition({
-        id: get('id'), name: get('name'), description: get('description'),
-        ipv4: splitList(get('ipv4')), ipv6: splitList(get('ipv6')),
-        doh: get('doh'), dohOnly: form.has('dohOnly'), tags: splitList(get('tags')), site: get('site')
-      })
+      const p = await adminDnsStageCustomAddition(local.sourceId)
       setPlan(p)
       setAdding(false)
-      setPicked(allKeys(p))
+      setPicked(new Set(['a:' + local.id]))
       setOpen(true)
     } catch (e) {
       toast.error('Не удалось добавить DNS', { description: msg(e) })
@@ -181,8 +186,8 @@ export function AdminDnsBar(): React.JSX.Element | null {
           {plan.removed.length > 0 && ` Убрано у всех: ${plan.removed.length}.`}
         </div>
       </div>
-      <Button size="sm" variant="outline" onClick={() => setAdding(true)}>
-        <Plus /> Добавить DNS
+      <Button size="sm" variant="outline" onClick={() => void startAdding()}>
+        <Plus /> Добавить из своих DNS
       </Button>
       <Button size="sm" onClick={() => void start()}>
         <Send /> Управление каталогом
@@ -192,21 +197,24 @@ export function AdminDnsBar(): React.JSX.Element | null {
         open={adding}
         onClose={() => setAdding(false)}
         locked={saving}
-        title="Добавить DNS в общий каталог"
+        title="Добавить из своих DNS"
         icon={Globe}
-        footer={<Button type="submit" form="admin-dns-add" disabled={saving}>Сохранить черновик</Button>}
+        footer={plan.local.length > 0 && <Button onClick={() => void addDraft()} disabled={saving || !local}>Подготовить к публикации</Button>}
       >
-        <form id="admin-dns-add" className="grid gap-3 sm:grid-cols-2" onSubmit={(e) => void addDraft(e)}>
-          <label className="space-y-1 text-sm">Название<Input name="name" required maxLength={60} /></label>
-          <label className="space-y-1 text-sm">ID<Input name="id" required pattern="[a-z0-9][a-z0-9\-]{1,31}" placeholder="my-dns" /></label>
-          <label className="space-y-1 text-sm">IPv4<Input name="ipv4" required placeholder="1–2 публичных адреса" /></label>
-          <label className="space-y-1 text-sm">IPv6<Input name="ipv6" placeholder="До двух публичных адресов" /></label>
-          <label className="space-y-1 text-sm">DoH<Input name="doh" placeholder="https://…/dns-query" maxLength={200} /></label>
-          <label className="space-y-1 text-sm">Сайт<Input name="site" type="url" maxLength={200} /></label>
-          <label className="space-y-1 text-sm sm:col-span-2">Описание<Input name="description" maxLength={240} /></label>
-          <label className="space-y-1 text-sm">Метки<Input name="tags" placeholder="Через запятую" /></label>
-          <label className="flex items-center gap-2 text-sm"><input type="checkbox" name="dohOnly" /> Только DoH</label>
-        </form>
+        {plan.local.length > 0 ? (
+          <div className="space-y-3">
+            <select aria-label="Свой DNS для публикации" className="h-9 w-full rounded-md border border-input bg-background px-2 text-sm" value={localId} onChange={(e) => setLocalId(e.target.value)}>
+              <option value="">Выберите DNS</option>
+              {plan.local.map((p) => <option key={p.sourceId} value={p.sourceId}>{p.name} · {p.ipv4.join(', ')}</option>)}
+            </select>
+            {local && <div className="rounded-lg border border-border/60 p-3"><Addrs a={local} other={local} /></div>}
+          </div>
+        ) : (
+          <div className="space-y-3">
+            <p className="text-sm text-muted-foreground">Нет своих DNS для добавления. Если запись уже подготовлена, откройте «Управление каталогом».</p>
+            {onCreateCustom && <Button variant="outline" onClick={() => { setAdding(false); onCreateCustom() }}>Создать свой DNS</Button>}
+          </div>
+        )}
       </HubModal>
 
       <HubModal
@@ -249,7 +257,7 @@ export function AdminDnsBar(): React.JSX.Element | null {
             {plan.add.map((p) => (
               <div key={p.id} className="flex items-start justify-between gap-2 rounded-lg border border-border/60 p-3">
                 <div className="min-w-0">
-                  <Check checked={picked.has('a:' + p.id)} onChange={(v) => toggle('a:' + p.id, v)}>{p.name} ({p.id})</Check>
+                  <Check checked={picked.has('a:' + p.id)} onChange={(v) => toggle('a:' + p.id, v)}>{p.name}</Check>
                   <Addrs a={p} other={p} />
                 </div>
                 <Button size="sm" variant="ghost" disabled={busy || saving} onClick={() => void act(() => adminDnsUnmark(p.id), 'a:' + p.id, false)}>

@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, statSync } from 'fs'
 import { spawnSync } from 'child_process'
 import { app } from 'electron'
 import path from 'path'
+import { detectZapretEngine } from '../core/zapret-engine-kind'
 
 export const homeDir = app.getPath('home')
 
@@ -183,12 +184,13 @@ export function zapretBundleDir(): string {
   // macOS: «папка сборки» — это рабочая папка с lists/ (стратегии и движок лежат в службе).
   if (process.platform === 'darwin') return zapretMacDataRoot()
   const rt = zapretRuntimeDir()
-  if (existsSync(path.join(rt, 'general.bat')) && existsSync(path.join(rt, 'bin', binName('winws')))) return rt
+  if (detectZapretEngine(rt)) return rt
   return path.join(resourcesDir(), 'zapret')
 }
 
 export function zapretBinaryPath(): string {
-  return path.join(zapretBundleDir(), 'bin', binName('winws'))
+  const dir = zapretBundleDir()
+  return path.join(dir, 'bin', detectZapretEngine(dir) ?? binName('winws'))
 }
 
 export function incyRuntimeDir(): string {

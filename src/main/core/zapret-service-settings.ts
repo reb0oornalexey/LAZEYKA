@@ -9,6 +9,8 @@ import { isRunningAsAdmin } from '../utils/elevation'
 import { mergeLazeykaIpset } from './zapret-iplist'
 import { getAppConfig, patchAppConfig } from '../config'
 import { parseScQuery } from './zapret-logic'
+import { detectZapretEngine, strategyEngine } from './zapret-engine-kind'
+import { listStrategyFiles, validateStrategyName } from './zapret-strategy'
 import { decodeConsole } from '../utils/console-decode'
 import { macGetIpsetMode, macIpsetSnapshot, macMarkIpsetLoaded, macSetIpsetMode } from './zapret-mac'
 
@@ -475,10 +477,10 @@ function parseStrategyArgsForService(batPath: string, bundleDir: string): string
   for (let line of lines) {
     line = line.trim()
     if (!capture) {
-      if (line.includes('winws.exe')) {
+      if (strategyEngine(line)) {
         capture = true
         // Strip everything up to and including winws.exe" (with optional trailing quote)
-        rawArgs += line.replace(/^.*winws\.exe["'\s]*/i, '') + ' '
+        rawArgs += line.replace(/^.*winws2?\.exe["'\s]*/i, '') + ' '
       }
     } else {
       if (line.endsWith('^')) {
@@ -499,6 +501,7 @@ function parseStrategyArgsForService(batPath: string, bundleDir: string): string
     // Expand all known bat variables to absolute paths
     .replace(/%BIN%/gi, binDir + '\\')
     .replace(/%LISTS%/gi, listsDir + '\\')
+    .replace(/%LUA%/gi, path.join(bundleDir, 'lua') + '\\')
     .replace(/%BIN_PATH%/gi, binDir + '\\')
     .replace(/%LISTS_PATH%/gi, listsDir + '\\')
     .replace(/%~dp0bin\\/gi, binDir + '\\')
@@ -573,16 +576,36 @@ export async function getZapretWindowsServiceStatus(): Promise<ZapretServiceStat
 }
 
 export async function installZapretWindowsService(strategyFile?: string): Promise<ZapretServiceStatus> {
+  const { getZapretStatus, isWinwsRunning } = await import('./zapret')
+  const state = getZapretStatus().state
+  const current = await getZapretWindowsServiceStatus()
+  if (state === 'running' || state === 'starting' || (!current.running && await isWinwsRunning())) {
+    throw new Error('Перед установкой службы остановите запущенный Zapret.')
+  }
   const bundle = zapretBundleDir()
   const cfg = await getAppConfig()
-  const activeStrategy = strategyFile || cfg.zapret?.activeStrategy || 'general (ALT).bat'
+  const activeStrategy = validateStrategyName(strategyFile || cfg.zapret?.activeStrategy || 'general.bat', listStrategyFiles(bundle))
   const batPath = path.join(bundle, activeStrategy)
 
   if (!existsSync(batPath)) {
     throw new Error(`Файл стратегии ${activeStrategy} не найден в бандле Zapret`)
   }
 
-  const binPath = path.join(bundle, 'bin', 'winws.exe')
+  const engine = detectZapretEngine(bundle)
+  if (!engine) throw new Error('Ядро Zapret не найдено')
+  if (engine === 'winws2.exe') {
+    const lists = path.join(bundle, 'lists')
+    mkdirSync(lists, { recursive: true })
+    for (const [file, contents] of [
+      ['list-general-user.txt', 'domain.example.abc\r\n'],
+      ['list-exclude-user.txt', 'domain.example.abc\r\n'],
+      ['ipset-exclude-user.txt', '203.0.113.113/32\r\n']
+    ]) {
+      const target = path.join(lists, file)
+      if (!existsSync(target)) writeFileSync(target, contents, { flag: 'wx' })
+    }
+  }
+  const binPath = path.join(bundle, 'bin', engine)
   const args = parseStrategyArgsForService(batPath, bundle)
   const stratName = activeStrategy.replace(/\.bat$/i, '')
 
@@ -595,7 +618,6 @@ export async function installZapretWindowsService(strategyFile?: string): Promis
     'netsh interface tcp set global timestamps=enabled > nul 2>&1',
     'net stop zapret > nul 2>&1',
     'sc delete zapret > nul 2>&1',
-    'taskkill /IM winws.exe /F > nul 2>&1',
     'timeout /t 1 /nobreak > nul 2>&1',
     `sc create zapret binPath= "${binPath}" DisplayName= "zapret" start= auto > nul 2>&1`,
     'sc description zapret "Zapret DPI bypass software" > nul 2>&1',
@@ -623,11 +645,6 @@ export async function removeZapretWindowsService(): Promise<ZapretServiceStatus>
     'net stop zapret > nul 2>&1',
     'sc delete zapret > nul 2>&1',
     'reg delete "HKLM\\System\\CurrentControlSet\\Services\\zapret" /f > nul 2>&1',
-    'taskkill /IM winws.exe /F > nul 2>&1',
-    'net stop WinDivert > nul 2>&1',
-    'sc delete WinDivert > nul 2>&1',
-    'net stop WinDivert14 > nul 2>&1',
-    'sc delete WinDivert14 > nul 2>&1',
     'timeout /t 1 /nobreak > nul 2>&1',
   ].join('\r\n')
 
@@ -818,7 +835,7 @@ async function checkWinDivert(): Promise<DiagnosticItem[]> {
   const items: DiagnosticItem[] = []
   const bin = path.join(zapretBundleDir(), 'bin')
   const hasDriver = existsSync(path.join(bin, 'WinDivert64.sys')) || existsSync(path.join(bin, 'WinDivert.sys'))
-  const hasWinws = existsSync(path.join(bin, 'winws.exe'))
+  const hasWinws = detectZapretEngine(zapretBundleDir())
   if (!hasDriver || !hasWinws) {
     const missing = [!hasWinws && 'winws.exe', !hasDriver && 'драйвер WinDivert'].filter(Boolean).join(' и ')
     items.push({
@@ -834,7 +851,7 @@ async function checkWinDivert(): Promise<DiagnosticItem[]> {
       category: 'system',
       title: 'Файлы Zapret и драйвер WinDivert',
       status: 'ok',
-      message: 'Файлы winws.exe и драйвера WinDivert на месте.'
+      message: `Файлы ${hasWinws} и драйвера WinDivert на месте.`
     })
   }
   try {
@@ -1250,9 +1267,8 @@ export async function runZapretDiagnostics(): Promise<DiagnosticReport> {
   }
 
   // Check orphan WinDivert when winws is not running
-  const winwsTask = await safeExec('tasklist /FI "IMAGENAME eq winws.exe"')
-  const isWinwsRunning = /winws\.exe/i.test(winwsTask)
-  if (!isWinwsRunning) {
+  const { isWinwsRunning } = await import('./zapret')
+  if (!(await isWinwsRunning())) {
     const wdOut = await safeExec('sc query WinDivert')
     if (/RUNNING|STOP_PENDING/i.test(wdOut)) {
       foundServices.push('WinDivert (зависший драйвер)')

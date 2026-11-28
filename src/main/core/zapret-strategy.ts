@@ -11,6 +11,7 @@
  */
 import { readdirSync, readFileSync } from 'fs'
 import path from 'path'
+import { detectZapretEngine, strategyEngine } from './zapret-engine-kind'
 
 export interface StrategyDescriptor {
   file: string
@@ -115,6 +116,8 @@ export function describeStrategy(file: string, batText: string): StrategyDescrip
 
 /** Windows: стратегии из папки (только `general*.bat`, только обычные имена). */
 export function readStrategyDir(dir: string): StrategyDescriptor[] {
+  const engine = detectZapretEngine(dir)
+  if (!engine) return []
   let names: string[]
   try {
     names = readdirSync(dir)
@@ -127,9 +130,8 @@ export function readStrategyDir(dir: string): StrategyDescriptor[] {
     let text = ''
     try {
       text = readFileSync(path.join(dir, f), 'utf-8')
-    } catch {
-      /* подпись будет по имени */
-    }
+    } catch { continue }
+    if (strategyEngine(text) !== engine) continue
     out.push(describeStrategy(f, text))
   }
   return sortStrategies(out)
@@ -137,9 +139,5 @@ export function readStrategyDir(dir: string): StrategyDescriptor[] {
 
 /** Только имена файлов — для проверки. */
 export function listStrategyFiles(dir: string): string[] {
-  try {
-    return readdirSync(dir).filter((f) => isSafeStrategyFileName(f))
-  } catch {
-    return []
-  }
+  return readStrategyDir(dir).map((strategy) => strategy.file)
 }

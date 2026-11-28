@@ -176,6 +176,7 @@ interface ZapretConfig {
   enabled: boolean
   autoStart?: boolean
   activeStrategy?: string          // file name of the .bat strategy
+  strategyByEngine?: Partial<Record<'winws.exe' | 'winws2.exe', string>>
   gameFilterMode?: 'off' | 'all' | 'tcp' | 'udp'   // mirrors service.bat's Game Filter menu
   ipsetMode?: 'none' | 'loaded' | 'any'
   bundlePath?: string              // override path to unpacked zapret folder

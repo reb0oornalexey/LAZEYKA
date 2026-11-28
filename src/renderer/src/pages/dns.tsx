@@ -607,7 +607,7 @@ export default function DnsPage(): React.ReactElement {
       }
     >
       <div className="mx-auto flex w-full max-w-[1080px] flex-col lz-page-gap lz-page-x pb-5">
-        <AdminDnsBar />
+        <AdminDnsBar onCreateCustom={() => openForm()} />
 
         <LzHero
           data-tour="dns-current"

@@ -1,12 +1,12 @@
 import { spawn, spawnSync, execFile, ChildProcess } from 'child_process'
 import { emitServiceStatusChanged } from '../utils/status-bus'
-import { existsSync, readdirSync, readFileSync, mkdirSync, rmSync, writeFileSync, statSync, renameSync, cpSync, realpathSync } from 'fs'
+import { existsSync, readdirSync, readFileSync, mkdirSync, rmSync, writeFileSync, statSync, renameSync, realpathSync } from 'fs'
 import os from 'os'
 import path from 'path'
 import AdmZip from 'adm-zip'
 import { app, BrowserWindow } from 'electron'
 import { zapretBundleDir, zapretRuntimeDir } from '../utils/dirs'
-import { getAppConfig } from '../config'
+import { getAppConfig, patchAppConfig } from '../config'
 import { showSystemNotification } from '../utils/notifications'
 import { logToFile } from '../utils/file-logger'
 import { getGameFilterVars, getZapretWindowsServiceStatus } from './zapret-service-settings'
@@ -42,6 +42,8 @@ import {
 } from './zapret-logic'
 import { listStrategyFiles, readStrategyDir, validateStrategyName, type StrategyDescriptor } from './zapret-strategy'
 import { ensureCustomMaterialized } from './zapret-custom'
+import { detectZapretEngine, strategyEngine, ZAPRET_ENGINE_FILES } from './zapret-engine-kind'
+import { claimZapretBusy, releaseZapretBusy } from './zapret-busy'
 import { applyLinuxZapretStrategy, linuxZapretSystemState, listLinuxStrategies, resolveLinuxStrategy, stopLinuxZapret } from './zapret-linux'
 
 export type { StrategyDescriptor }
@@ -85,6 +87,30 @@ export function getZapretStatus(): CoreStatus {
   return status
 }
 
+export function getWindowsZapretEngine() {
+  return process.platform === 'win32' ? detectZapretEngine(zapretBundleDir()) : undefined
+}
+
+export function requireLegacyZapretEngine(): void {
+  if (getWindowsZapretEngine() === 'winws2.exe') {
+    throw new Error('Конструктор стратегий предназначен для Zapret 1. Для Zapret 2 используйте стратегии из каталога.')
+  }
+}
+
+export function stopZapretChildSync(): void {
+  const opts = { windowsHide: true, timeout: 2000 } as const
+  if (child?.pid) spawnSync('taskkill.exe', ['/F', '/T', '/PID', String(child.pid)], opts)
+  const live = spawnSync('tasklist.exe', ['/FO', 'CSV', '/NH'], opts)
+  if (live.status !== 0 || /"winws2?\.exe"/i.test(live.stdout ? decodeConsole(live.stdout) : '')) return
+  const bin = path.join(zapretBundleDir(), 'bin')
+  for (const name of WINDIVERT_SERVICE_NAMES) {
+    const driverPath = scQueryOne(name).binaryPath
+    if (driverPath && ['WinDivert64.sys', 'WinDivert.sys'].some((file) => pathsMatch(path.join(bin, file), driverPath))) {
+      spawnSync('sc.exe', ['stop', name], opts)
+    }
+  }
+}
+
 /**
  * Стратегии из zapretBundleDir(): `general*.bat`, подпись — первый осмысленный
  * комментарий в файле (строка «:: 65001 - UTF-8» пропускается) или короткая
@@ -101,29 +127,22 @@ export function listStrategies(): StrategyDescriptor[] {
   return readStrategyDir(dir)
 }
 
-export async function installZapretBundle(
-  zipBytes: Uint8Array
+export async function installZapretBundle(zipBytes: Uint8Array, releaseVersion?: string): Promise<{ strategies: number; installedVersion?: string }> {
+  claimZapretBusy('install')
+  try {
+    return await withLock(() => installBundle(zipBytes, releaseVersion))
+  } finally {
+    releaseZapretBusy('install')
+  }
+}
+
+async function installBundle(
+  zipBytes: Uint8Array,
+  releaseVersion?: string
 ): Promise<{ strategies: number; installedVersion?: string }> {
   if (process.platform === 'linux') throw new Error('Zapret обновляется вместе с пакетом LAZEYKA для Linux.')
   if (!zipBytes || zipBytes.length === 0) {
     throw new Error('Пустой архив')
-  }
-
-  // Stop a running winws.exe before touching the bundle directory; locked
-  // files on Windows would otherwise make rmSync fail with EBUSY.
-  const wasRunning = status.state === 'running' || status.state === 'starting'
-  if (wasRunning) {
-    try { await stopZapret() } catch { /* best-effort */ }
-  }
-
-  if (process.platform === 'win32') {
-    for (const name of WINDIVERT_SERVICE_NAMES) {
-      try { spawnSync('sc.exe', ['stop', name], { windowsHide: true, timeout: 3000 }) } catch { /* noop */ }
-      try { spawnSync('sc.exe', ['delete', name], { windowsHide: true, timeout: 3000 }) } catch { /* noop */ }
-    }
-    detectedWinDivertSvc = null
-    // Give the SCM a beat to actually release the .sys file handle.
-    await new Promise((r) => setTimeout(r, 400))
   }
 
   let zip: AdmZip
@@ -148,12 +167,13 @@ export async function installZapretBundle(
     ? generalPath.slice(0, generalPath.lastIndexOf('/') + 1)
     : ''
 
-  const expectedBin = `${rootPrefix}bin/winws.exe`
+  const engine = strategyEngine(generalEntry.getData().toString('utf-8'))
+  const expectedBin = `${rootPrefix}bin/${engine}`
   const hasBin = entries.some(
     (e) => !e.isDirectory && normalize(e.entryName).toLowerCase() === expectedBin.toLowerCase()
   )
-  if (!hasBin) {
-    throw new Error('Архив повреждён или неполный: не найден bin/winws.exe')
+  if (!engine || !hasBin) {
+    throw new Error('Не найдено ядро Zapret, которое запускает general.bat')
   }
 
   const dest = zapretRuntimeDir()
@@ -171,6 +191,19 @@ export async function installZapretBundle(
   //  - стратегии из конструктора «general (…).bat», которых нет в новой версии;
   //  - режим IPset (none/any): иначе обновление молча включало полный список.
   const currentBundleDir = zapretBundleDir()
+  const previousEngine = detectZapretEngine(currentBundleDir)
+  const switchingEngine = previousEngine !== engine
+  if (process.platform === 'win32') {
+    const service = await getZapretWindowsServiceStatus()
+    if (service.running || (switchingEngine && service.installed)) {
+      throw new Error('Перед установкой остановите службу Windows Zapret. Для смены ядра удалите службу и создайте её снова после установки.')
+    }
+    const procs = await listWinwsProcesses()
+    const own = ZAPRET_ENGINE_FILES.map((file) => path.join(currentBundleDir, 'bin', file))
+    if (!procs || procs.some((proc) => !proc.path || !own.some((file) => pathsMatch(proc.path!, file)))) {
+      throw new Error('Не удалось исключить конфликт с другим процессом Zapret. Закройте другие копии и повторите.')
+    }
+  }
   const currentListsDir = path.join(currentBundleDir, 'lists')
   const cachedExistingLists = new Map<string, Buffer>()
 
@@ -198,7 +231,7 @@ export async function installZapretBundle(
       const rel = name.slice(rootPrefix.length)
       if (!rel) continue
       // Defensive: refuse path-traversal entries.
-      if (rel.includes('..')) continue
+      if (rel.split('/').some((part) => part === '..' || part.includes(':'))) continue
       const out = path.join(staging, rel)
       mkdirSync(path.dirname(out), { recursive: true })
       writeFileSync(out, e.getData())
@@ -324,57 +357,97 @@ export async function installZapretBundle(
       } catch { /* best-effort patch */ }
     }
 
-    // Validate winws.exe can execute
-    if (!existsSync(path.join(staging, 'bin', 'winws.exe'))) {
-      throw new Error('Установка не удалась: файл bin/winws.exe не найден в распакованном бандле')
+    for (const strategy of readStrategyDir(staging)) {
+      const content = readFileSync(path.join(staging, strategy.file), 'utf-8')
+      for (const match of content.matchAll(/%LUA%([\w.-]+\.lua)/gi)) {
+        if (!existsSync(path.join(staging, 'lua', match[1]))) {
+          throw new Error(`Неполная сборка Zapret: не найден lua/${match[1]}`)
+        }
+      }
     }
   } catch (e) {
     rmSync(staging, { recursive: true, force: true })
     throw e
   }
 
-  // Подмена: старая папка → .old, новая → на её место. Если старую не
-  // сдвинуть (файл занят), копируем новую поверх неё.
+  // Stop interception only after the replacement has been fully staged.
+  const wasRunning = status.state === 'running' || status.state === 'starting'
   const old = `${dest}.old`
+  if (!existsSync(dest) && existsSync(old)) renameSync(old, dest)
   rmSync(old, { recursive: true, force: true })
-  if (existsSync(dest)) {
-    try {
-      renameSync(dest, old)
-    } catch { /* занято — ниже копирование поверх */ }
+  if (wasRunning) await stopZapretImpl()
+
+  if (process.platform === 'win32') {
+    const drivers = ['WinDivert64.sys', 'WinDivert.sys'].map((file) => path.join(dest, 'bin', file))
+    for (const name of WINDIVERT_SERVICE_NAMES) {
+      const registeredPath = scQueryOne(name).binaryPath
+      if (!registeredPath || !drivers.some((file) => pathsMatch(file, registeredPath))) continue
+      spawnSync('sc.exe', ['stop', name], { windowsHide: true, timeout: 3000 })
+    }
+    detectedWinDivertSvc = null
+    // Give the SCM a beat to actually release the .sys file handle.
+    await new Promise((r) => setTimeout(r, 400))
   }
-  if (!existsSync(dest)) {
+
+  // Подменяем весь пакет, чтобы при откате не оставались файлы другого ядра.
+  try {
+    if (existsSync(dest)) renameSync(dest, old)
     renameSync(staging, dest)
-  } else {
-    cpSync(staging, dest, { recursive: true, force: true })
-    rmSync(staging, { recursive: true, force: true })
+  } catch (error) {
+    if (!existsSync(dest) && existsSync(old)) renameSync(old, dest)
+    if (wasRunning) await startZapretImpl().catch(() => undefined)
+    throw error
   }
-  rmSync(old, { recursive: true, force: true })
   // Новый ipset-all.txt из бандла — возвращаем в него наши добавления.
   try { mergeLazeykaIpset() } catch { /* не критично */ }
 
   // Try to infer the upstream release version from the archive's top-level
   // folder, e.g. "zapret-discord-youtube-1.7.7/" → "1.7.7". Falls back to
   // undefined for archives unpacked at the zip root or with custom prefix.
-  let installedVersion: string | undefined
-  if (rootPrefix) {
-    const m = rootPrefix.match(/zapret-discord-youtube-(.+?)\/?$/i)
-    if (m) installedVersion = m[1]
-  }
+  const installedVersion = releaseVersion ?? rootPrefix.match(/zapret-discord-youtube-(.+?)\/?$/i)?.[1]
 
   const list = listStrategies()
+  const cfg = await getAppConfig()
+  const active = cfg.zapret?.activeStrategy
+  const remembered = cfg.zapret?.strategyByEngine?.[engine]
+  const available = list.map((strategy) => strategy.file)
+  const nextActive = switchingEngine && active
+    ? [remembered, active, 'general.bat'].find((file) => file && available.includes(file))
+    : active
+  const configChanged = Boolean(installedVersion || nextActive !== active)
+  try {
+    if (configChanged) {
+      const strategyByEngine = { ...cfg.zapret?.strategyByEngine }
+      if (switchingEngine && previousEngine && active) strategyByEngine[previousEngine] = active
+      await patchAppConfig({ zapret: {
+        ...(cfg.zapret ?? { enabled: false }),
+        activeStrategy: nextActive,
+        strategyByEngine,
+        installedVersion: installedVersion ?? cfg.zapret?.installedVersion,
+        dismissedUpdateTag: undefined
+      } })
+    }
+    if (wasRunning && nextActive && available.includes(nextActive)) {
+      await startZapretImpl()
+      if (status.state !== 'running' && !abortStart) {
+        throw new Error(status.lastError ?? 'Новое ядро Zapret не прошло проверку запуска')
+      }
+    }
+  } catch (error) {
+    await stopZapretImpl()
+    rmSync(staging, { recursive: true, force: true })
+    renameSync(dest, staging)
+    if (existsSync(old)) renameSync(old, dest)
+    if (configChanged) await patchAppConfig({ zapret: cfg.zapret })
+    if (wasRunning) await startZapretImpl().catch((e) => log('warn', `Не удалось запустить прежнюю сборку: ${e}`))
+    throw error
+  }
+  try { rmSync(old, { recursive: true, force: true }) } catch { /* retry cleanup on next install */ }
   log(
     'info',
     `Zapret bundle installed: ${written} files, ${list.length} strategies` +
       (installedVersion ? `, version ${installedVersion}` : '')
   )
-  // Работавший до обновления Zapret запускаем снова — раньше он оставался
-  // выключенным, хотя уведомление говорило «Zapret обновлён».
-  if (wasRunning) {
-    const active = (await getAppConfig()).zapret?.activeStrategy
-    if (active && list.some((s) => s.file === active)) {
-      startZapret().catch((e) => log('warn', `restart after update failed: ${e}`))
-    }
-  }
   return { strategies: list.length, installedVersion }
 }
 
@@ -462,13 +535,9 @@ export function stopZapret(): Promise<void> {
   return withLock(() => stopZapretImpl())
 }
 
-/**
- * Kill ALL winws.exe by image name — включая чужие копии. Нужен, когда список процессов
- * получить не удалось; в обычном ходе используется killOwnWinws().
- */
 export function killWinws(): Promise<void> {
   if (process.platform !== 'win32') return Promise.resolve()
-  return runCmd('taskkill.exe', ['/F', '/IM', 'winws.exe'], 8_000).then(() => undefined)
+  return killOwnWinwsForProbe()
 }
 
 /**
@@ -565,8 +634,8 @@ export function ensureWinDivertReady(): void {
     if (!existsSync(svc.info.binaryPath.replace(/^\\\?\?\\/, '')) || registered !== expected) {
       // Драйвером может пользоваться живой winws.exe другой копии LAZEYKA (dev и установленная версия
       // делят имя службы) — тогда её регистрацию не трогаем.
-      const live = spawnSync('tasklist.exe', ['/FI', 'IMAGENAME eq winws.exe', '/NH'], { windowsHide: true, timeout: 4000 })
-      if (/winws\.exe/i.test(live.stdout ? decodeConsole(live.stdout) : '')) {
+      const live = spawnSync('tasklist.exe', ['/FO', 'CSV', '/NH'], { windowsHide: true, timeout: 4000 })
+      if (live.status !== 0 || /"winws2?\.exe"/i.test(live.stdout ? decodeConsole(live.stdout) : '')) {
         log('warn', `WinDivert service points at ${svc.info.binaryPath}, но winws.exe уже работает — службу не трогаю`)
         return
       }
@@ -596,8 +665,8 @@ export function ensureWinDivertReady(): void {
 
 /** Returns true if at least one winws.exe is running. */
 export function isWinwsRunning(): Promise<boolean> {
-  if (process.platform === 'darwin') return Promise.resolve(false)
-  return runCmd('tasklist.exe', ['/FI', 'IMAGENAME eq winws.exe', '/NH'], 6_000).then((r) => /winws\.exe/i.test(r.stdout))
+  if (process.platform !== 'win32') return Promise.resolve(false)
+  return runCmd('tasklist.exe', ['/FO', 'CSV', '/NH'], 6_000).then((r) => /"winws2?\.exe"/i.test(r.stdout))
 }
 
 /**
@@ -775,7 +844,7 @@ async function removeDriverService(name: string): Promise<boolean> {
 // В команде нет двойных кавычек: Node экранирует их при передаче аргументов, а PowerShell понимает по-своему.
 const PS_LIST_WINWS =
   '[Console]::OutputEncoding=[Text.Encoding]::UTF8; ' +
-  '$p=@(Get-Process -Name winws -ErrorAction SilentlyContinue | ForEach-Object { ' +
+  '$p=@(Get-Process -Name winws,winws2 -ErrorAction SilentlyContinue | ForEach-Object { ' +
   '$id=$_.Id; $path=$_.Path; ' +
   "if (-not $path) { try { $path=(Get-CimInstance Win32_Process -Filter ('ProcessId=' + $id) -ErrorAction Stop).ExecutablePath } catch { $path=$null } }; " +
   '[pscustomobject]@{ ProcessId=$id; ExecutablePath=$path } }); ' +
@@ -788,23 +857,17 @@ async function listWinwsProcesses(): Promise<WinwsProc[] | null> {
   return parseWinwsProcesses(r.stdout)
 }
 
-function ownWinwsExe(): string {
-  return path.join(zapretBundleDir(), 'bin', 'winws.exe')
-}
-
 /**
  * Завершает winws.exe, которые принадлежат этой копии LAZEYKA (и остатки удалённых установок).
  * winws.exe из другой существующей папки (dev-сборка рядом с установленной, отдельный Zapret) не трогаем.
  * Процессы с неизвестным путём тоже не трогаем: это может быть чужая копия с повышенными правами.
- * Если список процессов получить нельзя — старое поведение: по имени образа.
+ * Если список процессов получить нельзя, не завершаем процессы по имени.
  */
 async function killOwnWinws(): Promise<{ foreign: WinwsProc[]; unknown: WinwsProc[] }> {
   const procs = await listWinwsProcesses()
-  if (!procs) {
-    await killWinws()
-    return { foreign: [], unknown: [] }
-  }
-  const { own, foreign, unknown } = classifyWinws(procs, ownWinwsExe(), existsSync)
+  if (!procs) throw new Error('Не удалось проверить процессы Zapret')
+  const bin = path.join(zapretBundleDir(), 'bin')
+  const { own, foreign, unknown } = classifyWinws(procs, ZAPRET_ENGINE_FILES.map((file) => path.join(bin, file)))
   for (const p of own) await runCmd('taskkill.exe', ['/F', '/T', '/PID', String(p.pid)], 8_000)
   return { foreign, unknown }
 }

@@ -1,5 +1,4 @@
 import { fetchWithMirror, normalizeSha256, sha256Hex } from '../utils/mirror'
-import { appLog } from '../utils/app-logger'
 import { existsSync, mkdirSync, writeFileSync, rmSync, renameSync, readdirSync, readFileSync, cpSync } from 'fs'
 import path from 'path'
 import { spawn } from 'child_process'
@@ -11,6 +10,7 @@ import { stopTgws, getTgwsStatus } from './tgws'
 import { logToFile } from '../utils/file-logger'
 
 import { fetchLatestGithubRelease, type GhRelease } from '../utils/github-release'
+import { updateFetch } from './update-route'
 
 const REPO = 'Flowseal/tg-ws-proxy'
 const REQUEST_HEADERS: Record<string, string> = {
@@ -350,6 +350,26 @@ export function tgwsArchiveUrl(tag: string): string | null {
   return `https://github.com/${REPO}/archive/refs/tags/${tag}.zip`
 }
 
+async function selectedReleaseTag(requestedUrl: string, expectedVersion?: string): Promise<string> {
+  const url = requestedUrl || (await checkTgwsUpdate(false)).assetUrl
+  const tag = /\/archive\/refs\/tags\/([^/]+)\.zip$/.exec(url ?? '')?.[1]
+  if (!tag || tgwsArchiveUrl(tag) !== url) throw new Error('Некорректная ссылка на релиз TgWsProxy')
+  if (expectedVersion && tag.replace(/^v/i, '') !== expectedVersion.replace(/^v/i, '')) {
+    throw new Error('Выбранная версия TgWsProxy не совпадает с тегом ссылки')
+  }
+
+  const response = await updateFetch(`https://api.github.com/repos/${REPO}/releases/tags/${encodeURIComponent(tag)}`, {
+    headers: REQUEST_HEADERS,
+    signal: AbortSignal.timeout(15_000)
+  })
+  if (!response.ok) throw new Error(`Не удалось получить релиз TgWsProxy ${tag} (HTTP ${response.status})`)
+  const release = (await response.json()) as GhRelease
+  if (release.tag_name !== tag || release.draft || release.prerelease) {
+    throw new Error(`Недоступен стабильный релиз TgWsProxy ${tag}`)
+  }
+  return tag
+}
+
 /**
  * Установить новую версию Flowseal tg-ws-proxy.
  *
@@ -358,27 +378,31 @@ export function tgwsArchiveUrl(tag: string): string | null {
  * (с откатом при ошибке). Раньше tray-бинарник записывался поверх рабочего
  * без проверки и без возможности отката.
  *
- * Ссылку из окна программы не используем: тег берётся из ответа API релизов,
- * полученного самим main-процессом. Контрольной суммы у архива исходников
- * GitHub не публикует (поле `digest` есть только у загруженных файлов
- * релиза), поэтому проверить файл с зеркала не с чем — см. отчёт.
+ * Тег из окна подтверждается через API релизов. Для архива исходников
+ * GitHub не публикует SHA-256.
  */
+let installing = false
 export async function installTgwsUpdate(
   requestedUrl: string,
-  _expectedVersion?: string,
+  expectedVersion?: string,
   onProgress?: (msg: string) => void
 ): Promise<{ installedVersion?: string; sizeBytes: number }> {
   if (process.platform === 'linux') throw new Error('Telegram-прокси обновляется вместе с LAZEYKA')
   if (!tgwsCliPaths()) throw new Error('Встроенный Python для TgWsProxy не найден — переустановите LAZEYKA')
-  let info = await checkTgwsUpdate(false)
-  if (!info.latest) info = await checkTgwsUpdate(true)
-  const tag = info.assetUrl ? /\/archive\/refs\/tags\/([^/]+)\.zip$/.exec(info.assetUrl)?.[1] : undefined
-  const assetUrl = tag ? tgwsArchiveUrl(tag) : null
-  if (!assetUrl) throw new Error('Не удалось получить ссылку на обновление TgWsProxy из релизов GitHub')
-  if (requestedUrl && requestedUrl !== assetUrl) {
-    appLog('warn', 'tgws-updater: ссылка из окна не совпала с ответом GitHub — используется ссылка из ответа GitHub')
+  if (installing) throw new Error('Установка TgWsProxy уже выполняется')
+  installing = true
+  try {
+    const tag = await selectedReleaseTag(requestedUrl, expectedVersion)
+    return await installRelease(tag, onProgress)
+  } finally {
+    installing = false
   }
-  const expectedVersion = info.latest ?? tag?.replace(/^v/i, '')
+}
+
+async function installRelease(tag: string, onProgress?: (msg: string) => void) {
+  const assetUrl = tgwsArchiveUrl(tag)
+  if (!assetUrl) throw new Error('Некорректный тег TgWsProxy')
+  const version = tag.replace(/^v/i, '')
 
   let buf: Buffer
   try {
@@ -412,7 +436,7 @@ export async function installTgwsUpdate(
     if (files === 0 || !existsSync(path.join(staging, 'proxy', 'tg_ws_proxy.py'))) {
       throw new Error('в архиве нет пакета proxy/tg_ws_proxy.py')
     }
-    if (expectedVersion) writeFileSync(path.join(staging, 'VERSION'), expectedVersion.replace(/^v/i, ''), 'utf-8')
+    writeFileSync(path.join(staging, 'VERSION'), version, 'utf-8')
 
     let pins = new Map<string, string>()
     try {
@@ -452,11 +476,10 @@ export async function installTgwsUpdate(
     }
   }
 
-  const finalVersion = expectedVersion?.replace(/^v/i, '') || undefined
   const cfg = await getAppConfig()
   const next: TgwsConfig = {
     ...(cfg.tgws as TgwsConfig),
-    installedVersion: finalVersion ?? cfg.tgws?.installedVersion,
+    installedVersion: version,
     dismissedUpdateTag: undefined
   }
   await patchAppConfig({ tgws: next })
@@ -467,7 +490,7 @@ export async function installTgwsUpdate(
   }
 
   cache = null
-  return { installedVersion: finalVersion, sizeBytes: buf.length }
+  return { installedVersion: version, sizeBytes: buf.length }
 }
 
 export async function dismissTgwsUpdate(tag: string): Promise<void> {

@@ -17,7 +17,7 @@ import { createTray, isTrayActive, refreshTray } from './resolve/tray'
 import { createApplicationMenu } from './resolve/menu'
 import { initShortcut } from './resolve/shortcut'
 import { startTgws, stopTgws } from './core/tgws'
-import { stopZapret, adoptRunningZapret, autoStartZapret } from './core/zapret'
+import { stopZapret, stopZapretChildSync, adoptRunningZapret, autoStartZapret } from './core/zapret'
 import { stopZapretMacSync } from './core/zapret-mac'
 import { disconnectIncy, loadIncySettings, connectIncyNode } from './core/incy-engine'
 import { restoreAutopilotFromConfig } from './core/zapret-autopilot'
@@ -384,10 +384,6 @@ function syncKillChildren(): void {
   }
   if (process.platform !== 'win32') return
   try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const { spawnSync } = require('child_process') as typeof import('child_process')
-    const opts = { windowsHide: true, timeout: 2000 } as const
-
     // 1) Kill known LAZEYKA child binaries by image name. /T tears down the
     //    whole process tree, so cfproxy worker pools spawned by TgWsProxy
     //    and winws.exe sub-children are caught too.
@@ -395,15 +391,7 @@ function syncKillChildren(): void {
     //    здесь был `taskkill /IM sing-box.exe`, который заодно убивал ядра
     //    Hiddify / v2rayN / NekoBox и отдельно запущенный Flowseal.
     killRegisteredChildrenSync()
-    // Выход из LAZEYKA выключает Zapret целиком — так задумано.
-    spawnSync('taskkill.exe', ['/F', '/IM', 'winws.exe', '/T'], opts)
-
-    // 2) Stop the WinDivert kernel driver — unloads it from memory so the
-    //    `.sys` file is no longer locked on disk. We DO NOT delete the
-    //    service registration (see function-level comment for the rationale).
-    for (const svc of ['WinDivert', 'windivert', 'WinDivert64', 'windivert64']) {
-      spawnSync('sc.exe', ['stop', svc], opts)
-    }
+    stopZapretChildSync()
 
     // 3) Системный прокси, который включала LAZEYKA, возвращаем как было
     //    (чужой прокси пользователя больше не выключается).

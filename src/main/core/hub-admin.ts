@@ -20,6 +20,7 @@
  * Событие окнам: hubAdmin:changed (привязка появилась или пропала).
  */
 import { app, BrowserWindow, ipcMain, safeStorage } from 'electron'
+import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs'
 import path from 'node:path'
 import { dataDir } from '../utils/dirs'
@@ -28,7 +29,7 @@ import { logToFile } from '../utils/file-logger'
 import { devHubUrl, HUB_URL } from './hub-pure'
 import { loadCatalogCache, loadOverrides, removeOverride } from './dns-catalog-store'
 import { validateCatalog, type Catalog, type CatalogPreset } from './dns-catalog-logic'
-import { builtinsWithoutOverrides, type DohProvider } from './dns-doh'
+import { builtinsWithoutOverrides, loadCustomProviders, type DohProvider } from './dns-doh'
 import { applyFetchedCatalog, broadcastChanged, refreshCatalog, removedList, type CatalogStatus, type RemovedInfo } from './dns-catalog'
 import { invalidateDonations, registerHubDonationsIpc } from './hub-donations'
 import { cleanEmoji, DON_BADGES, DON_METHOD_ICONS, parseDonationsAdmin, safeLink, type DonationsAdmin } from './hub-donations-logic'
@@ -345,6 +346,7 @@ const cleanReason = (v: unknown): string =>
 
 export interface DnsPlan {
   add: CatalogPreset[]
+  local: (CatalogPreset & { sourceId: string })[]
   available: { id: string; name: string }[]
   edits: DnsEdit[]
   /** Отмечены «убрать у всех», ещё не опубликованы. */
@@ -355,16 +357,34 @@ export interface DnsPlan {
   removed: RemovedInfo[]
 }
 
+function catalogPresetFromCustom(p: DohProvider): CatalogPreset {
+  return {
+    id: 'dns-' + createHash('sha256').update(p.id).digest('hex').slice(0, 24),
+    name: p.name,
+    description: p.description ?? '',
+    ipv4: [p.ip, p.secondaryIp].filter((ip): ip is string => Boolean(ip)),
+    ipv6: p.ipv6 ?? [],
+    doh: p.url || '',
+    dohOnly: Boolean(p.url && p.strict),
+    tags: [],
+    site: p.site
+  }
+}
+
 /** Только локально: что автор собирается опубликовать. Отметки, ставшие неактуальными, не показываются. */
 function dnsPlan(): DnsPlan {
-  if (!readStored()) return { add: [], available: [], edits: [], remove: [], restore: [], removed: [] }
+  if (!readStored()) return { add: [], local: [], available: [], edits: [], remove: [], restore: [], removed: [] }
   const pend = loadPending()
   const removed = removedList()
   const goneIds = new Set(removed.map((r) => r.id))
   const all = builtinsWithoutOverrides()
+  const usedIds = new Set([...all, ...removed, ...pend.add].map((p) => p.id))
   const nameOf = (id: string): string => all.find((b) => b.id === id)?.name ?? removed.find((r) => r.id === id)?.name ?? id
   return {
     add: pend.add,
+    local: loadCustomProviders()
+      .map((p) => ({ ...catalogPresetFromCustom(p), sourceId: p.id }))
+      .filter((p) => !usedIds.has(p.id)),
     available: all.filter((b) => !goneIds.has(b.id) && !Object.hasOwn(pend.remove, b.id)).map(({ id, name }) => ({ id, name })),
     edits: dnsEdits(),
     remove: Object.entries(pend.remove)
@@ -372,6 +392,19 @@ function dnsPlan(): DnsPlan {
       .map(([id, reason]) => ({ id, name: nameOf(id), reason })),
     restore: pend.restore.filter((id) => goneIds.has(id)).map((id) => ({ id, name: nameOf(id) })),
     removed
+  }
+}
+
+function stageCustomDnsAddition(id: unknown): DnsPlan {
+  if (!readStored()) throw new AdminError('Режим автора не включён на этом устройстве.')
+  const local = loadCustomProviders().find((p) => p.id === id)
+  if (!local) throw new AdminError('Свой DNS не найден. Откройте список заново.')
+  const preset = catalogPresetFromCustom(local)
+  try {
+    return stageDnsAddition(preset)
+  } catch (error) {
+    if (!(error instanceof AdminError)) throw error
+    throw new AdminError(error.message.replace(preset.id + ': ', ''))
   }
 }
 
@@ -699,7 +732,7 @@ export function registerHubAdminIpc(): void {
   handle('hubAdmin:dnsPublish', (arg) => dnsPublish(arg))
   /** Только локально: правки, отметки «убрать / вернуть» и уже убранные. */
   handle('hubAdmin:dnsPlan', () => dnsPlan())
-  handle('hubAdmin:dnsStageAddition', (preset) => stageDnsAddition(preset))
+  handle('hubAdmin:dnsStageCustomAddition', (id) => stageCustomDnsAddition(id))
   handle('hubAdmin:dnsMarkRemove', (id, reason) => markRemove(id, reason))
   handle('hubAdmin:dnsMarkRestore', (id) => markRestore(id))
   handle('hubAdmin:dnsUnmark', (id) => unmark(id))

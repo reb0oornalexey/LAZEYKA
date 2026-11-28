@@ -156,6 +156,7 @@ export interface DnsRemovedInfo {
 
 export interface DnsPlan {
   add: DnsAddition[]
+  local: (DnsAddition & { sourceId: string })[]
   available: { id: string; name: string }[]
   edits: DnsEdit[]
   /** Отмечены «убрать у всех», ещё не опубликованы. */
@@ -176,7 +177,7 @@ export interface DnsAddition extends DnsAddrs {
 
 /** Локально: правки, отметки «убрать / вернуть» и уже убранные. */
 export const adminDnsPlan = (): Promise<DnsPlan> => invoke('hubAdmin:dnsPlan')
-export const adminDnsStageAddition = (preset: DnsAddition): Promise<DnsPlan> => invoke('hubAdmin:dnsStageAddition', preset)
+export const adminDnsStageCustomAddition = (id: string): Promise<DnsPlan> => invoke('hubAdmin:dnsStageCustomAddition', id)
 /** Отметить «убрать у всех» (публикуется кнопкой в «Панели автора»). */
 export const adminDnsMarkRemove = (id: string, reason: string): Promise<DnsPlan> => invoke('hubAdmin:dnsMarkRemove', id, reason)
 export const adminDnsMarkRestore = (id: string): Promise<DnsPlan> => invoke('hubAdmin:dnsMarkRestore', id)

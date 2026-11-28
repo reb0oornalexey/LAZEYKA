@@ -99,7 +99,8 @@ function NoteCard({
               Новое
             </span>
           )}
-          {!isLatest && isNewer && (
+          {note.prerelease && <span className="text-xs text-muted-foreground">Предварительный релиз</span>}
+          {!note.prerelease && !isLatest && isNewer && (
             <span className="rounded-full border border-primary/40 px-2 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-primary">
               Тоже войдёт
             </span>
@@ -150,7 +151,7 @@ function NoteCard({
                   size="sm"
                   variant="outline"
                   disabled={busy}
-                  onClick={() => (isDowngrade ? setConfirming(true) : onInstallVersion(note))}
+                  onClick={() => (isDowngrade || note.prerelease ? setConfirming(true) : onInstallVersion(note))}
                   className="h-7 gap-1.5 text-xs"
                 >
                   <Download className="size-3" />
@@ -265,7 +266,7 @@ export default function ComponentUpdateDialog({
   const latest = info?.latest ?? notes[0]?.version
   const hasUpdate = !!info?.hasUpdate
   const newerCount = useMemo(
-    () => (installed ? notes.filter((n) => cmpVersion(n.version, installed) > 0).length : 0),
+    () => (installed ? notes.filter((n) => !n.prerelease && cmpVersion(n.version, installed) > 0).length : 0),
     [notes, installed]
   )
   const publishedAt = formatDate(info?.publishedAt ?? notes[0]?.publishedAt)

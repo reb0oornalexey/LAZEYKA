@@ -29,6 +29,7 @@ import { physicalSourceIp } from './core-probe'
 import { getGameFilterVars } from './zapret-service-settings'
 import {
   clearOwnWinwsForProbe,
+  requireLegacyZapretEngine,
   ensureWinDivertReady,
   getZapretStatus,
   isWinwsRunning,
@@ -277,6 +278,7 @@ export interface CheckReport {
 let checkAbort: AbortController | null = null
 
 export async function checkModel(raw: unknown): Promise<CheckReport> {
+  requireLegacyZapretEngine()
   const model = normalizeModel(raw)
   const ac = new AbortController()
   checkAbort = ac
@@ -383,6 +385,7 @@ function whyText(model: StrategyModel, summary: { sni: boolean; stall: boolean }
 }
 
 export function startAutopick(): AutopickState {
+  requireLegacyZapretEngine()
   if (process.platform !== 'win32') throw new Error('Автоподбор работает только в Windows')
   if (pickAbort) return pick
   const busy = zapretBusy()

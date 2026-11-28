@@ -349,7 +349,7 @@ function customDnsFile(): string {
   return path.join(dataDir(), 'custom-dns.json')
 }
 
-function loadCustomProviders(): DohProvider[] {
+export function loadCustomProviders(): DohProvider[] {
   try {
     if (!existsSync(customDnsFile())) return []
     const raw = JSON.parse(readFileSync(customDnsFile(), 'utf-8')) as DohProvider[]

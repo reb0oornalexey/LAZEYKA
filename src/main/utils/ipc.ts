@@ -144,6 +144,8 @@ import {
 } from '../core/split-tunneling'
 import {
   getZapretStatus,
+  getWindowsZapretEngine,
+  requireLegacyZapretEngine,
   startZapret,
   stopZapret,
   restartZapret,
@@ -415,6 +417,7 @@ export function registerIpcMainHandlers(): void {
 
   // ---- Zapret -------------------------------------------------------------
   ipcMain.handle('zapret:status', h(() => getZapretStatus()))
+  ipcMain.handle('zapret:engine', h(() => getWindowsZapretEngine()))
   ipcMain.handle('zapret:listStrategies', h(() => listStrategies()))
   ipcMain.handle('zapret:linuxUserLists', h(() => getLinuxZapretUserLists()))
   ipcMain.handle('zapret:saveLinuxUserLists', h((input) =>
@@ -492,7 +495,7 @@ export function registerIpcMainHandlers(): void {
   ipcMain.handle('zapret:installWindowsService', h(async (strategy) => {
     // Служба запускает winws с правами системы: только стратегия из папки Zapret.
     const name =
-      (typeof strategy === 'string' && strategy) || (await getAppConfig()).zapret?.activeStrategy || 'general (ALT).bat'
+      (typeof strategy === 'string' && strategy) || (await getAppConfig()).zapret?.activeStrategy || 'general.bat'
     return installZapretWindowsService(validateStrategyName(name, listStrategyFiles(zapretBundleDirForCheck())))
   }))
   ipcMain.handle('zapret:removeWindowsService', h(() => removeZapretWindowsService()))
@@ -931,7 +934,10 @@ export function registerIpcMainHandlers(): void {
   }))
 
   // ---- Strategy Builder --------------------------------------------------
-  ipcMain.handle('builder:generateStrategy', h((config) => generateCustomStrategyBat(config as any)))
+  ipcMain.handle('builder:generateStrategy', h((config) => {
+    requireLegacyZapretEngine()
+    return generateCustomStrategyBat(config as any)
+  }))
 
   // ---- Domain-based Split Tunneling --------------------------------------
   ipcMain.handle('splitTunneling:getConfig', h(() => loadSplitTunnelingConfig()))
