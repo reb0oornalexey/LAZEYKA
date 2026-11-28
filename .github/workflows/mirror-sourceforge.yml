@@ -5,7 +5,7 @@ name: mirror-sourceforge
 # Что кладётся (структура повторяет GitHub, LAZEYKA сама строит адрес зеркала):
 #   /<tag>/<файл> — релизы LAZEYKA (.exe, .7z, .dmg). Их SourceForge и так
 #     забирает сам (Import from GitHub); здесь — подстраховка, если синхронизация
-#     отстала: докладываем только то, чего ещё нет;
+#     отстала: сверяем содержимое файлов релиза и обновляем изменившиеся;
 #   /mirror/<owner>/<repo>/<tag>/<файл>
 #   - компоненты: Zapret (Flowseal), Zapret для macOS, TgWsProxy (архив исходников),
 #     ядра sing-box-lx и Xray — раз в сутки, только новые версии.
@@ -17,9 +17,16 @@ name: mirror-sourceforge
 #   variable SF_PROJECT — имя проекта на SourceForge (по умолчанию «lazeyka»).
 
 on:
+  release:
+    types: [published]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Тег релиза (в том числе черновика)
+        required: false
+        type: string
   workflow_run:
-    workflows: [build-mac]
+    workflows: [build-mac, build-linux]
     types: [completed]
   schedule:
     - cron: '17 3 * * *'
@@ -37,6 +44,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       SF_PROJECT: ${{ vars.SF_PROJECT || 'lazeyka' }}
+      RELEASE_TAG: ${{ inputs.release_tag || github.event.release.tag_name || github.event.workflow_run.head_branch || '' }}
     steps:
       - name: Проверка настроек
         id: cfg
@@ -58,7 +66,10 @@ jobs:
         if: steps.cfg.outputs.skip != '1'
         run: |
           set -e
-          TAG=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)
+          TAG="$RELEASE_TAG"
+          if [[ ! "$TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            TAG=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)
+          fi
           echo "TAG=$TAG" >> "$GITHUB_ENV"
           mkdir -p "own/$TAG"
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" -D "own/$TAG" \
@@ -90,10 +101,26 @@ jobs:
       - name: Загрузка на SourceForge
         if: steps.cfg.outputs.skip != '1'
         run: |
-          rsync -av --ignore-existing -e "ssh -i ~/.ssh/sf" own/ \
+          rsync -av --checksum -e "ssh -i ~/.ssh/sf" own/ \
             "${{ secrets.SF_USER }}@frs.sourceforge.net:/home/frs/project/$SF_PROJECT/"
           rsync -av --ignore-existing -e "ssh -i ~/.ssh/sf" out/ \
             "${{ secrets.SF_USER }}@frs.sourceforge.net:/home/frs/project/$SF_PROJECT/mirror/"
+
+      - name: Проверка установщика Windows на зеркале
+        if: steps.cfg.outputs.skip != '1' && (github.event_name == 'release' || github.event_name == 'workflow_dispatch')
+        run: |
+          set -euo pipefail
+          expected=$(sha256sum "own/$TAG/LAZEYKA_x64.exe" | cut -d' ' -f1)
+          url="https://downloads.sourceforge.net/project/$SF_PROJECT/$TAG/LAZEYKA_x64.exe"
+          for attempt in 1 2 3 4; do
+            if curl -fsSL --connect-timeout 15 --max-time 90 -o mirror-installer.exe "$url" &&
+              echo "$expected  mirror-installer.exe" | sha256sum -c -; then
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "::error::На SourceForge ещё недоступен установщик с SHA-256 релиза $TAG."
+          exit 1
 
       - name: Ссылка на зеркало в описании релиза
         if: steps.cfg.outputs.skip != '1'

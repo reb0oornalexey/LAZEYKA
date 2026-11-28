@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, writeFileSync, statSync, createWriteStream, unlinkSync } from 'fs'
+import { existsSync, mkdirSync, writeFileSync, statSync, createReadStream, createWriteStream, renameSync, unlinkSync } from 'fs'
 import { once } from 'node:events'
 import { Readable } from 'node:stream'
 import { spawn } from 'child_process'
@@ -328,15 +328,14 @@ async function downloadToFile(
   dest: string,
   onProgress: (received: number, total: number | null) => void
 ): Promise<number> {
-  let received = 0
-  let total: number | null = null
   let lastError: unknown = null
-  // Зеркало SourceForge: если GitHub медленный (или не отдаёт файл) —
-  // переходим туда и качаем с нуля (докачка между разными серверами опасна).
-  let currentUrl = url
   const mirrorUrl = sourceforgeUrlFor(url)
+  const mirrorDest = `${dest}.sourceforge.part`
   let onMirror = false
-  let slow = false
+  let triedMirror = false
+  let githubSpeed = 0
+  let mirrorError: string | undefined
+  const expected = knownDigests.get(url)
 
   // Попытки считаются не подряд, а «впустую». Соединение, которое рвётся
   // каждые двадцать мегабайт, при жёстком лимите в четыре попытки никогда бы
@@ -344,117 +343,140 @@ async function downloadToFile(
   // дело. Пока байты идут, счётчик обнуляется; упирается он только в общий
   // потолок, чтобы мёртвая сеть не крутила цикл бесконечно.
   let fruitless = 0
-  for (let total_attempts = 0; total_attempts < MAX_TOTAL_ATTEMPTS; total_attempts++) {
-    const receivedBefore = received
-    // Сторож простоя: свой контроллер на попытку, но внешняя отмена рвёт всё.
-    const controller = new AbortController()
-    const external = downloadAbort
-    const onExternalAbort = (): void => controller.abort()
-    external?.signal.addEventListener('abort', onExternalAbort, { once: true })
+  try {
+    for (let total_attempts = 0; total_attempts < MAX_TOTAL_ATTEMPTS; total_attempts++) {
+      const attemptDest = onMirror ? mirrorDest : dest
+      const receivedBefore = existsSync(attemptDest) ? statSync(attemptDest).size : 0
+      let received = receivedBefore
+      let total: number | null = null
+      let slow = false
+      // Сторож простоя: свой контроллер на попытку, но внешняя отмена рвёт всё.
+      const controller = new AbortController()
+      const external = downloadAbort
+      const onExternalAbort = (): void => controller.abort()
+      external?.signal.addEventListener('abort', onExternalAbort, { once: true })
 
-    let stallTimer: NodeJS.Timeout | null = null
-    const armStall = (): void => {
-      if (stallTimer) clearTimeout(stallTimer)
-      stallTimer = setTimeout(() => controller.abort(), STALL_TIMEOUT_MS)
-      stallTimer.unref?.()
-    }
+      let stallTimer: NodeJS.Timeout | null = null
+      const armStall = (): void => {
+        if (stallTimer) clearTimeout(stallTimer)
+        stallTimer = setTimeout(() => controller.abort(), onMirror ? STALL_TIMEOUT_MS / 2 : STALL_TIMEOUT_MS)
+        stallTimer.unref?.()
+      }
 
-    try {
-      // Докачиваем с реального размера файла, а не со счётчика в памяти:
-      // при обрыве часть буфера могла не попасть на диск, и файл выходил
-      // «с дыркой», которую NSIS потом отвергал по CRC.
-      if (received > 0) {
-        try {
-          received = existsSync(dest) ? statSync(dest).size : 0
-        } catch {
+      try {
+        if (external?.signal.aborted) throw new Error('Загрузка отменена')
+        const headers: Record<string, string> = { 'User-Agent': REQUEST_HEADERS['User-Agent'] }
+        if (received > 0) headers.Range = `bytes=${received}-`
+
+        armStall()
+        // Е6: через VPN INCY, если так настроено и он подключён (иначе напрямую, как раньше).
+        const res = await updateFetch(onMirror && mirrorUrl ? mirrorUrl : url, { headers, signal: controller.signal, redirect: 'follow' })
+
+        if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        if (!res.body) throw new Error('Пустой ответ сервера')
+        if (/^text\/html\b/i.test(res.headers.get('content-type') ?? '')) throw new Error('Вместо установщика получена веб-страница')
+        if (res.status === 206) {
+          const range = /^bytes (\d+)-(\d+)\/(\d+|\*)$/i.exec(res.headers.get('content-range') ?? '')
+          if (!range || Number(range[1]) !== received) throw new Error('Сервер вернул неверный диапазон файла')
+          if (range[3] !== '*') total = Number(range[3])
+        } else {
+          // Сервер вернул целый файл в ответ на Range.
           received = 0
         }
-      }
-      const headers: Record<string, string> = { 'User-Agent': REQUEST_HEADERS['User-Agent'] }
-      if (received > 0) headers.Range = `bytes=${received}-`
 
-      armStall()
-      // Е6: через VPN INCY, если так настроено и он подключён (иначе напрямую, как раньше).
-      const res = await updateFetch(currentUrl, { headers, signal: controller.signal, redirect: 'follow' })
+        const len = Number(res.headers.get('content-length'))
+        if (total === null && Number.isFinite(len) && len > 0) total = received + len
+        const expectedSize = expected?.size
+        if (expectedSize && total !== null && total !== expectedSize) throw new Error('Размер ответа отличается от размера установщика')
 
-      // Докачку попросили, но сервер отдал файл целиком — начинаем заново,
-      // иначе в файл дописались бы байты с начала и он стал бы мусором.
-      if (received > 0 && res.status !== 206) received = 0
-
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      if (!res.body) throw new Error('Пустой ответ сервера')
-
-      const len = Number(res.headers.get('content-length'))
-      if (Number.isFinite(len) && len > 0) total = received + len
-
-      const ws = createWriteStream(dest, { flags: received > 0 ? 'a' : 'w' })
-      const attemptStart = Date.now()
-      const attemptFrom = received
-      try {
-        for await (const chunk of Readable.fromWeb(res.body as never)) {
-          armStall()
-          received += (chunk as Buffer).length
-          if (!onMirror && mirrorUrl) {
+        const ws = createWriteStream(attemptDest, { flags: received > 0 ? 'a' : 'w' })
+        const attemptStart = Date.now()
+        const attemptFrom = received
+        try {
+          for await (const chunk of Readable.fromWeb(res.body as never)) {
+            armStall()
+            received += (chunk as Buffer).length
+            if (!ws.write(chunk)) await once(ws, 'drain')
+            onProgress(received, total)
             const ms = Date.now() - attemptStart
-            if (ms > MIRROR_PROBE_MS && (received - attemptFrom) / (ms / 1000) < MIRROR_MIN_BYTES_PER_SEC) {
+            const speed = (received - attemptFrom) * 1000 / ms
+            const minSpeed = onMirror ? githubSpeed / 2 : MIRROR_MIN_BYTES_PER_SEC
+            if (received !== total && mirrorUrl && (onMirror || !triedMirror) && ms >= MIRROR_PROBE_MS && speed < minSpeed) {
               slow = true
-              throw new Error(`GitHub качает слишком медленно (${Math.round((received - attemptFrom) / 1024 / (ms / 1000))} КБ/с)`)
+              if (!onMirror) githubSpeed = speed
+              const source = onMirror ? 'SourceForge' : 'GitHub'
+              throw new Error(`${source} качает слишком медленно (${Math.round(speed / 1024)} КБ/с)`)
             }
           }
-          if (!ws.write(chunk)) await once(ws, 'drain')
-          onProgress(received, total)
+          ws.end()
+          await once(ws, 'finish')
+        } finally {
+          if (!ws.closed) {
+            ws.destroy()
+            await once(ws, 'close').catch(() => void 0)
+          }
         }
-        ws.end()
-        await once(ws, 'finish')
+
+        if (total !== null && received !== total) {
+          throw new Error(`соединение оборвалось на ${received} из ${total} байт`)
+        }
+        if (onMirror) {
+          if (expected?.sha256) {
+            const hash = createHash('sha256')
+            for await (const chunk of createReadStream(mirrorDest, { signal: external?.signal })) hash.update(chunk)
+            if (hash.digest('hex') !== expected.sha256) throw new Error('Контрольная сумма зеркала не совпала')
+          }
+          renameSync(mirrorDest, dest)
+        }
+        return received
+      } catch (e) {
+        lastError = e
+        if (external?.signal.aborted) {
+          const err = new Error('Загрузка отменена') as Error & { cancelled?: boolean }
+          err.cancelled = true
+          throw err
+        }
+
+        const serverError = /HTTP [45]\d\d|неверный диапазон|веб-страница|Размер ответа|Контрольная сумма зеркала/.test(String(e))
+        const shouldSwitch = slow || controller.signal.aborted || serverError || fruitless >= 1
+        if (mirrorUrl && shouldSwitch && (onMirror || !triedMirror)) {
+          if (onMirror) mirrorError = describeNetworkError(e)
+          onMirror = !onMirror
+          triedMirror = true
+          const source = onMirror ? 'зеркало SourceForge' : 'GitHub'
+          appLog('warn', `[update] ${e instanceof Error ? e.message : String(e)} — переключаюсь на ${source}`)
+          onProgress(onMirror ? 0 : (existsSync(dest) ? statSync(dest).size : 0), expected?.size ?? null)
+          fruitless = 0
+          continue
+        }
+
+        if (received > receivedBefore) {
+          fruitless = 0
+          appLog(
+            'info',
+            `[update] соединение оборвалось на ${Math.round(received / 1048576)} МБ, продолжаем с того же места`
+          )
+        } else {
+          fruitless++
+        }
+        if (fruitless >= MAX_FRUITLESS_ATTEMPTS) break
+
+        // Пауза перед повтором растёт, чтобы не биться в мёртвую сеть подряд.
+        await new Promise((r) => setTimeout(r, Math.min(fruitless + 1, 4) * 1500))
       } finally {
-        if (!ws.closed) {
-          ws.destroy()
-          await once(ws, 'close').catch(() => void 0)
-        }
+        controller.abort()
+        if (stallTimer) clearTimeout(stallTimer)
+        external?.signal.removeEventListener('abort', onExternalAbort)
       }
-
-      if (total !== null && received < total) {
-        throw new Error(`соединение оборвалось на ${received} из ${total} байт`)
-      }
-      return received
-    } catch (e) {
-      lastError = e
-      if (external?.signal.aborted) {
-        const err = new Error('Загрузка отменена') as Error & { cancelled?: boolean }
-        err.cancelled = true
-        throw err
-      }
-
-      if (!onMirror && mirrorUrl && (slow || fruitless >= 1 || /HTTP (4|5)\d\d/.test(String(e)))) {
-        appLog('warn', `[update] ${e instanceof Error ? e.message : String(e)} — переключаюсь на зеркало SourceForge`)
-        onMirror = true
-        currentUrl = mirrorUrl
-        received = 0
-        total = null
-        fruitless = 0
-        continue
-      }
-
-      if (received > receivedBefore) {
-        fruitless = 0
-        appLog(
-          'info',
-          `[update] соединение оборвалось на ${Math.round(received / 1048576)} МБ, продолжаем с того же места`
-        )
-      } else {
-        fruitless++
-      }
-      if (fruitless >= MAX_FRUITLESS_ATTEMPTS) break
-
-      // Пауза перед повтором растёт, чтобы не биться в мёртвую сеть подряд.
-      await new Promise((r) => setTimeout(r, Math.min(fruitless + 1, 4) * 1500))
-    } finally {
-      if (stallTimer) clearTimeout(stallTimer)
-      external?.signal.removeEventListener('abort', onExternalAbort)
     }
-  }
 
-  throw new Error(lastError instanceof Error ? lastError.message : String(lastError))
+    if (mirrorError) {
+      throw new Error(`GitHub: ${describeNetworkError(lastError)}. SourceForge: ${mirrorError}`)
+    }
+    throw new Error(lastError instanceof Error ? lastError.message : String(lastError))
+  } finally {
+    try { unlinkSync(mirrorDest) } catch { /* временный файл уже убран или недоступен */ }
+  }
 }
 
 /**
