@@ -10,6 +10,8 @@ import RouteMemoryCard from '@renderer/components/incy/route-memory-card'
 import { SubscriptionProviderInfo, NodeProviderFragmentNote } from '@renderer/components/incy/provider-info'
 import { WindowedRows } from '@renderer/components/incy/windowed-rows'
 import { IncyConsole, BusyLine, type ConnMode, type RouteMode } from '@renderer/components/incy/incy-console'
+import IncyCoreUpdates from '@renderer/components/incy/incy-core-updates'
+import { platform } from '@renderer/utils/init'
 import { SubscriptionTile, SubAnnouncements, SubLinks } from '@renderer/components/incy/subscription-tile'
 import { AutoSelectTile } from '@renderer/components/incy/auto-select-tile'
 import { SpeedTile } from '@renderer/components/incy/speed-tile'
@@ -2467,6 +2469,11 @@ export default function IncyPage(): React.ReactElement {
                   : null
               }
               pingMs={activeOrSelectedNode?.latencyMs ?? null}
+              coreLabel={isConnected && status.coreTopology ? {
+                SINGBOX_ONLY: 'Ядро: sing-box',
+                XRAY_ONLY: 'Ядро: Xray',
+                CHAINED: 'TUN: sing-box → Xray'
+              }[status.coreTopology] : undefined}
               connectedAt={status.connectedAt}
               dialLabel={isBusy ? (pendingAction === 'disconnect' ? 'Отключение…' : 'Подключение…') : isConnected ? 'Отключить VPN' : 'Подключить VPN'}
               dialDisabled={isBusy}
@@ -3258,6 +3265,7 @@ export default function IncyPage(): React.ReactElement {
         {/* TAB 3: SETTINGS (Full INCY Options) */}
         {activeTab === 'settings' && settings && (
           <div className="space-y-4">
+            {platform === 'win32' && <IncyCoreUpdates />}
             <NodeChainCard
               onChanged={loadData}
               exitKey={status.activeNodeId || status.selectedNodeId || null}

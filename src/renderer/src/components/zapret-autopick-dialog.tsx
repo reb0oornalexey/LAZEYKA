@@ -9,6 +9,7 @@ import { LiveNumber, type LzTone } from '@renderer/components/lz'
 import { ScoreCells } from '@renderer/components/zapret/score-cells'
 import { cn, POWER_ON_BANNER_STYLE } from '@renderer/lib/utils'
 import { useZapretLab } from '@renderer/store/zapret-lab-store'
+import type { StrategyTestProgress } from '@renderer/utils/ipc'
 import {
   isAutopickRunning,
   labActivate,
@@ -101,8 +102,43 @@ const VERDICT_TONE: Record<string, string> = {
 }
 
 /** Окно автоподбора: прогресс по шагам, «Остановить», итог с «Сохранить как…» и «Включить». */
-const ZapretAutopickDialog: React.FC = () => {
-  const { autopick: s, autopickOpen, setAutopickOpen, refreshCustom } = useZapretLab()
+type DialogState = Omit<AutopickState, 'tries'> & {
+  tries: Omit<AutopickState['tries'][number], 'family'>[]
+}
+
+function stateForZapret2(progress: StrategyTestProgress | null): DialogState {
+  const pick = progress?.autopick
+  const report = progress?.report
+  const best = report?.bestStrategy
+  const outcome = best ? report?.results[best] : undefined
+  return {
+    phase: progress?.phase === 'completed' ? 'done' : progress?.phase === 'error' || progress?.phase === 'stopped' ? progress.phase : pick?.stage ?? 'diagnose',
+    startedAt: pick?.startedAt,
+    finishedAt: report ? report.ranAt + report.durationMs : undefined,
+    current: progress?.strategy?.replace(/\.bat$/i, ''),
+    step: progress?.current ?? 0,
+    totalSteps: progress?.total ?? 0,
+    diag: pick?.baseline?.map(({ id, label, ok }) => ({ id, label, verdict: ok ? 'ok' : 'other', text: ok ? 'Открывается' : 'Нет ответа без Zapret' })),
+    tries: Object.entries(report?.results ?? progress?.done ?? {}).map(([file, value]) => ({
+      label: file.replace(/\.bat$/i, ''), score: value.score, allOpen: value.okCount === value.totalCount,
+      okChecks: value.okCount, totalChecks: value.totalCount
+    })),
+    outcome: report?.keptCurrent ? 'kept' : outcome ? (outcome.okCount === outcome.totalCount ? 'found' : 'partial') : 'nothing',
+    result: outcome ? {
+      targets: [], score: outcome.score, okChecks: outcome.okCount, totalChecks: outcome.totalCount,
+      allOpen: outcome.okCount === outcome.totalCount
+    } : undefined,
+    modelLabel: best?.replace(/\.bat$/i, ''),
+    why: report?.keptCurrent ? 'Подбор не нашёл варианта, который сохраняет уже открывающиеся сайты и дополнительно открывает новые.' : undefined,
+    message: progress?.message
+  }
+}
+
+const ZapretAutopickDialog: React.FC<{
+  version2?: { progress: StrategyTestProgress | null; stop: () => void; restart: () => void }
+}> = ({ version2 }) => {
+  const { autopick, autopickOpen, setAutopickOpen, refreshCustom } = useZapretLab()
+  const s: DialogState | null = version2 ? stateForZapret2(version2.progress) : autopick
   const [name, setName] = useState('')
   const [busy, setBusy] = useState<'save' | 'enable' | null>(null)
   const [savedFile, setSavedFile] = useState<string | null>(null)
@@ -165,6 +201,7 @@ const ZapretAutopickDialog: React.FC = () => {
   }
 
   const restart = (): void => {
+    if (version2) { version2.restart(); return }
     void labAutopickStart().catch((e) => toast.error('Автоподбор не запущен', { description: e instanceof Error ? e.message : String(e) }))
   }
 
@@ -215,7 +252,9 @@ const ZapretAutopickDialog: React.FC = () => {
         : 'не удалось'
 
   const outcomeTitle =
-    s?.outcome === 'found'
+    s?.outcome === 'kept'
+      ? 'Текущая стратегия лучше или равна'
+      : s?.outcome === 'found'
       ? 'Найдена рабочая стратегия'
       : s?.outcome === 'partial'
         ? 'Найдена стратегия, которая открывает не всё'
@@ -279,7 +318,7 @@ const ZapretAutopickDialog: React.FC = () => {
                 </h2>
                 <p className="mt-1 text-[12.5px] leading-relaxed text-muted-foreground">
                   {running
-                    ? 'Zapret на время подбора выключен, потом вернётся как был. Обычно до минуты-двух.'
+                    ? version2 ? 'Сначала проверяю сайты напрямую, затем стратегии и параметры лучшей.' : 'Zapret на время подбора выключен, потом вернётся как был. Обычно до минуты-двух.'
                     : s.phase === 'stopped'
                       ? 'Zapret возвращён в прежнее состояние.'
                       : s.phase === 'error'
@@ -318,7 +357,7 @@ const ZapretAutopickDialog: React.FC = () => {
                 <div>
                   <div className="flex items-baseline justify-between gap-3 text-[12.5px]">
                     <span className="min-w-0 truncate font-semibold text-foreground">
-                      {s.phase === 'diagnose' || s.tries.length === 0 ? (s.current ?? 'Готовлюсь…') : PHASES[Math.min(pi, 2)].text}
+                      {version2 || s.phase === 'diagnose' || s.tries.length === 0 ? (s.current ?? PHASES[Math.min(pi, 2)].text) : PHASES[Math.min(pi, 2)].text}
                     </span>
                     <span className="shrink-0 text-muted-foreground tabular-nums">прошло {elapsed} с</span>
                   </div>
@@ -363,6 +402,21 @@ const ZapretAutopickDialog: React.FC = () => {
                         </span>
                       ))}
                     </div>
+                  )}
+                  {version2 && version2.progress?.report?.bestStrategy && !version2.progress.report.keptCurrent && (
+                    <Button size="sm" className="mt-3 h-9 rounded-lg text-xs" disabled={!!busy} onClick={async () => {
+                      const file = version2.progress?.report?.bestStrategy
+                      if (!file) return
+                      setBusy('enable')
+                      try {
+                        await labActivate(file)
+                        setAutopickOpen(false)
+                      } catch (error) {
+                        toast.error(error instanceof Error ? error.message : String(error))
+                      } finally { setBusy(null) }
+                    }}>
+                      <Power className="size-3.5" /> Включить
+                    </Button>
                   )}
                   {s.model && (
                     <div className="mt-3 flex flex-wrap items-center gap-2">
@@ -476,7 +530,8 @@ const ZapretAutopickDialog: React.FC = () => {
                   disabled={stopping}
                   onClick={() => {
                     setStopping(true)
-                    void labAutopickStop()
+                    if (version2) version2.stop()
+                    else void labAutopickStop()
                   }}
                 >
                   {stopping ? <Loader2 className="size-3.5 animate-spin" /> : <Square className="size-3.5" />}

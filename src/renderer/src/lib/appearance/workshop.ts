@@ -122,6 +122,16 @@ export const WS_COMPONENTS: WsComponent[] = [
     ])
   },
   {
+    id: 'adv-selects',
+    title: 'Выпадающие списки',
+    description: 'Фон, текст и подсветка пунктов',
+    states: ['normal'],
+    variants: main([
+      { title: 'Меню', slots: [s('select-menu-bg', 'Фон списка', 'Фон раскрытого списка всегда непрозрачный'), s('select-menu-fg', 'Текст пунктов')] },
+      { title: 'Подсветка', slots: [s('select-menu-hover', 'Пункт под курсором'), s('select-menu-selected', 'Выбранный пункт')] }
+    ])
+  },
+  {
     id: 'adv-switches',
     title: 'Переключатели',
     description: 'Включённый и выключенный',

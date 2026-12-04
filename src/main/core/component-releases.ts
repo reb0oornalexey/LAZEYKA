@@ -6,12 +6,15 @@ import { fetchGithubReleases, type GhAsset } from '../utils/github-release'
 import { getAppConfig } from '../config'
 import { tgwsCliPaths } from '../utils/dirs'
 import { ZAPRET_MAC_ASSET, ZAPRET_MAC_REPO, currentMacVersion } from './zapret-mac-updater'
+import { coreReleaseAsset, singBoxVersion, xrayVersion, type CoreId } from './incy-core-updater'
 
-export type UpdatableComponent = 'zapret' | 'tgws'
+export type UpdatableComponent = 'zapret' | 'tgws' | CoreId
 
 const REPOS: Record<UpdatableComponent, string> = {
   zapret: 'Flowseal/zapret-discord-youtube',
-  tgws: 'Flowseal/tg-ws-proxy'
+  tgws: 'Flowseal/tg-ws-proxy',
+  'sing-box': 'Leadaxe/sing-box-lx',
+  xray: 'XTLS/Xray-core'
 }
 
 export interface ComponentReleaseNote {
@@ -63,6 +66,31 @@ export async function getComponentReleaseHistory(
   page = 1,
   perPage = 6
 ): Promise<ComponentReleaseNote[]> {
+  if (component === 'sing-box' || component === 'xray') {
+    if (process.platform !== 'win32') return []
+    const targetPage = Math.min(12, Math.max(1, Math.floor(page) || 1))
+    const pageSize = Math.min(12, Math.max(1, Math.floor(perPage) || 6))
+    const [raw, installed] = await Promise.all([
+      fetchGithubReleases(REPOS[component], 1, Math.min(100, Math.max(24, targetPage * pageSize * 3))),
+      component === 'sing-box' ? singBoxVersion() : xrayVersion()
+    ])
+    return raw.flatMap((release) => {
+      const asset = coreReleaseAsset(component, release)
+      if (!asset || !release.tag_name) return []
+      const version = release.tag_name.replace(/^v/i, '')
+      return [{
+        tag: release.tag_name,
+        version,
+        title: release.name || release.tag_name,
+        body: release.body ?? '',
+        publishedAt: release.published_at,
+        url: release.html_url,
+        assetUrl: asset.browser_download_url,
+        prerelease: release.prerelease,
+        installed: installed === version
+      }]
+    }).slice((targetPage - 1) * pageSize, targetPage * pageSize)
+  }
   // macOS: история Zapret — релизы Mac-порта Flowseal.
   const repo = process.platform === 'darwin' && component === 'zapret' ? ZAPRET_MAC_REPO : REPOS[component]
   if (!repo) throw new Error(`Неизвестный компонент: ${component}`)

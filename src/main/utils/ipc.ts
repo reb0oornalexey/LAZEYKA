@@ -126,7 +126,7 @@ import {
   installGeoUpdate,
   areGeoDatabasesReady
 } from '../core/incy-geo-updater'
-import { checkCoreUpdates, installCoreUpdate } from '../core/incy-core-updater'
+import { cancelCoreUpdate, checkCoreUpdates, installCoreUpdate, resumeCoreAutoUpdates } from '../core/incy-core-updater'
 import { macServiceState, installMacService, uninstallMacService } from '../core/incy-mac-service'
 import { zapretMacServiceState, installZapretMacService, uninstallZapretMacService } from '../core/zapret-mac-service'
 import { afterZapretMacInstall } from '../core/zapret-mac'
@@ -138,6 +138,7 @@ import {
   buildIncyBackupLink
 } from '../core/incy-backup'
 import { generateCustomStrategyBat } from '../core/zapret-builder'
+import { deleteZapret2Strategy, listZapret2Templates, previewZapret2Strategy, saveZapret2Strategy } from '../core/zapret2-builder'
 import {
   loadSplitTunnelingConfig,
   saveSplitTunnelingConfig
@@ -160,6 +161,7 @@ import {
 } from '../core/zapret-updater'
 import {
   runStrategyTests,
+  testZapret2Draft,
   stopStrategyTests,
   clearStrategyTestResults,
   getStrategyTestResults,
@@ -187,6 +189,8 @@ import {
   runZapretDiagnostics,
   fixDiagnosticIssue,
   getZapretWindowsServiceStatus,
+  getYoutubeWsSettings,
+  setYoutubeWsMode,
   installZapretWindowsService,
   removeZapretWindowsService,
   checkZapretHostsFile,
@@ -408,7 +412,7 @@ export function registerIpcMainHandlers(): void {
     'component:releaseHistory',
     h((component, page, perPage) =>
       getComponentReleaseHistory(
-        component === 'tgws' ? 'tgws' : 'zapret',
+        component === 'tgws' || component === 'sing-box' || component === 'xray' ? component : 'zapret',
         typeof page === 'number' ? page : 1,
         typeof perPage === 'number' ? perPage : 6
       )
@@ -457,6 +461,13 @@ export function registerIpcMainHandlers(): void {
 
   // ---- Zapret service.bat settings (Game Filter / IPset Filter) ---------
   ipcMain.handle('zapret:getGameFilter', h(() => getGameFilterMode()))
+  ipcMain.handle('zapret:getYoutubeWs', h(() => getYoutubeWsSettings()))
+  ipcMain.handle('zapret:setYoutubeWs', h(async (mode) => {
+    const service = await getZapretWindowsServiceStatus()
+    const next = setYoutubeWsMode(mode)
+    if (!service.running && getZapretStatus().state === 'running') await restartZapret()
+    return next
+  }))
   // GameFilter и IPset читаются при запуске winws — работающий Zapret
   // перезапускаем, иначе переключатель действовал только «когда-нибудь».
   ipcMain.handle('zapret:setGameFilter', h(async (mode) => {
@@ -539,7 +550,7 @@ export function registerIpcMainHandlers(): void {
   ipcMain.handle('dns:providersInstant', h(() => providersInstant()))
   ipcMain.handle('dns:updateCustom', h((id, input) => updateCustomDnsProvider(String(id), input as any)))
   ipcMain.handle('dns:confirmMacProfile', h((id) => confirmMacDohProfile(String(id))))
-  ipcMain.handle('dns:applySystemDns', h((ip) => applySystemDns(String(ip) as any)))
+  ipcMain.handle('dns:applySystemDns', h((ip, useIpv6) => applySystemDns(String(ip), useIpv6 === true)))
   ipcMain.handle('dns:getSystemState', h(() => getSystemDnsState()))
   ipcMain.handle('dns:addCustom', h((input) => addCustomDnsProvider(input as any)))
   ipcMain.handle('dns:removeCustom', h((id) => removeCustomDnsProvider(String(id))))
@@ -613,11 +624,20 @@ export function registerIpcMainHandlers(): void {
     if (!st?.assetUrl || st.kind === 'none') {
       return { success: true, message: `Ядро уже последнее${st?.installed ? ` (${st.installed})` : ''}` }
     }
-    return installCoreUpdate('sing-box', st.assetUrl, st.latest)
+    return installCoreUpdate('sing-box', st.assetUrl, st.latest, { manual: true })
   }))
   ipcMain.handle('incy:installCoreUpdate', h((id, url, version) =>
-    installCoreUpdate(id as 'sing-box' | 'xray', String(url), version as string | undefined)
+    installCoreUpdate(id as 'sing-box' | 'xray', String(url), version as string | undefined, {
+      manual: true,
+      onStep: (message) => {
+        for (const window of BrowserWindow.getAllWindows()) {
+          if (!window.isDestroyed()) window.webContents.send('component:updateStep', { component: id, message })
+        }
+      }
+    })
   ))
+  ipcMain.handle('incy:cancelCoreUpdate', h((id) => cancelCoreUpdate(id as 'sing-box' | 'xray')))
+  ipcMain.handle('incy:resumeCoreAutoUpdates', h((id) => resumeCoreAutoUpdates(id as 'sing-box' | 'xray')))
   ipcMain.handle('incy:importInput', h(async (input, fileName) => {
     const res = await importIncyInput(String(input), typeof fileName === 'string' ? fileName : undefined)
     if (res.addedCount > 0) {
@@ -934,6 +954,11 @@ export function registerIpcMainHandlers(): void {
   }))
 
   // ---- Strategy Builder --------------------------------------------------
+  ipcMain.handle('zapret:builder2Templates', h(() => listZapret2Templates()))
+  ipcMain.handle('zapret:builder2Save', h((draft) => saveZapret2Strategy(draft)))
+  ipcMain.handle('zapret:builder2Delete', h((file) => deleteZapret2Strategy(file)))
+  ipcMain.handle('zapret:builder2Preview', h((draft) => previewZapret2Strategy(draft).text))
+  ipcMain.handle('zapret:builder2Check', h((draft) => testZapret2Draft(draft)))
   ipcMain.handle('builder:generateStrategy', h((config) => {
     requireLegacyZapretEngine()
     return generateCustomStrategyBat(config as any)

@@ -2,7 +2,6 @@ import React from 'react'
 import { Heart, Loader2, Star } from 'lucide-react'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { cn } from '@renderer/lib/utils'
-import { useHubStore } from '@renderer/store/hub-store'
 import { likeBlockedReason, likesOf, useGallerySocial } from '@renderer/store/gallery-social-store'
 import type { GalleryItem } from '@renderer/utils/hub-api'
 
@@ -21,10 +20,9 @@ export const LikeButton: React.FC<{ item: GalleryItem; look?: Look; className?: 
   const busy = useGallerySocial((s) => Boolean(s.busy[item.id]))
   const count = useGallerySocial((s) => likesOf(item, s.counts))
   const toggle = useGallerySocial((s) => s.toggleLike)
-  const stale = useHubStore((s) => Boolean(s.gallery?.stale))
-  const error = useHubStore((s) => Boolean(s.gallery?.error))
-  const blocked = likeBlockedReason(item, stale, error)
-  const tip = blocked ?? (liked ? 'Вам нравится эта тема. Нажмите, чтобы убрать лайк.' : 'Нравится? Поставьте лайк: по ним темы сортируются в «Популярных».')
+  const blocked = likeBlockedReason()
+  const action = liked ? 'Нажмите, чтобы убрать лайк.' : 'Нажмите, чтобы поставить лайк.'
+  const tip = blocked ?? (count === null ? `Счётчик пока недоступен. ${action}` : action)
   return (
     <Tooltip>
       <TooltipTrigger asChild>

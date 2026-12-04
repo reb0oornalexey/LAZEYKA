@@ -119,7 +119,7 @@ export interface AutopickState {
   diag?: { id: string; label: string; verdict: Verdict; text: string }[]
   problem?: { sni: boolean; stall: boolean; unfixable: Verdict[] }
   tries: { label: string; family: FamilyId; score: number; allOpen: boolean; okChecks: number; totalChecks: number; error?: string }[]
-  outcome?: 'found' | 'partial' | 'not-needed' | 'unfixable' | 'nothing'
+  outcome?: 'found' | 'partial' | 'not-needed' | 'unfixable' | 'nothing' | 'kept'
   model?: StrategyModel
   modelLabel?: string
   why?: string
@@ -147,5 +147,5 @@ export const labAutopickStop = (): Promise<boolean> => invoke('zapretlab:autopic
 export const labAutopickState = (): Promise<AutopickState> => invoke('zapretlab:autopickState')
 export const labActivate = (file: string): Promise<void> => invoke('zapretlab:activate', file)
 
-export const isAutopickRunning = (s: AutopickState | null): boolean =>
+export const isAutopickRunning = (s: Pick<AutopickState, 'phase'> | null): boolean =>
   !!s && (s.phase === 'diagnose' || s.phase === 'families' || s.phase === 'refine')

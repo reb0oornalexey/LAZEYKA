@@ -69,6 +69,18 @@ export function derivedFromOverrides(overrides: Record<string, string>, base: Re
   return out
 }
 
+function selectMenuColors(tokens: Record<string, string>): Record<string, string> {
+  const background = tokens['select-menu-bg'] ?? tokens.popover
+  const solid = parseColor(background)
+  const text = tokens['select-menu-fg'] ?? tokens['popover-foreground']
+  return {
+    'select-menu-bg': solid ? formatColor({ ...solid, a: 1 }) : background,
+    'select-menu-fg': text,
+    'select-menu-hover': tokens['select-menu-hover'] ?? withAlpha(text, 0.12),
+    'select-menu-selected': tokens['select-menu-selected'] ?? withAlpha(tokens.primary, 0.16)
+  }
+}
+
 export function effectiveTokens(
   s: AppearanceSnapshot,
   custom: CustomAppearanceTheme[],
@@ -78,7 +90,8 @@ export function effectiveTokens(
   // «Акцент из Windows» включён — он главнее своих правок акцентного цвета:
   // раньше любая ручная правка primary молча перекрывала акцент системы, и
   // переключатель «ничего не делал».
-  return { ...base, ...derivedFromOverrides(s.tokens, base), ...s.tokens, ...(accent ? accentTokens(accent) : {}) }
+  const tokens = { ...base, ...derivedFromOverrides(s.tokens, base), ...s.tokens, ...(accent ? accentTokens(accent) : {}) }
+  return { ...tokens, ...selectMenuColors(tokens) }
 }
 
 export function fontStack(settings: AppearanceSettings): string | null {
@@ -153,6 +166,10 @@ export function liveVars(
   const eff: Record<string, string> = { [key]: value, ...deriveFor(key, value, { card }) }
   // Явные правки пользователя зависимых значений важнее производных.
   for (const k of Object.keys(eff)) if (k !== key && s.tokens[k] !== undefined) delete eff[k]
+  if (key.startsWith('select-menu-') || ['card', 'popover', 'foreground', 'primary'].includes(key)) {
+    const current = effectiveTokens({ ...s, tokens: { ...s.tokens, [key]: value } }, custom, accent)
+    Object.assign(eff, selectMenuColors(current))
+  }
   const vars: Record<string, string> = {}
   for (const [k, v] of Object.entries(eff)) if (VALID_KEYS.has(k) && isSafeCssValue(v)) vars[`--${k}`] = v
   withPanelAlpha(vars, { ...base, ...eff }, s.settings)

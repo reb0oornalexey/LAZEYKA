@@ -42,6 +42,7 @@ import {
 } from './zapret-logic'
 import { listStrategyFiles, readStrategyDir, validateStrategyName, type StrategyDescriptor } from './zapret-strategy'
 import { ensureCustomMaterialized } from './zapret-custom'
+import { ensureZapret2CustomMaterialized, isZapret2CustomFile, missingZapretLua } from './zapret2-builder'
 import { detectZapretEngine, strategyEngine, ZAPRET_ENGINE_FILES } from './zapret-engine-kind'
 import { claimZapretBusy, releaseZapretBusy } from './zapret-busy'
 import { applyLinuxZapretStrategy, linuxZapretSystemState, listLinuxStrategies, resolveLinuxStrategy, stopLinuxZapret } from './zapret-linux'
@@ -123,7 +124,8 @@ export function listStrategies(): StrategyDescriptor[] {
   const dir = zapretBundleDir()
   if (!existsSync(dir)) return []
   // Свои стратегии из конструктора: пропавший после обновления сборки .bat пишется заново.
-  ensureCustomMaterialized()
+  if (detectZapretEngine(dir) === 'winws2.exe') ensureZapret2CustomMaterialized(dir)
+  else ensureCustomMaterialized()
   return readStrategyDir(dir)
 }
 
@@ -167,7 +169,8 @@ async function installBundle(
     ? generalPath.slice(0, generalPath.lastIndexOf('/') + 1)
     : ''
 
-  const engine = strategyEngine(generalEntry.getData().toString('utf-8'))
+  const generalText = generalEntry.getData().toString('utf-8')
+  const engine = strategyEngine(generalText)
   const expectedBin = `${rootPrefix}bin/${engine}`
   const hasBin = entries.some(
     (e) => !e.isDirectory && normalize(e.entryName).toLowerCase() === expectedBin.toLowerCase()
@@ -328,9 +331,14 @@ async function installBundle(
       }
       if (existsSync(currentBundleDir)) {
         for (const f of readdirSync(currentBundleDir)) {
-          if (!/^general \(.+\)\.bat$/i.test(f)) continue
+          if (!/^general \(.+\)\.bat$/i.test(f) || isZapret2CustomFile(f)) continue
           const target = path.join(staging, f)
-          if (!existsSync(target)) writeFileSync(target, readFileSync(path.join(currentBundleDir, f)))
+          if (existsSync(target)) continue
+          const previous = readFileSync(path.join(currentBundleDir, f))
+          const text = previous.toString('utf-8')
+          if (/^general \(YouTube WS2?\)\.bat$/i.test(f) && /%YoutubeWSProfile%/i.test(generalText)) continue
+          if (strategyEngine(text) === 'winws2.exe' && missingZapretLua(staging, text)) continue
+          writeFileSync(target, previous)
         }
       }
     } catch (e) {
@@ -359,11 +367,8 @@ async function installBundle(
 
     for (const strategy of readStrategyDir(staging)) {
       const content = readFileSync(path.join(staging, strategy.file), 'utf-8')
-      for (const match of content.matchAll(/%LUA%([\w.-]+\.lua)/gi)) {
-        if (!existsSync(path.join(staging, 'lua', match[1]))) {
-          throw new Error(`Неполная сборка Zapret: не найден lua/${match[1]}`)
-        }
-      }
+      const missing = missingZapretLua(staging, content)
+      if (missing) throw new Error(`Неполная сборка Zapret: не найден lua/${missing}`)
     }
   } catch (e) {
     rmSync(staging, { recursive: true, force: true })
@@ -411,8 +416,8 @@ async function installBundle(
   const active = cfg.zapret?.activeStrategy
   const remembered = cfg.zapret?.strategyByEngine?.[engine]
   const available = list.map((strategy) => strategy.file)
-  const nextActive = switchingEngine && active
-    ? [remembered, active, 'general.bat'].find((file) => file && available.includes(file))
+  const nextActive = active && (switchingEngine || !available.includes(active))
+    ? [switchingEngine ? remembered : undefined, active, 'general.bat'].find((file) => file && available.includes(file))
     : active
   const configChanged = Boolean(installedVersion || nextActive !== active)
   try {

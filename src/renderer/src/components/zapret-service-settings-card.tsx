@@ -18,7 +18,8 @@ import {
   Sparkles,
   Stethoscope,
   Trash2,
-  Wrench
+  Wrench,
+  Youtube
 } from 'lucide-react'
 import { Button } from '@renderer/components/ui/button'
 import GamePortsEditor from '@renderer/components/game-ports-editor'
@@ -29,6 +30,9 @@ import { cn, POWER_ON_BANNER_STYLE } from '@renderer/lib/utils'
 import {
   zapretGetGameFilter,
   zapretSetGameFilter,
+  zapretGetYoutubeWs,
+  zapretSetYoutubeWs,
+  type YoutubeWsSettings,
   zapretGetIpsetFilter,
   zapretSetIpsetFilter,
   zapretUpdateIpsetList,
@@ -108,6 +112,8 @@ const ZapretServiceSettingsCard: React.FC<Props> = ({
   const [ipset, setIpset] = useState<IpsetFilterSnapshot | null>(null)
   const [fakes, setFakes] = useState<ActiveFakesState | null>(null)
   const [serviceStatus, setServiceStatus] = useState<ZapretServiceStatus | null>(null)
+  const [youtubeWs, setYoutubeWs] = useState<YoutubeWsSettings | null>(null)
+  const [busyYoutubeWs, setBusyYoutubeWs] = useState(false)
   const [hostsResult, setHostsResult] = useState<HostsCheckResult | null>(null)
   const [diagnostics, setDiagnostics] = useState<DiagnosticReport | null>(null)
 
@@ -159,7 +165,21 @@ const ZapretServiceSettingsCard: React.FC<Props> = ({
     if (loadedRef.current) return
     loadedRef.current = true
     void refresh()
+    void zapretGetYoutubeWs().then(setYoutubeWs).catch(() => setYoutubeWs(null))
   }, [])
+
+  const changeYoutubeWs = async (mode: string): Promise<void> => {
+    if (busyYoutubeWs || mode === youtubeWs?.mode) return
+    setBusyYoutubeWs(true)
+    try {
+      setYoutubeWs(await zapretSetYoutubeWs(mode))
+      toast.success('Режим YouTube WS сохранён')
+    } catch (error) {
+      toast.error('Не удалось изменить YouTube WS', { description: error instanceof Error ? error.message : String(error) })
+    } finally {
+      setBusyYoutubeWs(false)
+    }
+  }
 
   const pickGameFilter = async (mode: GameFilterMode): Promise<void> => {
     if (busyGame || mode === gameFilter) return
@@ -502,6 +522,22 @@ const ZapretServiceSettingsCard: React.FC<Props> = ({
         data-tour="zapret-settings"
       >
         <Rows>
+          {youtubeWs && (
+            <SettingRow
+              id="zapret-youtube-ws"
+              icon={<Youtube />}
+              title="YouTube WS"
+              desc={serviceStatus?.installed ? 'Для службы применится после переустановки' : 'Режим загрузки видео YouTube'}
+              hint="Дополнительный профиль Flowseal для загрузки видео YouTube. Некоторые режимы могут снизить скорость. Проверяйте воспроизведение самого ролика."
+              on={youtubeWs.mode !== 'disabled'}
+              control={<select className={selectCls} aria-label="YouTube WS" value={youtubeWs.mode}
+                disabled={disabled || busyYoutubeWs} onChange={(event) => void changeYoutubeWs(event.target.value)}>
+                {youtubeWs.modes.map((mode) => (
+                  <option key={mode} value={mode}>{mode === 'disabled' ? 'Выключен' : mode}</option>
+                ))}
+              </select>}
+            />
+          )}
           <SettingRow
             id="zapret-service"
             icon={<Server />}

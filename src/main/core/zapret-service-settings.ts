@@ -12,6 +12,7 @@ import { parseScQuery } from './zapret-logic'
 import { detectZapretEngine, strategyEngine } from './zapret-engine-kind'
 import { listStrategyFiles, validateStrategyName } from './zapret-strategy'
 import { decodeConsole } from '../utils/console-decode'
+import { writeFileAtomic } from '../utils/atomic-write'
 import { macGetIpsetMode, macIpsetSnapshot, macMarkIpsetLoaded, macSetIpsetMode } from './zapret-mac'
 
 const execAsync = promisify(exec)
@@ -465,7 +466,36 @@ async function executeScriptWithAdmin(scriptContent: string): Promise<void> {
   }
 }
 
-function parseStrategyArgsForService(batPath: string, bundleDir: string): string {
+function youtubeWsFlag(dir: string): string {
+  return path.join(dir, 'utils', 'youtube_ws.enabled')
+}
+
+export function getYoutubeWsSettings() {
+  const dir = zapretBundleDir()
+  if (process.platform !== 'win32' || detectZapretEngine(dir) !== 'winws2.exe') return null
+  const script = path.join(dir, 'service.bat')
+  if (!existsSync(script)) return null
+  const text = readFileSync(script, 'utf-8')
+  const modes = [...new Set([...text.matchAll(/^\s*call :youtube_ws_mode ([a-z][a-z0-9-]*)\b/gim)].map((match) => match[1]))]
+  if (!modes.length) return null
+  const defaultMode = text.match(/if not exist "%YoutubeWSFile%" set "YoutubeWSRequestedMode=([a-z0-9-]+)"/i)?.[1]
+  const flag = youtubeWsFlag(dir)
+  const saved = existsSync(flag) ? readFileSync(flag, 'utf-8').match(/^mode=([a-z][a-z0-9-]*)\s*$/im)?.[1] : defaultMode
+  return { modes, mode: saved && modes.includes(saved) ? saved : modes[0] }
+}
+
+export function setYoutubeWsMode(mode: unknown) {
+  const settings = getYoutubeWsSettings()
+  if (!settings || typeof mode !== 'string' || !settings.modes.includes(mode)) {
+    throw new Error('В установленной сборке Zapret нет такого режима YouTube WS')
+  }
+  const flag = youtubeWsFlag(zapretBundleDir())
+  mkdirSync(path.dirname(flag), { recursive: true })
+  writeFileAtomic(flag, `mode=${mode}\r\n`)
+  return { ...settings, mode }
+}
+
+async function parseStrategyArgsForService(batPath: string, bundleDir: string): Promise<string> {
   const content = readFileSync(batPath, 'utf-8')
   const lines = content.split(/\r?\n/)
   const binDir = path.join(bundleDir, 'bin')
@@ -496,6 +526,17 @@ function parseStrategyArgsForService(batPath: string, bundleDir: string): string
 
   // Expand GameFilter variables based on current settings
   const gameVars = getGameFilterVars()
+  if (/%YoutubeWS(?:Options|Profile)%/i.test(rawArgs)) {
+    const ws = await runTool('cmd.exe', ['/d', '/c', 'call service.bat load_youtube_ws >nul & set YoutubeWS'], 5000, bundleDir)
+    if (ws.failed || !/^YoutubeWSMode=/im.test(ws.out)) {
+      throw new Error('Не удалось прочитать параметры YouTube WS из service.bat')
+    }
+    const luaDir = path.join(bundleDir, 'lua')
+    rawArgs = rawArgs.replace(/%YoutubeWS(Options|Profile)%/gi, (_all, kind: string) => {
+      const value = ws.out.match(new RegExp(`^YoutubeWS${kind}=(.*)$`, 'im'))?.[1] ?? ''
+      return value.replace(/\.\.\\lua\\/gi, () => `${luaDir}\\`)
+    })
+  }
 
   let args = rawArgs
     // Expand all known bat variables to absolute paths
@@ -526,11 +567,12 @@ function parseStrategyArgsForService(batPath: string, bundleDir: string): string
 function runTool(
   file: string,
   args: string[],
-  timeoutMs: number
+  timeoutMs: number,
+  cwd?: string
 ): Promise<{ code: number | null; out: string; failed: boolean }> {
   return new Promise((resolve) => {
     try {
-      execFile(file, args, { windowsHide: true, timeout: timeoutMs, encoding: 'buffer', maxBuffer: 1024 * 1024 }, (err, stdout) => {
+      execFile(file, args, { cwd, windowsHide: true, timeout: timeoutMs, encoding: 'buffer', maxBuffer: 1024 * 1024 }, (err, stdout) => {
         const e = err as (NodeJS.ErrnoException & { killed?: boolean }) | null
         resolve({
           code: !e ? 0 : typeof e.code === 'number' ? e.code : null,
@@ -606,7 +648,7 @@ export async function installZapretWindowsService(strategyFile?: string): Promis
     }
   }
   const binPath = path.join(bundle, 'bin', engine)
-  const args = parseStrategyArgsForService(batPath, bundle)
+  const args = await parseStrategyArgsForService(batPath, bundle)
   const stratName = activeStrategy.replace(/\.bat$/i, '')
 
   // Build the ImagePath — the full command line SCM will use to start the service

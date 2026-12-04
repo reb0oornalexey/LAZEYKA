@@ -45,12 +45,16 @@ const RESPONSE_TIMEOUT_MS = 20_000
 /** Сколько терпеть тишину посреди скачивания («полумёртвая» сеть держит соединение открытым). */
 const STALL_TIMEOUT_MS = 30_000
 
-async function readAll(res: Response, signal: { slow: boolean }, checkSpeed: boolean): Promise<Buffer> {
+async function readAll(res: Response, signal: { slow: boolean }, checkSpeed: boolean, abort?: AbortSignal): Promise<Buffer> {
+  abort?.throwIfAborted()
   if (!res.body) return Buffer.from(await res.arrayBuffer())
   const reader = res.body.getReader()
   const chunks: Uint8Array[] = []
   let got = 0
   const t0 = Date.now()
+  const stop = (): void => { void reader.cancel().catch(() => undefined) }
+  abort?.addEventListener('abort', stop, { once: true })
+  try {
   for (;;) {
     let stall: ReturnType<typeof setTimeout> | null = null
     const step = await Promise.race([
@@ -62,10 +66,11 @@ async function readAll(res: Response, signal: { slow: boolean }, checkSpeed: boo
       if (stall) clearTimeout(stall)
     })
     if (step === 'stall') {
-      await reader.cancel().catch(() => void 0)
+      stop()
       throw new Error(`скачивание остановилось: ${STALL_TIMEOUT_MS / 1000} с без данных`)
     }
     const { done, value } = step
+    abort?.throwIfAborted()
     if (done) break
     chunks.push(value)
     got += value.length
@@ -73,12 +78,15 @@ async function readAll(res: Response, signal: { slow: boolean }, checkSpeed: boo
       const ms = Date.now() - t0
       if (ms > MIRROR_PROBE_MS && got / (ms / 1000) < MIRROR_MIN_BYTES_PER_SEC) {
         signal.slow = true
-        await reader.cancel().catch(() => void 0)
+        stop()
         throw new Error(`GitHub качает слишком медленно (${Math.round(got / 1024 / (ms / 1000))} КБ/с)`)
       }
     }
   }
   return Buffer.concat(chunks.map((c) => Buffer.from(c)))
+  } finally {
+    abort?.removeEventListener('abort', stop)
+  }
 }
 
 /** fetch с таймаутом на ответ сервера (тело читается отдельно со сторожем простоя). */
@@ -146,7 +154,7 @@ export async function fetchWithMirror(url: string, init: RequestInit = {}, opts:
   if (!mirror) {
     const res = await fetchWithTimeout(url, init)
     if (!res.ok) return res
-    const body = await readAll(res, { slow: false }, false)
+    const body = await readAll(res, { slow: false }, false, init.signal ?? undefined)
     verify(body, expected, 'GitHub')
     return new Response(new Uint8Array(body), { status: 200, headers: res.headers })
   }
@@ -157,11 +165,12 @@ export async function fetchWithMirror(url: string, init: RequestInit = {}, opts:
     // его скорость и простой проверяет readAll.
     const res = await fetchWithTimeout(url, init)
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
-    fromGithub = await readAll(res, flag, true)
+    fromGithub = await readAll(res, flag, true, init.signal ?? undefined)
     const headers = res.headers
     verify(fromGithub, expected, 'GitHub')
     return new Response(new Uint8Array(fromGithub), { status: 200, headers })
   } catch (e) {
+    init.signal?.throwIfAborted()
     // Несовпадение суммы с GitHub — не повод идти на зеркало.
     if (e instanceof Error && e.message.startsWith('Контрольная сумма')) throw e
     if (!expected && opts.mirrorRequiresDigest) {
@@ -172,7 +181,7 @@ export async function fetchWithMirror(url: string, init: RequestInit = {}, opts:
     appLog('warn', `[mirror] GitHub: ${e instanceof Error ? e.message : String(e)} — качаю с зеркала SourceForge`)
     const res = await fetchWithTimeout(mirror, { ...init, redirect: 'follow' })
     if (!res.ok) throw new Error(`Не скачалось ни с GitHub, ни с зеркала (HTTP ${res.status})`)
-    const body = await readAll(res, flag, false)
+    const body = await readAll(res, flag, false, init.signal ?? undefined)
     verify(body, expected, 'зеркало SourceForge')
     return new Response(new Uint8Array(body), { status: 200, headers: res.headers })
   }

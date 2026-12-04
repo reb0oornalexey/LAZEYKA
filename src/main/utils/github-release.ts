@@ -1,6 +1,7 @@
 import { updateFetch } from '../core/update-route'
 
 export interface GhAsset {
+  id?: number
   name: string
   browser_download_url: string
   size?: number

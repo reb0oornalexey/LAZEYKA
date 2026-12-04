@@ -174,6 +174,13 @@ export interface WhitelistResult {
 
 export const diagWhitelist = (): Promise<WhitelistResult> => invoke('diag:whitelist')
 
+export const diagBufferbloat = (): Promise<BufferbloatResult> => invoke('diag:bufferbloat')
+export const diagStopBufferbloat = (): Promise<boolean> => invoke('diag:stopBufferbloat')
+
+export function onBufferbloatPhase(cb: (phase: BufferbloatPhase) => void): () => void {
+  return window.electron.ipcRenderer.on('diag:bufferbloatPhase', (_event, phase: BufferbloatPhase) => cb(phase))
+}
+
 // ---- IP: маскирование ------------------------------------------------------------------
 
 /** «203.0.113.45» → «203.0.*.*»; IPv6 — первые две группы и «:****» (та же логика, что maskIp в main). */
@@ -197,3 +204,4 @@ export function agoText(at: number | null, now = Date.now()): string {
   if (m < 1) return 'проверено только что'
   return `проверено ${m} мин назад`
 }
+import type { BufferbloatPhase, BufferbloatResult } from '../../../shared/bufferbloat'

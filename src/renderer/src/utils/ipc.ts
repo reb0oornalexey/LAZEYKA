@@ -135,7 +135,8 @@ export interface TgwsWorkerCheck {
 /** Проверить свои Cloudflare Worker'ы WebSocket-рукопожатием, как это делает Flowseal. */
 export const tgwsCheckWorkers = (): Promise<TgwsWorkerCheck[]> => invoke('tgws:checkWorkers')
 
-export type UpdatableComponent = 'zapret' | 'tgws'
+export type IncyCoreId = 'sing-box' | 'xray'
+export type UpdatableComponent = 'zapret' | 'tgws' | IncyCoreId
 export interface ComponentReleaseNote {
   prerelease?: boolean
   tag: string
@@ -204,6 +205,7 @@ export interface StrategyTestReport {
   bundleVersion?: string
   results: Record<string, StrategyTestResult>
   bestStrategy?: string
+  keptCurrent?: boolean
   partial?: boolean
   totalStrategies?: number
 }
@@ -216,6 +218,11 @@ export interface StrategyTestProgress {
   message?: string
   /** Во время проверки: результаты уже проверенных стратегий этого прогона. */
   done?: Record<string, StrategyTestResult>
+  autopick?: {
+    stage: 'diagnose' | 'families' | 'refine'
+    startedAt: number
+    baseline?: { id: string; label: string; ok: boolean }[]
+  }
 }
 export const zapretRunStrategyTest = (opts: { resume?: boolean; file?: string; autoSelect?: boolean } = {}): Promise<StrategyTestReport> =>
   invoke('zapret:runStrategyTest', opts)
@@ -319,6 +326,9 @@ export interface IpsetFilterSnapshot {
   hasBackup: boolean
 }
 export const zapretGetGameFilter = (): Promise<GameFilterMode> => invoke('zapret:getGameFilter')
+export interface YoutubeWsSettings { mode: string; modes: string[] }
+export const zapretGetYoutubeWs = (): Promise<YoutubeWsSettings | null> => invoke('zapret:getYoutubeWs')
+export const zapretSetYoutubeWs = (mode: string): Promise<YoutubeWsSettings> => invoke('zapret:setYoutubeWs', mode)
 export const zapretSetGameFilter = (mode: GameFilterMode): Promise<GameFilterMode> =>
   invoke('zapret:setGameFilter', mode)
 export interface GameFilterSettings {
@@ -585,8 +595,8 @@ export const dnsRemoveCustom = (id: string): Promise<DohProvider[]> => invoke('d
 
 export const dnsGetProviders = (): Promise<DohProvider[]> =>
   invoke('dns:getProviders')
-export const dnsApplySystem = (ip: string | 'dhcp'): Promise<{ success: boolean; message: string; needsProfile?: boolean }> =>
-  invoke('dns:applySystemDns', ip)
+export const dnsApplySystem = (ip: string | 'dhcp', useIpv6 = false): Promise<{ success: boolean; message: string; needsProfile?: boolean }> =>
+  invoke('dns:applySystemDns', ip, useIpv6)
 /** Список серверов сразу, без пинга (пинг — dnsGetProviders). */
 export const dnsProvidersInstant = (): Promise<DohProvider[]> => invoke('dns:providersInstant')
 export const dnsUpdateCustom = (id: string, input: CustomDnsInput): Promise<DohProvider[]> => invoke('dns:updateCustom', id, input)
@@ -869,6 +879,7 @@ export interface IncySettings {
 export interface IncyStatus {
   previousNodeId?: string
   state: 'stopped' | 'running' | 'connecting' | 'error'
+  coreTopology?: 'SINGBOX_ONLY' | 'XRAY_ONLY' | 'CHAINED'
   activeNodeId: string | null
   selectedNodeId: string | null
   connectionMode: 'tun' | 'system_proxy' | 'only_proxy'
@@ -935,6 +946,23 @@ export const speedRunNode = (nodeId: string, service: SpeedService, economy: boo
   invoke('speed:runNode', nodeId, service, economy)
 /** Скачать и поставить свежий sing-box-lx (кнопка у ошибки AmneziaWG). */
 export const incyUpdateSingBoxNow = (): Promise<{ success: boolean; message?: string }> => invoke('incy:updateSingBoxNow')
+
+export interface IncyCoreUpdate {
+  id: IncyCoreId
+  installed?: string
+  latest?: string
+  kind: 'none' | 'patch' | 'minor' | 'major' | 'unknown'
+  assetUrl?: string
+  releaseUrl?: string
+  present: boolean
+  pinned?: boolean
+}
+
+export const incyCheckCoreUpdates = (): Promise<IncyCoreUpdate[]> => invoke('incy:checkCoreUpdates')
+export const incyInstallCoreUpdate = (id: IncyCoreId, url: string, version: string):
+  Promise<{ success: boolean; message: string }> => invoke('incy:installCoreUpdate', id, url, version)
+export const incyResumeCoreAutoUpdates = (id: IncyCoreId): Promise<void> => invoke('incy:resumeCoreAutoUpdates', id)
+export const incyCancelCoreUpdate = (id: IncyCoreId): Promise<void> => invoke('incy:cancelCoreUpdate', id)
 /** Тест скорости через сервер; ход замера приходит событием `incy:speedTestProgress`. */
 export const incySpeedTest = (nodeId: string): Promise<IncySpeedTestResult> => invoke('incy:speedTest', nodeId)
 /** Записать результаты замера пинга в текущий список узлов (слияние по id). */
@@ -1152,6 +1180,31 @@ export const incyApplyBackup = (
 export const incyBackupLink = (): Promise<string> => invoke('incy:backupLink')
 
 // ---- Strategy Builder --------------------------------------------------------
+export interface Zapret2Template {
+  file: string
+  title: string
+  repeats: boolean
+  split: boolean
+  modules: ('quic' | 'discord' | 'cloudflare' | 'game')[]
+  tlsFiles: string[]
+  quicFiles: string[]
+}
+
+export const zapret2Templates = (): Promise<Zapret2Template[]> => invoke('zapret:builder2Templates')
+export const zapret2DeleteStrategy = (file: string): Promise<void> => invoke('zapret:builder2Delete', file)
+export interface Zapret2Draft {
+  base: string
+  repeats?: number
+  split?: string
+  disabled?: Zapret2Template['modules']
+  quicRepeats?: number
+  tlsFake?: string
+  quicFake?: string
+}
+export const zapret2SaveStrategy = (draft: Zapret2Draft & { name: string }): Promise<string> => invoke('zapret:builder2Save', draft)
+export const zapret2PreviewStrategy = (draft: Zapret2Draft): Promise<string> => invoke('zapret:builder2Preview', draft)
+export const zapret2CheckStrategy = (draft: Zapret2Draft): Promise<{ passed: boolean; okCount: number; totalCount: number }> =>
+  invoke('zapret:builder2Check', draft)
 export interface CustomStrategyConfig {
   name: string
   description: string

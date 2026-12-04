@@ -50,6 +50,7 @@ interface Props {
   /** Мелкие действия под текстом. */
   extra?: React.ReactNode
   node: { flag: string; name: string; protocol: string; json?: boolean } | null
+  coreLabel?: string
   pingMs: number | null
   connectedAt?: number
   dialLabel: string
@@ -78,6 +79,7 @@ export const IncyConsole: React.FC<Props> = ({
   text,
   extra,
   node,
+  coreLabel,
   pingMs,
   connectedAt,
   dialLabel,
@@ -150,6 +152,7 @@ export const IncyConsole: React.FC<Props> = ({
           </button>
           )}
 
+          {coreLabel && <div className="mt-2 text-xs text-muted-foreground">{coreLabel}</div>}
           <div className="mt-2.5 max-w-[60ch] text-[13px] leading-relaxed text-muted-foreground">{text}</div>
           {extra && <div className="mt-2 flex flex-wrap items-center gap-2">{extra}</div>}
         </div>

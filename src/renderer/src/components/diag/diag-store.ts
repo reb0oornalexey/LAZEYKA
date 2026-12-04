@@ -1,12 +1,16 @@
 import { create } from 'zustand'
 import { toast } from 'sonner'
 import { optimizerCheckSite, type SiteCheckResult } from '@renderer/utils/ipc'
-import { diagLeaks, diagWifi, diagWhitelist, type LeakResult, type WhitelistResult, type WifiResult } from '@renderer/utils/diag-api'
+import {
+  diagBufferbloat, diagLeaks, diagStopBufferbloat, diagWifi, diagWhitelist, onBufferbloatPhase,
+  type LeakResult, type WhitelistResult, type WifiResult
+} from '@renderer/utils/diag-api'
+import type { BufferbloatPhase, BufferbloatResult } from '../../../../shared/bufferbloat'
 
 /*
  * Результаты проверок страницы «Диагностика» (Е9). Раньше каждая карточка
  * держала свой результат сама; теперь они общие, чтобы пульт сверху видел
- * итог всех четырёх проверок и результаты не терялись при переключении
+ * итог проверок и результаты не терялись при переключении
  * вкладок. Проверки запускаются только кнопками, фоновых опросов нет.
  */
 
@@ -20,6 +24,7 @@ interface DiagStore {
   leak: Check<LeakResult>
   wifi: Check<WifiResult>
   whitelist: Check<WhitelistResult>
+  bufferbloat: Check<BufferbloatResult> & { phase: BufferbloatPhase; error: string | null; stopped: boolean }
   /** Адрес, который уже проверили по ссылке ?site= (чтобы не перепроверять при смене вкладок). */
   autoSite: string | null
   setUrl: (url: string) => void
@@ -28,6 +33,8 @@ interface DiagStore {
   runLeak: () => Promise<void>
   runWifi: () => Promise<void>
   runWhitelist: () => Promise<void>
+  runBufferbloat: () => Promise<void>
+  stopBufferbloat: () => Promise<void>
   setAutoSite: (v: string | null) => void
 }
 
@@ -40,6 +47,7 @@ export const useDiagStore = create<DiagStore>((set, get) => ({
   leak: { busy: false, r: null },
   wifi: { busy: false, r: null },
   whitelist: { busy: false, r: null },
+  bufferbloat: { busy: false, r: null, phase: 'idle', error: null, stopped: false },
   autoSite: null,
 
   setUrl: (url) => set((s) => ({ site: { ...s.site, url } })),
@@ -95,6 +103,31 @@ export const useDiagStore = create<DiagStore>((set, get) => ({
     } catch (e) {
       fail(e)
       set((s) => ({ whitelist: { ...s.whitelist, busy: false } }))
+    }
+  },
+
+  runBufferbloat: async () => {
+    if (get().bufferbloat.busy) return
+    set({ bufferbloat: { busy: true, r: null, phase: 'idle', error: null, stopped: false } })
+    const off = onBufferbloatPhase((phase) => set((s) => ({ bufferbloat: { ...s.bufferbloat, phase } })))
+    try {
+      const r = await diagBufferbloat()
+      set((s) => ({ bufferbloat: { ...s.bufferbloat, r } }))
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e)
+      const stopped = message === 'Замер остановлен'
+      set((s) => ({ bufferbloat: { ...s.bufferbloat, stopped, error: stopped ? null : message } }))
+    } finally {
+      off()
+      set((s) => ({ bufferbloat: { ...s.bufferbloat, busy: false } }))
+    }
+  },
+
+  stopBufferbloat: async () => {
+    try {
+      await diagStopBufferbloat()
+    } catch (e) {
+      fail(e)
     }
   }
 }))

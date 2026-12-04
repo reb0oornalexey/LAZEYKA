@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react'
 import { Navigate, useNavigate } from 'react-router-dom'
 import { toast } from 'sonner'
-import { ArrowRight, CalendarClock, Loader2, Pencil, RefreshCw, RotateCcw, Trash2, Unlink } from 'lucide-react'
+import { ArrowRight, CalendarClock, Loader2, Pencil, Plus, RefreshCw, RotateCcw, Trash2, Unlink } from 'lucide-react'
 import BasePage from '@renderer/components/base/base-page'
 import { Button } from '@renderer/components/ui/button'
 import { cn, pluralRu } from '@renderer/lib/utils'
@@ -11,6 +11,7 @@ import { useAuthorState } from '@renderer/components/hub/use-author'
 import { AdminAnnounceSection } from '@renderer/components/hub/admin-announce'
 import { AdminDonationsSection, type DonTab } from '@renderer/components/hub/admin-donations'
 import { AdminWarnSection, type WarnTab } from '@renderer/components/hub/admin-warn'
+import { AdminReports } from '@renderer/components/hub/admin-reports'
 import { AdminCloudflarePanel, AdminStatsPanel, cfMaxPct, share20 } from '@renderer/components/hub/admin-stats'
 import { AdminNav, isAdminTab, type AdminNavStatus, type AdminTab } from '@renderer/components/hub/admin-nav'
 import { AdminHero } from '@renderer/components/hub/admin-hero'
@@ -218,6 +219,9 @@ const Admin: React.FC = () => {
     case 'warn':
       body = <AdminWarnSection key={`warn-${rk}`} tab={warnTab} onTab={setWarnTab} warns={warns} onWarns={setWarns} />
       break
+    case 'reports':
+      body = <AdminReports />
+      break
     case 'stats':
       body = <AdminStatsPanel stats={stats} loading={loading} />
       break
@@ -238,13 +242,21 @@ const Admin: React.FC = () => {
             className="mb-3"
           />
           <div className="mb-3"><AdminDnsBar /></div>
-          <div className="grid grid-cols-3 gap-2">
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+            <DnsCount label="Добавить" value={plan?.add.length ?? 0} />
             <DnsCount label="Изменено" value={plan?.edits.length ?? 0} />
             <DnsCount label="Убрать у всех" value={plan?.remove.length ?? 0} />
             <DnsCount label="Вернуть" value={plan?.restore.length ?? 0} />
           </div>
           {pending > 0 && plan && (
             <div className="mt-3 divide-y divide-foreground/[0.06] overflow-hidden rounded-xl border border-foreground/[0.08]">
+              {plan.add.map((p) => (
+                <div key={`a-${p.id}`} className="flex items-center gap-2.5 px-3.5 py-2 text-[12.5px]">
+                  <Plus className="size-3.5 shrink-0 text-primary" />
+                  <span className="min-w-0 flex-1 truncate font-medium">{p.name}</span>
+                  <span className="shrink-0 text-[11px] text-muted-foreground">добавить в каталог</span>
+                </div>
+              ))}
               {plan.edits.map((e) => (
                 <div key={`e-${e.id}`} className="flex items-center gap-2.5 px-3.5 py-2 text-[12.5px]">
                   <Pencil className="size-3.5 shrink-0 text-primary" />

@@ -26,7 +26,7 @@ export const HubModal: React.FC<Props> = ({ open, onClose, title, subtitle, icon
   useEffect(() => {
     if (!open) return
     const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape' && !locked) onClose()
+      if (e.key === 'Escape' && !e.defaultPrevented && !locked && !document.querySelector('select:open')) onClose()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)

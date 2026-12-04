@@ -7,6 +7,7 @@ import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from '
 import os from 'node:os'
 import path from 'node:path'
 import { dataDir } from '../utils/dirs'
+import { writeFileAtomic } from '../utils/atomic-write'
 import {
   isMacBackup,
   readMacDnsState,
@@ -557,7 +558,7 @@ export async function getDohProvidersWithPing(): Promise<DohProvider[]> {
  *
  *  1. каждому адресу (IPv4 и IPv6) — свой шаблон DoH
  *     (Add/Set-DnsClientDohServerAddress, AutoUpgrade, AllowFallbackToUdp);
- *  2. на адаптере — IPv4, и IPv6, если протокол на нём включён;
+ *  2. на адаптере — IPv4, а IPv6 только при явном выборе и наличии маршрута;
  *  3. «только шифрованно» — флаг адаптера DohFlags = 2 (ручной шаблон) и
  *     DohTemplate для каждого адреса
  *     (Dnscache\InterfaceSpecificParameters\{GUID}\DohInterfaceSettings\
@@ -584,12 +585,26 @@ function Get-StaticDns($a, $stack) {
   if ($ns) { return @($ns -split '[ ,]+' | Where-Object { $_ }) }
   return @()
 }
+function Set-DnsFamily($a, $family, $addresses) {
+  $client = Get-DnsClientServerAddress -InterfaceIndex $a.InterfaceIndex -AddressFamily $family -ErrorAction SilentlyContinue
+  if (-not $client) {
+    if (@($addresses).Count -gt 0) { throw "DNS address family $family is not available on interface $($a.InterfaceIndex)" }
+    return
+  }
+  if (@($addresses).Count -gt 0) {
+    Set-DnsClientServerAddress -InputObject $client -ServerAddresses $addresses
+  } else {
+    Set-DnsClientServerAddress -InputObject $client -ResetServerAddresses
+  }
+}
 # IPv6-DNS ставим, только если у адаптера есть настоящий IPv6-интернет: включённой галочки IPv6
 # мало — у многих она включена, а провайдер IPv6 не даёт, и IPv6-серверы DNS просто недоступны.
 # Настоящий — адрес не локальный: не fe80 (канальный), не fc/fd (внутренний), не служебный, рабочий.
 function Has-V6($a) {
   $b = Get-NetAdapterBinding -Name $a.Name -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue
   if (-not ($b -and $b.Enabled)) { return $false }
+  $gateway = Get-NetRoute -InterfaceIndex $a.InterfaceIndex -AddressFamily IPv6 -DestinationPrefix '::/0' -ErrorAction SilentlyContinue
+  if (-not $gateway) { return $false }
   $g = @(Get-NetIPAddress -InterfaceIndex $a.InterfaceIndex -AddressFamily IPv6 -ErrorAction SilentlyContinue | Where-Object {
     $_.IPAddress -notlike 'fe80*' -and $_.IPAddress -notlike 'fc*' -and $_.IPAddress -notlike 'fd*' -and $_.PrefixOrigin -ne 'WellKnown' -and $_.AddressState -eq 'Preferred'
   })
@@ -605,26 +620,47 @@ function Clear-OurFlags($a, $keep) {
     }
   }
 }
+if ($Mode -eq 'reset' -and $cfg.restore -and @($cfg.restore.PSObject.Properties).Count -gt 0) {
+  $ad = @(Get-NetAdapter -Physical | Where-Object {
+    $r = $cfg.restore.([string]$_.InterfaceIndex)
+    $r -and (-not $r.guid -or [string]$_.InterfaceGuid -eq $r.guid)
+  })
+}
+if ($Mode -eq 'set' -and $cfg.snapshot) {
+  $ad = @($ad | Where-Object {
+    $r = $cfg.snapshot.([string]$_.InterfaceIndex)
+    $r -and [string]$_.InterfaceGuid -eq $r.guid
+  })
+}
 $before = @{}
-foreach ($a in $ad) { $before[[string]$a.InterfaceIndex] = [pscustomobject]@{ v4 = @(Get-StaticDns $a 'Tcpip'); v6 = @(Get-StaticDns $a 'Tcpip6') } }
+foreach ($a in $ad) {
+  $before[[string]$a.InterfaceIndex] = [pscustomobject]@{
+    v4 = @(Get-StaticDns $a 'Tcpip'); v6 = @(Get-StaticDns $a 'Tcpip6'); guid = [string]$a.InterfaceGuid
+  }
+}
 $hasDoh = [bool](Get-Command Add-DnsClientDohServerAddress -ErrorAction SilentlyContinue)
 $v6used = $false
+$v6Interfaces = @()
 $added = @()
 $tmplOk = $true
 $dohErr = ''
+if ($Mode -eq 'set') {
+  $v4 = @($cfg.v4 | Where-Object { $_ })
+  $v6 = @($cfg.v6 | Where-Object { $_ })
+  if ($v6.Count -gt 0) { $v6Interfaces = @($ad | Where-Object { Has-V6 $_ } | ForEach-Object { [string]$_.InterfaceIndex }) }
+  if ($v6Interfaces.Count -eq 0) { $v6 = @() }
+}
 # Регистрации DoH, которые LAZEYKA добавила раньше для других серверов, убираем:
 # иначе у адреса оставался чужой шаблон («поставился не тот шаблон»).
-if ($hasDoh -and $Mode -ne 'read') {
+if ($hasDoh -and $Mode -ne 'read' -and $ad.Count -gt 0) {
   $keepIps = @()
-  if ($Mode -eq 'set' -and $cfg.doh) { $keepIps = @($cfg.v4) + @($cfg.v6) }
+  if ($Mode -eq 'set' -and $cfg.doh) { $keepIps = @($v4) + @($v6) }
   foreach ($ip in @($cfg.addedBefore)) {
     if (-not $ip -or ($keepIps -contains $ip)) { continue }
     Remove-DnsClientDohServerAddress -ServerAddress $ip -ErrorAction SilentlyContinue | Out-Null
   }
 }
-if ($Mode -eq 'set') {
-  $v4 = @($cfg.v4 | Where-Object { $_ })
-  $v6 = @($cfg.v6 | Where-Object { $_ })
+if ($Mode -eq 'set' -and $ad.Count -gt 0) {
   $fallback = [bool]$cfg.fallback
   if ($cfg.doh -and $hasDoh) {
     foreach ($ip in $v4 + $v6) {
@@ -645,9 +681,9 @@ if ($Mode -eq 'set') {
     }
   }
   foreach ($a in $ad) {
-    $useV6 = ($v6.Count -gt 0) -and (Has-V6 $a)
+    $k = [string]$a.InterfaceIndex
+    $useV6 = $v6Interfaces -contains $k
     if ($useV6) { $v6used = $true }
-    $servers = if ($useV6) { @($v4 + $v6) } else { @($v4) }
     $keep = @()
     if ($cfg.doh -and $hasDoh -and -not $fallback) {
       $sets = @(@{ Fam = 'Doh'; Ips = $v4 })
@@ -667,12 +703,18 @@ if ($Mode -eq 'set') {
       }
     }
     Clear-OurFlags $a $keep
-    # IPv4-список не очищает прежний статический IPv6. Сброс нужен только при
-    # переходе с прежнего IPv6 DNS на профиль без IPv6.
-    if (-not $useV6 -and $before[[string]$a.InterfaceIndex].v6.Count -gt 0) {
-      Set-DnsClientServerAddress -InterfaceIndex $a.InterfaceIndex -ResetServerAddresses
+    Set-DnsFamily $a 'IPv4' $v4
+    if ($useV6) {
+      Set-DnsFamily $a 'IPv6' $v6
+    } elseif (@($before[$k].v6 | Where-Object { @($cfg.previousV6) -contains $_ }).Count -gt 0) {
+      # Убираем IPv6 предыдущего профиля, возвращая настройки до LAZEYKA.
+      $saved = $cfg.restore.$k
+      $restoreV6 = @()
+      if ($saved -and (-not $saved.guid -or $saved.guid -eq [string]$a.InterfaceGuid)) {
+        $restoreV6 = @($saved.v6 | Where-Object { $_ })
+      }
+      Set-DnsFamily $a 'IPv6' $restoreV6
     }
-    Set-DnsClientServerAddress -InterfaceIndex $a.InterfaceIndex -ServerAddresses $servers
   }
 } elseif ($Mode -eq 'reset') {
   $restore = $cfg.restore
@@ -681,13 +723,16 @@ if ($Mode -eq 'set') {
     $s4 = @(); $s6 = @()
     if ($restore -and ($restore.PSObject.Properties.Name -contains $k)) {
       $r = $restore.$k
-      if ($r -is [System.Array] -or $r -is [string]) { $s4 = @($r) }
+      if ($r -is [System.Array] -or $r -is [string]) {
+        $s4 = @($r | Where-Object { $_ -notmatch ':' })
+        $s6 = @($r | Where-Object { $_ -match ':' })
+      }
       else { $s4 = @($r.v4); $s6 = @($r.v6) }
     }
     $s4 = @($s4 | Where-Object { $_ }); $s6 = @($s6 | Where-Object { $_ })
     Clear-OurFlags $a @()
-    if (($s4.Count + $s6.Count) -gt 0) { Set-DnsClientServerAddress -InterfaceIndex $a.InterfaceIndex -ServerAddresses @($s4 + $s6) }
-    else { Set-DnsClientServerAddress -InterfaceIndex $a.InterfaceIndex -ResetServerAddresses }
+    Set-DnsFamily $a 'IPv4' $s4
+    Set-DnsFamily $a 'IPv6' $s6
   }
 }
 if ($Mode -ne 'read') { Clear-DnsClientCache -ErrorAction SilentlyContinue }
@@ -703,16 +748,19 @@ if ($hasDoh -and $Mode -eq 'read') {
     if ($d -and $d.DohTemplate) { $tmpl[[string]$ip] = [string]$d.DohTemplate }
   }
 }
-$json = [pscustomobject]@{ before = $before; now = $now; doh = $hasDoh; v6 = $v6used; count = $ad.Count; added = @($added); tmplOk = $tmplOk; tmpl = $tmpl; dohErr = $dohErr } | ConvertTo-Json -Depth 5 -Compress
+$json = [pscustomobject]@{ before = $before; now = $now; doh = $hasDoh; v6 = $v6used; v6Interfaces = $v6Interfaces; count = $ad.Count; added = @($added); tmplOk = $tmplOk; tmpl = $tmpl; dohErr = $dohErr } | ConvertTo-Json -Depth 5 -Compress
 if ($OutFile) { [IO.File]::WriteAllText($OutFile, $json) }
 $json
 `
 
+type DnsSnapshot = Record<string, { v4: string[]; v6: string[]; guid?: string } | string[] | string>
+
 interface PsDnsResult {
-  before: Record<string, { v4: string[]; v6: string[] }>
+  before: DnsSnapshot
   now: Record<string, string[]>
   doh: boolean
   v6: boolean
+  v6Interfaces: string[]
   count: number
   /** Адреса, для которых шаблон DoH добавила именно LAZEYKA. */
   added: string[]
@@ -738,6 +786,7 @@ interface DnsActiveState {
   appliedAddrs?: string[]
   /** Шаблон DoH, выставленный в последний раз. */
   appliedDoh?: string
+  managedV6?: string[]
 }
 
 /** Что именно записать в состояние после успешной смены DNS. */
@@ -820,16 +869,17 @@ async function runDnsScript(mode: 'set' | 'reset' | 'read', args: Record<string,
     const arr = (v: unknown): string[] => (Array.isArray(v) ? v : v ? [v] : []).map(String)
     const now: Record<string, string[]> = {}
     for (const [k, v] of Object.entries((parsed.now as Record<string, unknown>) ?? {})) now[k] = arr(v)
-    const before: Record<string, { v4: string[]; v6: string[] }> = {}
+    const before: DnsSnapshot = {}
     for (const [k, v] of Object.entries((parsed.before as Record<string, unknown>) ?? {})) {
-      const o = (v ?? {}) as { v4?: unknown; v6?: unknown }
-      before[k] = { v4: arr(o.v4), v6: arr(o.v6) }
+      const o = (v ?? {}) as { v4?: unknown; v6?: unknown; guid?: unknown }
+      before[k] = { v4: arr(o.v4), v6: arr(o.v6), guid: typeof o.guid === 'string' ? o.guid : undefined }
     }
     return {
       before,
       now,
       doh: Boolean(parsed.doh),
       v6: Boolean(parsed.v6),
+      v6Interfaces: arr(parsed.v6Interfaces),
       count: Number(parsed.count) || 0,
       added: arr(parsed.added),
       tmplOk: parsed.tmplOk !== false,
@@ -1129,7 +1179,9 @@ function cleanPsError(e: unknown): string {
   return cat ? `ошибка Windows (${cat})` : (first ?? text).slice(0, 200)
 }
 
-export async function applySystemDns(target: string | 'dhcp'): Promise<ApplyDnsResult> {
+let windowsDnsChanging = false
+
+export async function applySystemDns(target: string | 'dhcp', useIpv6 = false): Promise<ApplyDnsResult> {
   if (process.platform === 'linux') {
     try {
       if (target === 'dhcp') {
@@ -1156,24 +1208,30 @@ export async function applySystemDns(target: string | 'dhcp'): Promise<ApplyDnsR
     return { success: false, message: 'Смена DNS поддерживается только на Windows' }
   }
 
+  if (windowsDnsChanging) return { success: false, message: 'Дождитесь окончания смены DNS.' }
+  windowsDnsChanging = true
   try {
-    const ours = await ourAddresses()
-    if (target === 'dhcp') {
-      let restore: Record<string, unknown> | undefined
-      try {
-        if (existsSync(dnsBackupFile())) restore = JSON.parse(readFileSync(dnsBackupFile(), 'utf-8'))
-      } catch {
-        restore = undefined
+    const prev = readDnsActive()
+    const ours = prev?.appliedAddrs ?? (prev ? await ourAddresses() : [])
+    let restore: DnsSnapshot = {}
+    try {
+      if (existsSync(dnsBackupFile())) {
+        const saved = JSON.parse(readFileSync(dnsBackupFile(), 'utf-8'))
+        if (saved && typeof saved === 'object' && !Array.isArray(saved)) restore = saved
       }
-      const r = await runDnsScript('reset', { restore: restore ?? {}, ours, addedBefore: readDnsActive()?.added ?? [] })
+    } catch { /* старый файл не читается */ }
+
+    if (target === 'dhcp') {
+      const r = await runDnsScript('reset', { restore, ours, addedBefore: prev?.added ?? [] })
       if (r.count === 0) return { success: false, message: 'Не найден активный сетевой адаптер' }
+      if (r.count < Object.keys(restore).length) {
+        return { success: false, message: 'Доступные адаптеры восстановлены. Подключите отсутствующий адаптер и повторите восстановление DNS.' }
+      }
       try { unlinkSync(dnsBackupFile()) } catch { /* noop */ }
       writeDnsActive(null)
-      const hadStatic =
-        restore &&
-        Object.values(restore).some((v) =>
-          Array.isArray(v) ? v.length > 0 : ((v as { v4?: string[] })?.v4?.length ?? 0) + ((v as { v6?: string[] })?.v6?.length ?? 0) > 0
-        )
+      const hadStatic = Object.values(restore).some((v) =>
+        typeof v === 'string' || Array.isArray(v) ? v.length > 0 : (v?.v4?.length ?? 0) + (v?.v6?.length ?? 0) > 0
+      )
       return {
         success: true,
         message: hadStatic ? 'Возвращён DNS, который стоял до LAZEYKA' : 'DNS сброшен на стандартный от провайдера (DHCP)'
@@ -1185,12 +1243,23 @@ export async function applySystemDns(target: string | 'dhcp'): Promise<ApplyDnsR
     const provider = (await allProviders()).find((p) => p.id === target || p.ip === target)
     if (!provider) return { success: false, message: 'Неизвестный DNS-сервер' }
     const v4 = [provider.ip, provider.secondaryIp].filter((a): a is string => Boolean(a) && net.isIPv4(String(a)))
-    const v6 = (provider.ipv6 ?? []).filter((a) => net.isIPv6(a))
-
-    const prev = readDnsActive()
+    const v6 = useIpv6 ? (provider.ipv6 ?? []).filter((a) => net.isIPv6(a)) : []
+    const before = (await runDnsScript('read', {})).before
+    if (Object.keys(before).length === 0) return { success: false, message: 'Не найден активный сетевой адаптер' }
+    const backup = { ...before, ...restore }
+    for (const [key, saved] of Object.entries(before)) {
+      const old = restore[key]
+      if (old && typeof old === 'object' && !Array.isArray(old) && old.guid &&
+        typeof saved === 'object' && !Array.isArray(saved) && saved.guid !== old.guid) backup[key] = saved
+    }
+    mkdirSync(path.dirname(dnsBackupFile()), { recursive: true })
+    writeFileAtomic(dnsBackupFile(), JSON.stringify(backup))
     const r = await runDnsScript('set', {
       v4,
       v6,
+      snapshot: before,
+      restore: backup,
+      previousV6: prev?.managedV6 ?? ours.filter((a) => net.isIPv6(a)),
       doh: provider.url || '',
       fallback: !provider.strict,
       ours,
@@ -1202,11 +1271,6 @@ export async function applySystemDns(target: string | 'dhcp'): Promise<ApplyDnsR
     const added = provider.url
       ? [...new Set([...(prev?.added ?? []).filter((a) => targetIps.has(a)), ...r.added])]
       : []
-    // Прежние значения запоминаем один раз — до первой смены из LAZEYKA.
-    if (!existsSync(dnsBackupFile())) {
-      mkdirSync(path.dirname(dnsBackupFile()), { recursive: true })
-      writeFileSync(dnsBackupFile(), JSON.stringify(r.before), 'utf-8')
-    }
     const applied = Object.values(r.now).every((list) => list.includes(provider.ip))
     if (!applied) {
       writeDnsActive(prev ? { ...prev, added } : null)
@@ -1216,11 +1280,12 @@ export async function applySystemDns(target: string | 'dhcp'): Promise<ApplyDnsR
     // выставили IPv6 этого сервера: иначе на адаптере законно остаётся IPv6-DNS, который
     // раздаёт роутер (обычно fe80::1, адрес самого роутера). Раньше это считалось ошибкой —
     // у Cloudflare/Google/AdGuard/Quad9 не было IPv6-адресов, и они «не ставились».
-    const expected = new Set([...v4, ...(r.v6 ? v6 : [])])
-    const nowAll = [...new Set(Object.values(r.now).flat())]
-    const stray = nowAll.filter((a) => !expected.has(a) && (net.isIPv4(a) || r.v6))
-    const routerV6 = r.v6 ? [] : nowAll.filter((a) => net.isIPv6(a) && !expected.has(a))
-    writeDnsActive({ providerId: provider.id, added, ...appliedOf(provider) })
+    const stray = [...new Set(Object.entries(r.now).flatMap(([key, addresses]) => {
+      const checkV6 = r.v6Interfaces.includes(key)
+      const expected = new Set([...v4, ...(checkV6 ? v6 : [])].map((address) => address.toLowerCase()))
+      return addresses.filter((address) => !expected.has(address.toLowerCase()) && (net.isIPv4(address) || checkV6))
+    }))]
+    writeDnsActive({ providerId: provider.id, added, ...appliedOf(provider), managedV6: r.v6 ? v6 : [] })
     if (provider.url && r.doh && !r.tmplOk) {
       return {
         success: false,
@@ -1247,14 +1312,11 @@ export async function applySystemDns(target: string | 'dhcp'): Promise<ApplyDnsR
       success: true,
       message:
         `Системный DNS: ${provider.name} (${desc}) — ${enc}` +
-        (v6.length && !r.v6 ? '. IPv6-интернета на адаптере нет — заданы только IPv4-адреса' : '') +
-        (routerV6.length
-          ? v6.length
-            ? `. Для IPv6 Windows оставила DNS роутера (${routerV6.join(', ')})`
-            : `. У этого сервера нет IPv6-адресов, поэтому для IPv6 остался DNS роутера (${routerV6.join(', ')})`
-          : '')
+        (v6.length && !r.v6 ? '. На активном адаптере нет подходящего IPv6-маршрута — применён только IPv4 DNS' : '')
     }
   } catch (e: any) {
     throw new Error(`Не удалось изменить DNS: ${cleanPsError(e)}`)
+  } finally {
+    windowsDnsChanging = false
   }
 }

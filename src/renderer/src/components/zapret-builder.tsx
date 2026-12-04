@@ -94,7 +94,7 @@ interface Props {
   onSaved?: () => void
 }
 
-const Field: React.FC<{ label: string; hint?: string; error?: string | null; children: React.ReactNode; className?: string }> = ({
+export const Field: React.FC<{ label: string; hint?: string; error?: string | null; children: React.ReactNode; className?: string }> = ({
   label,
   hint,
   error,
@@ -175,7 +175,7 @@ const NumberField: React.FC<{ value: number; min: number; max: number; onChange:
   )
 }
 
-const FamilyCard: React.FC<{ f: FamilySpec; on: boolean; onPick: () => void; disabled?: boolean }> = ({ f, on, onPick, disabled }) => (
+export const FamilyCard: React.FC<{ f: Pick<FamilySpec, 'title' | 'what' | 'helps' | 'reference'>; on: boolean; onPick: () => void; disabled?: boolean }> = ({ f, on, onPick, disabled }) => (
   <button
     type="button"
     disabled={disabled}

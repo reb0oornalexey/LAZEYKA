@@ -15,6 +15,7 @@ import {
   Redo2,
   RotateCcw,
   SlidersHorizontal,
+  Snowflake,
   SwatchBook,
   Undo2
 } from 'lucide-react'
@@ -30,6 +31,7 @@ import { ThemeGallery } from '@renderer/components/hub/theme-gallery'
 import { SystemCard } from '@renderer/components/appearance/system-card'
 import { AdvancedTab, ColorsTab } from '@renderer/components/appearance/token-editor'
 import { InterfaceTab } from '@renderer/components/appearance/settings-panel'
+import { WeatherSettings } from '@renderer/components/appearance/weather-settings'
 import { InfoTip } from '@renderer/components/appearance/section'
 import { Preview } from '@renderer/components/appearance/preview'
 import { flushAppearanceSave } from '@renderer/lib/appearance/runtime'
@@ -42,7 +44,8 @@ const TABS: { id: AppearanceTab; label: string; short?: string; icon: React.Comp
   { id: 'themes', label: 'Темы и фон', short: 'Темы', icon: LayoutGrid },
   { id: 'colors', label: 'Цвета', icon: SwatchBook },
   { id: 'interface', label: 'Элементы', icon: Paintbrush },
-  { id: 'advanced', label: 'Тонкая настройка', short: 'Тонкая', icon: SlidersHorizontal }
+  { id: 'advanced', label: 'Тонкая настройка', short: 'Тонкая', icon: SlidersHorizontal },
+  { id: 'weather', label: 'Погода', icon: Snowflake }
 ]
 
 /** С этой ширины окна предпросмотр стоит колонкой справа, меньше — выезжает по кнопке. */
@@ -398,6 +401,8 @@ const Appearance: React.FC = () => {
       <ColorsTab />
     ) : tab === 'interface' ? (
       <InterfaceTab />
+    ) : tab === 'weather' ? (
+      <WeatherSettings />
     ) : (
       <AdvancedTab />
     )

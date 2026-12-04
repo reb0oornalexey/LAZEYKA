@@ -1,6 +1,7 @@
 import { spawn, ChildProcess } from 'child_process'
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'fs'
 import path from 'path'
+import { request } from 'node:https'
 import { BrowserWindow } from 'electron'
 import { dataDir, zapretBundleDir } from '../utils/dirs'
 import {
@@ -20,6 +21,7 @@ import { getGameFilterVars } from './zapret-service-settings'
 import { macApplyStrategyForTest, macStopForTest, requireZapretMacInstalled } from './zapret-mac'
 import { claimZapretBusy, releaseZapretBusy } from './zapret-busy'
 import { applyLinuxZapretStrategy, linuxZapretSystemState, stopLinuxZapret } from './zapret-linux'
+import { previewZapret2Strategy, renderZapret2Strategy, saveZapret2AutopickResult, zapret2TemplateOptions } from './zapret2-builder'
 
 // HTTPS hosts that DPI bypass solutions are typically tested against.
 const HTTP_TARGETS: string[] = [
@@ -53,6 +55,7 @@ export interface StrategyTestResult {
   totalCount: number
   score: number
   tested: true
+  reachable?: string[]
 }
 
 export interface StrategyTestReport {
@@ -61,6 +64,7 @@ export interface StrategyTestReport {
   bundleVersion?: string
   results: Record<string, StrategyTestResult>
   bestStrategy?: string
+  keptCurrent?: boolean
   /** Тест остановлен пользователем — можно продолжить с места остановки. */
   partial?: boolean
   /** Сколько стратегий всего было в наборе на момент запуска. */
@@ -76,6 +80,11 @@ interface TestProgress {
   message?: string
   /** Во время проверки: результаты уже проверенных стратегий этого прогона (живой ход в каталоге). */
   done?: Record<string, StrategyTestResult>
+  autopick?: {
+    stage: 'diagnose' | 'families' | 'refine'
+    startedAt: number
+    baseline?: { id: string; label: string; ok: boolean }[]
+  }
 }
 
 let runningPromise: Promise<StrategyTestReport> | null = null
@@ -188,7 +197,21 @@ async function probeOne(url: string): Promise<ProbeResult> {
   }
 }
 
-async function probeAll(): Promise<ProbeResult[]> {
+function probeDirect(url: string): Promise<ProbeResult> {
+  const started = Date.now()
+  return new Promise((resolve) => {
+    const req = request(url, { agent: false, signal: AbortSignal.timeout(PROBE_TIMEOUT_MS), headers: { Connection: 'close' } }, (res) => {
+      const status = res.statusCode ?? 0
+      res.destroy()
+      resolve({ url, status, ok: status >= 200 && status < 500, ms: Date.now() - started })
+    })
+    req.once('error', (error) => resolve({ url, ok: false, ms: Date.now() - started, error: error.message }))
+    req.end()
+  })
+}
+
+async function probeAll(zapret2 = false): Promise<ProbeResult[]> {
+  if (zapret2) return Promise.all(HTTP_TARGETS.map(probeDirect))
   if (IS_LINUX) return Promise.all(HTTP_TARGETS.map(probeOne))
   const results: ProbeResult[] = []
   for (const url of HTTP_TARGETS) {
@@ -234,6 +257,7 @@ async function testOneStrategy(batPath: string): Promise<{
   totalCount: number
   score: number
   passed: boolean
+  reachable?: string[]
 }> {
   // Defensive cleanup of any winws.exe still lingering from the previous
   // iteration — taskkill returns immediately when there's nothing to kill.
@@ -263,11 +287,17 @@ async function testOneStrategy(batPath: string): Promise<{
     // and the first strategy in the sweep gets random false negatives.
     await sleep(STRATEGY_WARMUP_MS)
 
-    const results = await probeAll()
+    const zapret2 = getWindowsZapretEngine() === 'winws2.exe'
+    const results = await probeAll(zapret2)
     const okCount = results.filter((r) => r.ok).length
     const totalCount = results.length
     const score = totalCount === 0 ? 0 : okCount / totalCount
-    return { okCount, totalCount, score, passed: score >= PASS_THRESHOLD }
+    const reachable = (hostname: string): boolean => results.some((result) => result.url === hostname && result.ok)
+    return {
+      okCount, totalCount, score,
+      reachable: results.filter(({ ok }) => ok).map(({ url }) => url),
+      passed: score >= PASS_THRESHOLD && (!zapret2 || (reachable('https://www.youtube.com') && reachable('https://discord.com')))
+    }
   } finally {
     await killWinws()
     await killChildTree(child.pid)
@@ -295,6 +325,33 @@ async function testOneStrategyUnix(id: string): Promise<{
   return { okCount, totalCount, score, passed: score >= PASS_THRESHOLD }
 }
 
+export async function testZapret2Draft(input: unknown) {
+  const { getLiveConnectionMode } = await import('./incy-engine')
+  if (getLiveConnectionMode() === 'tun') throw new Error('Временно отключите туннель INCY, чтобы проверить Zapret напрямую')
+  claimZapretBusy('check')
+  const wasRunning = getZapretStatus().state === 'running'
+  try {
+    const { text, dir } = previewZapret2Strategy(input)
+    if (wasRunning) await stopZapret()
+    return await withZapretLock(async () => {
+      const conflict = await clearOwnWinwsForProbe()
+      if (conflict) throw new Error(conflict)
+      const temp = path.join(dir, `.lazeyka-builder-${process.pid}.bat`)
+      try {
+        writeFileSync(temp, text)
+        const result = await testOneStrategy(temp)
+        if (!result.reachable) throw new Error('winws2.exe не запустился с этой стратегией')
+        return result
+      } finally {
+        if (existsSync(temp)) unlinkSync(temp)
+      }
+    })
+  } finally {
+    try { if (wasRunning && getZapretStatus().state !== 'running') await startZapret() }
+    finally { releaseZapretBusy('check') }
+  }
+}
+
 /**
  * Run the full strategy test sweep. Holds the zapret start/stop lock for
  * the entire duration so a user toggle waits for us to finish (or queues
@@ -315,11 +372,33 @@ export function runStrategyTests(opts: StrategyTestOptions = {}): Promise<Strate
   runningPromise = (async () => {
     // Без службы на macOS тест бессмысленен: покажем окно установки, а не «все стратегии не прошли».
     if (IS_MAC) requireZapretMacInstalled()
+    if (getWindowsZapretEngine() === 'winws2.exe') {
+      const { getLiveConnectionMode } = await import('./incy-engine')
+      if (getLiveConnectionMode() === 'tun') {
+        throw new Error('Временно отключите туннель INCY, чтобы проверить Zapret напрямую')
+      }
+    }
     const startedAt = Date.now()
 
     const catalog = listStrategies()
     const single = opts.file !== undefined
-    const strategies = single ? catalog.filter((s) => s.file === opts.file) : catalog
+    const tune = opts.autoSelect === true && !single && getWindowsZapretEngine() === 'winws2.exe'
+    const cfg = await getAppConfig().catch(() => null)
+    const activeFile = cfg?.zapret?.activeStrategy ?? 'general.bat'
+    const recent = tune ? getStrategyTestResults() : null
+    const preferred = new Set([
+      activeFile, recent?.bundleVersion === cfg?.zapret?.installedVersion ? recent?.bestStrategy : undefined,
+      'general.bat', 'general (ALT).bat', 'general (ALT9).bat', 'general (ALT14).bat',
+      'general (FAKE TLS AUTO).bat', 'general (EXP).bat', 'general (SIMPLE FAKE).bat'
+    ].filter(Boolean))
+    const shortlist = [
+      ...catalog.filter(({ file }) => file === activeFile),
+      ...catalog.filter(({ file }) => file !== activeFile && preferred.has(file)),
+      ...catalog.filter(({ file }) => file !== activeFile && !preferred.has(file))
+    ]
+    const strategies = tune ? shortlist.slice(0, 8) : single ? catalog.filter((s) => s.file === opts.file) : catalog
+    const pickState: TestProgress['autopick'] = tune ? { stage: 'diagnose', startedAt } : undefined
+    const emit = (event: TestProgress): void => broadcast('zapret:testProgress', { ...event, ...(pickState && { autopick: { ...pickState } }) })
     if (single && strategies.length === 0) throw new Error('Стратегия не найдена в каталоге')
     const total = strategies.length
     // Продолжение: берём результаты прошлого (остановленного) прогона и
@@ -333,14 +412,13 @@ export function runStrategyTests(opts: StrategyTestOptions = {}): Promise<Strate
         results: {}
       }
       saveReport(empty)
-      broadcast('zapret:testProgress', { phase: 'completed', report: empty })
+      emit({ phase: 'completed', report: empty })
       return empty
     }
 
-    const cfg = await getAppConfig().catch(() => null)
     const wasRunning = getZapretStatus().state === 'running'
 
-    broadcast('zapret:testProgress', {
+    emit({
       phase: 'starting',
       total,
       current: 0,
@@ -350,6 +428,8 @@ export function runStrategyTests(opts: StrategyTestOptions = {}): Promise<Strate
     const results: Record<string, StrategyTestResult> = {}
     let bestStrategy: string | undefined
     let bestScore = -1
+    let appliedStrategy: string | undefined
+    let keptCurrent = false
     let testError: Error | null = null
     let stopped = false
     if (resumeFrom) {
@@ -360,6 +440,7 @@ export function runStrategyTests(opts: StrategyTestOptions = {}): Promise<Strate
         if (r.passed && r.score > bestScore) { bestScore = r.score; bestStrategy = file }
       }
     }
+    const resumedCount = Object.keys(results).length
 
     try {
       if (wasRunning && !IS_LINUX) {
@@ -373,12 +454,23 @@ export function runStrategyTests(opts: StrategyTestOptions = {}): Promise<Strate
             if (conflict) throw new Error(conflict)
           }
           await sleep(300)
+          if (pickState && !stopRequested) {
+            const baselineTargets = [
+              ['https://discord.com', 'Discord'], ['https://www.youtube.com', 'YouTube'],
+              ['https://redirector.googlevideo.com', 'Видео YouTube'], ['https://www.google.com', 'Google'],
+              ['https://www.cloudflare.com', 'Cloudflare']
+            ]
+            pickState.baseline = await Promise.all(baselineTargets.map(async ([id, label]) => ({
+              id, label, ok: (await probeDirect(id)).ok
+            })))
+            pickState.stage = 'families'
+          }
 
           for (let i = 0; i < strategies.length; i++) {
             const s = strategies[i]
             if (results[s.file]) continue
             if (stopRequested) { stopped = true; break }
-            broadcast('zapret:testProgress', {
+            emit({
               phase: 'testing',
               current: i + 1,
               total,
@@ -415,6 +507,76 @@ export function runStrategyTests(opts: StrategyTestOptions = {}): Promise<Strate
               }
             }
           }
+          if (pickState && !stopped && !stopRequested) {
+            pickState.stage = 'refine'
+            const dir = zapretBundleDir()
+            const current = results[activeFile]
+            const improves = (candidate: { passed: boolean; score: number; reachable?: string[] }): boolean =>
+              candidate.passed && (!current || (candidate.score > current.score &&
+                (current.reachable ?? []).every((url) => candidate.reachable?.includes(url))))
+            const ranked = Object.keys(results).sort((a, b) => results[b].score - results[a].score)
+            bestStrategy = ranked.find((file) => file !== activeFile && improves(results[file]))
+            bestScore = bestStrategy ? results[bestStrategy].score : current?.score ?? -1
+            let confirmedVariant = false
+            const base = bestStrategy ?? Object.keys(results).sort((a, b) => results[b].score - results[a].score)[0]
+            if (base) {
+              const original = readFileSync(path.join(dir, base), 'utf-8')
+              const { repeats, split } = zapret2TemplateOptions(original)
+              const variants = [
+                ...(repeats ? [{ repeats: 3 }, { repeats: 10 }] : []),
+                ...(split ? [{ split: '1,midsld-1' }, { split: '2,sniext+1' }] : [])
+              ] as { repeats?: number; split?: string }[]
+              if (variants.length) {
+                const temp = path.join(dir, `.lazeyka-autopick-${process.pid}.bat`)
+                let winner: { text: string; result: StrategyTestResult } | undefined
+                try {
+                  for (const [index, variant] of variants.entries()) {
+                    if (stopRequested) break
+                    const text = renderZapret2Strategy(original, variant.repeats, variant.split)
+                    if (text === original) continue
+                    emit({
+                      phase: 'testing', current: total + index + 1, total: total + variants.length + 1,
+                      strategy: variant.repeats ? `Повторы fake: ${variant.repeats}` : `Разбиение: ${variant.split}`, done: { ...results }
+                    })
+                    writeFileSync(temp, text)
+                    const result = await testOneStrategy(temp)
+                    if (improves(result) && result.score > (winner?.result.score ?? bestScore)) {
+                      winner = { text, result: { ...result, tested: true } }
+                    }
+                  }
+                  if (winner && !stopRequested) {
+                    emit({
+                      phase: 'testing', current: total + variants.length + 1, total: total + variants.length + 1,
+                      strategy: 'Перепроверяю лучший вариант', done: { ...results }
+                    })
+                    writeFileSync(temp, winner.text)
+                    const confirmation = await testOneStrategy(temp)
+                    if (improves(confirmation) && confirmation.score > bestScore && !stopRequested) {
+                      bestStrategy = saveZapret2AutopickResult(dir, winner.text)
+                      results[bestStrategy] = { ...confirmation, tested: true }
+                      bestScore = confirmation.score
+                      confirmedVariant = true
+                    }
+                  }
+                } finally {
+                  if (existsSync(temp)) unlinkSync(temp)
+                }
+              }
+            }
+            if (bestStrategy && !confirmedVariant && !stopRequested) {
+              emit({
+                phase: 'testing', current: total + 1, total: total + 1,
+                strategy: 'Перепроверяю лучшую стратегию', done: { ...results }
+              })
+              const confirmation = await testOneStrategy(path.join(dir, bestStrategy))
+              if (!improves(confirmation)) bestStrategy = undefined
+              else results[bestStrategy] = { ...confirmation, tested: true }
+            }
+            if (!bestStrategy && current) {
+              keptCurrent = true
+              bestStrategy = activeFile
+            }
+          }
         } finally {
           if (originalLinux?.state === 'active' && originalLinux.strategy) {
             await applyLinuxZapretStrategy(originalLinux.strategy)
@@ -429,13 +591,14 @@ export function runStrategyTests(opts: StrategyTestOptions = {}): Promise<Strate
 
     if (IS_LINUX && testError) throw testError
     if (stopRequested) stopped = true
-    if ((IS_LINUX || getWindowsZapretEngine() === 'winws2.exe') && opts.autoSelect && !single && !testError && !stopped && bestStrategy) {
+    if ((IS_LINUX || getWindowsZapretEngine() === 'winws2.exe') && opts.autoSelect && !single && !testError && !stopped && bestStrategy && !keptCurrent) {
       const selected = cfg?.zapret?.activeStrategy
-      if (selected && results[selected]?.score === bestScore) bestStrategy = selected
+      if (selected && results[selected]?.passed && results[selected].score === bestScore) bestStrategy = selected
       if (selected !== bestStrategy) {
         const latest = await getAppConfig()
         if (latest.zapret?.activeStrategy === selected && latest.zapret) {
           await patchAppConfig({ zapret: { ...latest.zapret, activeStrategy: bestStrategy } })
+          appliedStrategy = bestStrategy
           if (wasRunning && IS_LINUX) {
             try {
               await startZapret()
@@ -450,6 +613,7 @@ export function runStrategyTests(opts: StrategyTestOptions = {}): Promise<Strate
     // macOS: тест оставил службу запущенной — если Zapret до теста не работал, выключаем.
     if (IS_MAC && !wasRunning) await withZapretLock(() => macStopForTest())
 
+    const hasNewResults = Object.keys(results).length > resumedCount
     if (single && prev) {
       for (const { file } of catalog) {
         if (!results[file] && prev.results[file]) results[file] = prev.results[file]
@@ -466,29 +630,49 @@ export function runStrategyTests(opts: StrategyTestOptions = {}): Promise<Strate
       bundleVersion: cfg?.zapret?.installedVersion,
       results,
       bestStrategy,
-      totalStrategies: catalog.length,
-      ...((single ? prev?.partial && Object.keys(results).length < catalog.length : stopped) ? { partial: true } : {})
+      keptCurrent,
+      totalStrategies: catalog.length + (bestStrategy && !catalog.some(({ file }) => file === bestStrategy) ? 1 : 0),
+      ...(Object.keys(results).length < catalog.length && (single ? prev?.partial : stopped || testError) ? { partial: true } : {})
     }
     if (resumeFrom) report.durationMs += resumeFrom.durationMs
-    saveReport(report)
 
     // Restore user's zapret if it was running before. Done OUTSIDE the
     // lock so `startZapret()` can take the lock itself in the normal
     // way — we already released ours by exiting the withZapretLock body.
     if (wasRunning && !IS_LINUX) {
-      try { await startZapret() } catch { /* surfaced via status */ }
+      try {
+        await startZapret()
+        if (appliedStrategy && getZapretStatus().state !== 'running') throw new Error('Не удалось запустить выбранную стратегию')
+      } catch (error) {
+        if (appliedStrategy && cfg?.zapret) {
+          const current = await getAppConfig()
+          if (current.zapret?.activeStrategy === appliedStrategy) {
+            await patchAppConfig({ zapret: { ...current.zapret, activeStrategy: cfg.zapret.activeStrategy } })
+            await startZapret().catch(() => undefined)
+          }
+          testError = error instanceof Error ? error : new Error(String(error))
+        }
+      }
+    }
+    if (!hasNewResults && (testError || stopped)) {
+      const previous = getStrategyTestResults()
+      if (testError) emit({ phase: 'error', message: testError.message, report: previous ?? report })
+      else emit({ phase: 'stopped', report: previous ?? report })
+      return previous ?? report
     }
 
+    saveReport(report)
+
     if (testError) {
-      broadcast('zapret:testProgress', {
+      emit({
         phase: 'error',
         message: testError.message,
         report
       })
     } else if (stopped) {
-      broadcast('zapret:testProgress', { phase: 'stopped', report })
+      emit({ phase: 'stopped', report })
     } else {
-      broadcast('zapret:testProgress', { phase: 'completed', report })
+      emit({ phase: 'completed', report })
     }
     return report
   })().finally(() => {

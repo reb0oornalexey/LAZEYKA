@@ -104,6 +104,17 @@ export const ADVANCED_GROUPS: AdvancedGroup[] = [
     ]
   },
   {
+    id: 'adv-selects',
+    title: 'Выпадающие списки',
+    description: 'Цвета раскрытого меню',
+    blocks: [{ tokens: [
+      t('select-menu-bg', 'Фон списка'),
+      t('select-menu-fg', 'Текст пунктов'),
+      t('select-menu-hover', 'Пункт под курсором'),
+      t('select-menu-selected', 'Выбранный пункт')
+    ] }]
+  },
+  {
     id: 'adv-switches',
     title: 'Переключатели',
     description: 'Цвета включённого и выключенного',

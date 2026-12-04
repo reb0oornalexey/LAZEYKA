@@ -37,6 +37,7 @@ import { useAppConfig } from '@renderer/hooks/use-app-config'
 import { linuxUnavailableRoutes, platform, version } from '@renderer/utils/init'
 import { NavItem, BrandText } from '@renderer/components/app-chrome'
 import { AppVersionButton } from '@renderer/components/changelog-dialog'
+import { WeatherSidebar } from '@renderer/components/appearance/weather-sidebar'
 import { cn, pluralRu } from '@renderer/lib/utils'
 import { useAuthorState } from '@renderer/components/hub/use-author'
 
@@ -245,6 +246,7 @@ const AppSidebar: React.FC = () => {
         ))}
       </nav>
 
+      <WeatherSidebar collapsed={collapsed} />
       <div className={cn('shrink-0 border-t border-sidebar-border p-2', collapsed && 'flex justify-center')}>
         <button
           type="button"

@@ -10,6 +10,7 @@ import { ScoreCells } from '@renderer/components/zapret/score-cells'
 import { cn, POWER_ON_BANNER_STYLE } from '@renderer/lib/utils'
 import { useZapretLab } from '@renderer/store/zapret-lab-store'
 import type { StrategyTestReport, StrategyTestProgress } from '@renderer/utils/ipc'
+import { zapret2DeleteStrategy } from '@renderer/utils/ipc'
 import { isAutopickRunning, labDelete, labExport, labFromStrategy, labImport } from '@renderer/utils/zapret-lab-api'
 
 export interface CatalogStrategy {
@@ -31,15 +32,14 @@ interface Props {
   onStopTest: () => void
   onResetTest: () => void
   onChanged: () => void
+  onCloneZapret2?: (file: string) => void
   /** Запрос «показать выбранную» (кнопка «Сменить» в шапке) — меняется число, список прокручивается к активной. */
   focusSignal?: number
 }
 
 type Filter = 'all' | 'working' | 'own'
 
-const CUSTOM_PREFIX = 'general (LZ '
-const customName = (file: string): string | null =>
-  file.startsWith(CUSTOM_PREFIX) && file.endsWith(').bat') ? file.slice(CUSTOM_PREFIX.length, -').bat'.length) : null
+const customName = (file: string): string | null => /^general \(LZ2? (.+)\)\.bat$/.exec(file)?.[1] ?? null
 
 const ZapretCatalog: React.FC<Props> = ({
   strategies,
@@ -54,6 +54,7 @@ const ZapretCatalog: React.FC<Props> = ({
   onStopTest,
   onResetTest,
   onChanged,
+  onCloneZapret2,
   focusSignal
 }) => {
   const { custom, refreshCustom, setDraft, setTab, autopick, setAutopickOpen, checking } = useZapretLab()
@@ -114,6 +115,10 @@ const ZapretCatalog: React.FC<Props> = ({
   const partial = !!report?.partial
 
   const basedOn = async (file: string, title: string): Promise<void> => {
+    if (onCloneZapret2) {
+      onCloneZapret2(file)
+      return
+    }
     try {
       const own = custom.find((c) => c.file === file)
       if (own) {
@@ -142,8 +147,11 @@ const ZapretCatalog: React.FC<Props> = ({
     if (confirmDel !== id) return setConfirmDel(id)
     setConfirmDel(null)
     try {
-      await labDelete(id)
-      await refreshCustom()
+      if (onCloneZapret2) await zapret2DeleteStrategy(id)
+      else {
+        await labDelete(id)
+        await refreshCustom()
+      }
       onChanged()
       toast.success('Стратегия удалена')
     } catch (e) {
@@ -311,7 +319,7 @@ const ZapretCatalog: React.FC<Props> = ({
             aria-label="Какие стратегии показать"
             className={isMac ? 'w-[220px]' : 'w-[300px]'}
           />
-          {!isMac && (
+          {!isMac && !onCloneZapret2 && (
             <Button
               size="icon-sm"
               variant={importOpen ? 'secondary' : 'outline'}
@@ -326,7 +334,7 @@ const ZapretCatalog: React.FC<Props> = ({
           )}
         </div>
 
-        {importOpen && (
+        {importOpen && !onCloneZapret2 && (
           <div className="mt-3 space-y-2 rounded-xl border border-foreground/[0.08] bg-foreground/[0.03] p-3">
             <div className="flex items-center gap-1.5 text-[12.5px] font-semibold">
               Импорт стратегии
@@ -442,7 +450,18 @@ const ZapretCatalog: React.FC<Props> = ({
                 {/* Действия при наведении */}
                 {!isMac && (
                   <span className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
-                    {ownItem ? (
+                    {onCloneZapret2 && own ? (
+                      <Button
+                        size={confirmDel === s.file ? 'xs' : 'icon-xs'}
+                        variant="ghost"
+                        title={isActive ? 'Сначала выберите другую стратегию' : 'Удалить'}
+                        disabled={busy || isActive}
+                        onClick={() => void doDelete(s.file)}
+                      >
+                        <Trash2 />
+                        {confirmDel === s.file && 'Удалить?'}
+                      </Button>
+                    ) : ownItem ? (
                       <>
                         <Button size="icon-xs" variant="ghost" title="Изменить в конструкторе" disabled={busy} onClick={() => void basedOn(s.file, own!)}>
                           <Pencil />

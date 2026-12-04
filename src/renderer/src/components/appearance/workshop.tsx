@@ -5,6 +5,7 @@ import {
   ArrowDownUp,
   ArrowLeft,
   BellRing,
+  ChevronDown,
   ChevronRight,
   CircleCheck,
   Layers,
@@ -32,6 +33,7 @@ import { cn } from '@renderer/lib/utils'
 const ICONS: Record<string, React.ComponentType<{ className?: string }>> = {
   'adv-buttons': RectangleHorizontal,
   'adv-inputs': TextCursorInput,
+  'adv-selects': ChevronDown,
   'adv-switches': ToggleRight,
   'adv-toasts': BellRing,
   'adv-menu': PanelLeft,
@@ -253,7 +255,8 @@ const Workshop: React.FC<{ c: WsComponent; bad: Failing[] }> = ({ c, bad }) => {
           <Sample big state={state} variant={c.variants.length > 1 ? variant.id : null} onPick={(key, v) => ui().selectSlot(key, v ?? variant.id)} />
         </div>
         <div className="lz-control-surface flex items-center gap-1.5 border-t px-3 py-1.5 text-[10.5px]">
-          <MousePointerClick className="size-3" /> Нажмите на часть образца — ниже выделится её цвет
+          <MousePointerClick className="size-3" />
+          {c.id === 'adv-selects' ? 'Раскройте список, чтобы проверить цвета пунктов' : 'Нажмите на часть образца — ниже выделится её цвет'}
         </div>
       </section>
 

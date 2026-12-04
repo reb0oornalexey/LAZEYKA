@@ -215,6 +215,16 @@ export const AdminCloudflarePanel: React.FC<{ stats: AdminStats | null; loading:
                       вчера {n0(r.yesterday)} · {pctOf(r.yesterday, r.limit)} %
                     </span>
                   </div>
+                  {r.key === 'doRowsWritten' && Boolean(cf.writesByNamespace?.length) && (
+                    <dl className="space-y-1 border-t border-foreground/[0.07] pt-2 text-[11px] tabular-nums">
+                      {cf.writesByNamespace?.map(({ label, today, yesterday }) => (
+                        <div key={label} className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
+                          <dt className="font-medium">{label}</dt>
+                          <dd>{n0(today)} <span className="text-muted-foreground">· вчера {n0(yesterday)}</span></dd>
+                        </div>
+                      ))}
+                    </dl>
+                  )}
                 </div>
               )
             })}

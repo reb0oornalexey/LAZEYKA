@@ -9,6 +9,7 @@ import { setCustomThemeCss } from '@renderer/lib/appearance/apply'
 import { useAppearanceSync } from '@renderer/hooks/use-appearance-sync'
 import { useStartRoute } from '@renderer/hooks/use-start-route'
 import { AppBackground } from '@renderer/components/appearance/background-layer'
+import { WeatherLayer } from '@renderer/components/appearance/weather-layer'
 import AppSidebar from '@renderer/components/app-sidebar'
 import MacServiceDialog from '@renderer/components/mac-service-dialog'
 import ZapretMacDialog from '@renderer/components/zapret-mac-dialog'
@@ -147,6 +148,7 @@ const App: React.FC = () => {
     // — один статичный слой под содержимым.
     <div className="relative isolate flex w-full h-screen overflow-hidden bg-[color:var(--app-canvas,var(--background))] text-foreground">
       <AppBackground />
+      <WeatherLayer />
       {/* macOS: кнопки окна — родные «светофоры» системы (titleBarStyle: 'hidden'),
           свои поверх них не рисуем — иначе две пары наезжают на логотип. */}
       <AppSidebar />

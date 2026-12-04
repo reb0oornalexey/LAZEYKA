@@ -35,4 +35,6 @@ export function registerDiagIpc(): void {
   ipcMain.handle('diag:leaks', h(() => runLeakCheck()))
   ipcMain.handle('diag:wifi', h(() => runWifiScan()))
   ipcMain.handle('diag:whitelist', h(() => runWhitelistCheck()))
+  ipcMain.handle('diag:bufferbloat', h(async () => (await import('./speed-test')).runBufferbloatTest()))
+  ipcMain.handle('diag:stopBufferbloat', h(async () => (await import('./speed-test')).stopBufferbloatTest()))
 }

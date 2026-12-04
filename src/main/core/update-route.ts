@@ -20,6 +20,23 @@ import { appLog } from '../utils/app-logger'
 const PARTITION = 'lazeyka-updates-via-incy'
 let ses: Session | null = null
 let sesPort = 0
+let incyHttpSession: Session | null = null
+let incyHttpPort = 0
+
+/** Use the active INCY connection's HTTP port without changing the Windows proxy. */
+export async function fetchViaActiveIncy(url: string, init: RequestInit): Promise<Response | undefined> {
+  const { getIncyStatus, loadIncySettings } = await import('./incy-engine')
+  if (getIncyStatus().state !== 'running') return undefined
+  const settings = loadIncySettings()
+  const port = Number(settings.mixedPort)
+  if (settings.socksAuth || !Number.isInteger(port) || port < 1 || port > 65535) return undefined
+  incyHttpSession ??= session.fromPartition('lazeyka-hub-via-incy', { cache: false })
+  if (incyHttpPort !== port) {
+    await incyHttpSession.setProxy({ proxyRules: `http://127.0.0.1:${port}` })
+    incyHttpPort = port
+  }
+  return (await incyHttpSession.fetch(url, init as never)) as unknown as Response
+}
 
 /** Порт INCY для обновлений или null — идти напрямую. */
 export async function updateProxyPort(): Promise<number | null> {

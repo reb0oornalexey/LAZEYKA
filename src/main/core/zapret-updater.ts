@@ -4,7 +4,7 @@ import { installZapretBundle } from './zapret'
 import { bundledZapretVersion } from './zapret-service-settings'
 import { getAppConfig, patchAppConfig } from '../config'
 import { loadUpdateCache, saveUpdateCache } from '../utils/update-cache'
-import { fetchLatestGithubRelease, type GhRelease } from '../utils/github-release'
+import { fetchLatestGithubRelease, type GhAsset, type GhRelease } from '../utils/github-release'
 import { checkMacUpdate, installMacUpdate } from './zapret-mac-updater'
 import { linuxZapretVersion } from './zapret-linux'
 import { updateFetch } from './update-route'
@@ -234,10 +234,10 @@ async function resolveInstallAsset(requestedUrl: string, expectedVersion?: strin
   if (info?.assetUrl && trusted && (!selection || trusted.tag === selection.tag)) {
     const version = trusted.tag.replace(/^v/i, '')
     if (expectedVersion && expectedVersion.replace(/^v/i, '') !== version) throw new Error('Версия релиза Zapret изменилась')
-    let digest = normalizeSha256(info.assetDigest)
+    let digest = normalizeSha256(info.assetDigest) ?? undefined
     if (!digest) {
       const release = await releaseForTag(trusted.tag).catch(() => undefined)
-      digest = normalizeSha256(release?.assets?.find((a) => a.name === trusted.name)?.digest)
+      digest = normalizeSha256(release?.assets?.find((a) => a.name === trusted.name)?.digest) ?? undefined
     }
     return { url: info.assetUrl, version, digest }
   }
@@ -247,7 +247,35 @@ async function resolveInstallAsset(requestedUrl: string, expectedVersion?: strin
   if (!zip || parseOfficialZapretAssetUrl(zip.browser_download_url)?.tag !== selection.tag) {
     throw new Error(`В релизе Zapret ${selection.tag} не найден официальный ZIP-архив`)
   }
-  return { url: zip.browser_download_url, version: selection.tag.replace(/^v/i, ''), digest: normalizeSha256(zip.digest) }
+  return {
+    url: zip.browser_download_url,
+    version: selection.tag.replace(/^v/i, ''),
+    digest: normalizeSha256(zip.digest) ?? undefined,
+    assetId: zip.id
+  }
+}
+
+function downloadZapretZip(url: string, digest?: string, viaApi = false): Promise<Response> {
+  return fetchWithMirror(
+    url,
+    { headers: { 'User-Agent': REQUEST_HEADERS['User-Agent'], ...(viaApi ? { Accept: 'application/octet-stream' } : {}) } },
+    { sha256: digest, mirrorRequiresDigest: true }
+  )
+}
+
+async function retryZapretZip(assetUrl: string, knownId?: number, knownDigest?: string): Promise<Response> {
+  const selection = parseOfficialZapretAssetUrl(assetUrl)
+  if (!selection) throw new Error('Некорректная ссылка на релиз Zapret')
+  let asset: Pick<GhAsset, 'id' | 'digest'> | undefined = { id: knownId, digest: knownDigest }
+  if (!asset.id || !asset.digest) {
+    const release = await releaseForTag(selection.tag, true)
+    asset = release.assets?.find((entry) => entry.browser_download_url === assetUrl)
+  }
+  const digest = normalizeSha256(asset?.digest)
+  if (!asset?.id || !Number.isSafeInteger(asset.id) || asset.id <= 0 || !digest) {
+    throw new Error('GitHub не сообщил идентификатор или контрольную сумму ZIP-архива')
+  }
+  return downloadZapretZip(`https://api.github.com/repos/${REPO}/releases/assets/${asset.id}`, digest, true)
 }
 
 /**
@@ -263,19 +291,27 @@ export async function installZapretUpdate(
   if (process.platform === 'linux') throw new Error('Zapret обновляется вместе с пакетом LAZEYKA для Linux.')
   if (process.platform === 'darwin') return installMacUpdate(requestedUrl, expectedVersion)
 
-  const { url: assetUrl, version, digest } = await resolveInstallAsset(requestedUrl, expectedVersion)
+  const { url: assetUrl, version, digest, assetId } = await resolveInstallAsset(requestedUrl, expectedVersion)
   if (!digest) appLog('warn', 'zapret-updater: GitHub не отдал SHA-256 архива — зеркало для этой установки отключено')
 
   let buf: Buffer
   try {
-    const res = await fetchWithMirror(
-      assetUrl,
-      { headers: { 'User-Agent': REQUEST_HEADERS['User-Agent'] } },
-      { sha256: digest, mirrorRequiresDigest: true }
-    )
-    if (!res.ok) throw new Error(`HTTP ${res.status}`)
-    const ab = await res.arrayBuffer()
-    buf = Buffer.from(ab)
+    let response: Response
+    try {
+      response = await downloadZapretZip(assetUrl, digest)
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith('Контрольная сумма')) throw error
+      const detail = error instanceof Error ? error.message : String(error)
+      appLog('warn', `zapret-updater: ${version}: ${detail} — пробую загрузку через GitHub API`)
+      try {
+        response = await retryZapretZip(assetUrl, assetId, digest)
+        if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      } catch (retryError) {
+        throw new Error(`${detail}. GitHub API: ${retryError instanceof Error ? retryError.message : String(retryError)}`)
+      }
+    }
+    buf = Buffer.from(await response.arrayBuffer())
   } catch (e) {
     throw new Error(`Не удалось скачать архив: ${e instanceof Error ? e.message : String(e)}`)
   }

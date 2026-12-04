@@ -23,7 +23,7 @@ interface SocialStore {
   loaded: boolean
   liked: Record<string, true>
   fav: Record<string, true>
-  /** Число лайков из ответа сервера на свой лайк (до следующей загрузки списка). */
+  /** Число лайков из ответа сервера, пока каталог не пришлёт новые данные для этой темы. */
   counts: Record<string, number>
   /** Идёт запрос лайка этой темы. */
   busy: Record<string, true>
@@ -148,15 +148,17 @@ export function likesOf(item: GalleryItem, counts: Record<string, number>): numb
   return item.likes
 }
 
-// Новый список с сервера уже содержит свежие числа (и свой лайк) — временные числа больше не нужны.
+// В запасном списке с GitHub нет счётчиков. Сохраняем числа из ответа на лайк.
 useHubStore.subscribe((s, prev) => {
-  if (s.gallery !== prev.gallery && Object.keys(useGallerySocial.getState().counts).length) useGallerySocial.setState({ counts: {} })
+  if (!s.gallery || s.gallery === prev.gallery || s.gallery.stale || s.gallery.error) return
+  const refreshed = new Set(s.gallery.themes.filter((item) => item.likes !== null).map((item) => item.id))
+  useGallerySocial.setState(({ counts }) => ({
+    counts: Object.fromEntries(Object.entries(counts).filter(([id]) => !refreshed.has(id)))
+  }))
 })
 
-/** Можно ли сейчас лайкать: есть связь с галереей и сервер сообщает счётчики. Иначе — текст подсказки. */
-export function likeBlockedReason(item: GalleryItem, stale: boolean, error: boolean): string | null {
+/** Список и отправка лайка запрашиваются отдельно. Блокируем действие только в офлайне. */
+export function likeBlockedReason(): string | null {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return 'Нет подключения к интернету: лайк сейчас не отправить.'
-  if (stale || error) return 'Нет связи с галереей: лайк сейчас не отправить. Нажмите «Обновить», когда связь появится.'
-  if (item.likes === null) return 'Сервер галереи пока не сообщает лайки: список загружен с запасного адреса. Нажмите «Обновить».'
   return null
 }

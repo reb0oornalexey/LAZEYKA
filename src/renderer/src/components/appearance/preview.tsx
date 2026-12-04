@@ -1,6 +1,6 @@
 import React, { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
-import { CircleCheckIcon, Gamepad2, Home, InfoIcon, OctagonXIcon, Shield, TriangleAlertIcon } from 'lucide-react'
+import { CircleCheckIcon, Gamepad2, Home, InfoIcon, OctagonXIcon, Palette, Shield, TriangleAlertIcon } from 'lucide-react'
 import { useShallow } from 'zustand/react/shallow'
 import { Button } from '@renderer/components/ui/button'
 import { Input } from '@renderer/components/ui/input'
@@ -15,6 +15,7 @@ import { PV } from '@renderer/lib/appearance/pv-map'
 import { PvPopover, type PvPopState } from './pv-popover'
 import { useUiState } from '@renderer/lib/appearance/ui-state'
 import { BackgroundLayer } from './background-layer'
+import { SelectSample } from './samples'
 
 /**
  * Витрина элементов в натуральном масштабе из НАСТОЯЩИХ компонентов (Button, Card, Switch,
@@ -232,7 +233,7 @@ const ScrollMock: React.FC = () => (
   </div>
 )
 
-const Elements: React.FC<{ states: boolean; compact?: boolean }> = ({ states, compact }) => (
+const Elements: React.FC<{ states: boolean; compact?: boolean; onSelectColors: React.MouseEventHandler<HTMLButtonElement> }> = ({ states, compact, onSelectColors }) => (
   <Card className={cn('cyber-card', compact ? 'gap-3 p-2.5' : 'gap-3.5 p-3')} {...pv('card')}>
     <Row label={states ? 'Кнопки: обычная, наведение, фокус, отключена' : 'Кнопки'}>
       {states ? (
@@ -259,6 +260,14 @@ const Elements: React.FC<{ states: boolean; compact?: boolean }> = ({ states, co
             <Input placeholder="С ошибкой" aria-invalid {...pv('input-invalid')} />
           </>
         )}
+      </div>
+    </Row>
+    <Row label="Выпадающий список">
+      <div className="flex items-center gap-1.5">
+        <SelectSample {...live} />
+        <Button {...live} type="button" size="icon-sm" variant="outline" className="shrink-0" aria-label="Цвета выпадающего списка" title="Цвета выпадающего списка" onClick={onSelectColors}>
+          <Palette />
+        </Button>
       </div>
     </Row>
     <Row label="Переключатели и значки">
@@ -439,7 +448,11 @@ export const Preview: React.FC<{
             <WindowMock compact={compact} />
           </Block>
           <Block title="Элементы">
-            <Elements states={states} compact={compact} />
+            <Elements states={states} compact={compact} onSelectColors={(event) => {
+              const { left, bottom } = event.currentTarget.getBoundingClientRect()
+              hideTip()
+              setPop({ x: left, y: bottom, id: 'select-menu' })
+            }} />
           </Block>
           <Block title="Сообщения">
             <Messages compact={compact} />

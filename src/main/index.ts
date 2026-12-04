@@ -4,6 +4,7 @@ import windowStateKeeper from 'electron-window-state'
 import { join } from 'path'
 import icon from '../../resources/icon.png?asset'
 import { registerIpcMainHandlers } from './utils/ipc'
+import { initWeather, stopWeatherOnQuit } from './core/weather'
 import { stopPrematchOnQuit } from './core/prematch'
 import { closeMiniWindowOnQuit } from './core/mini-window'
 import { stopStreamerOnQuit } from './core/streamer'
@@ -430,7 +431,7 @@ app.on('before-quit', async (e) => {
     /* отчёт не критичен для выхода */
   }
   // Новые службы 1.3.0: каждая останавливается отдельно, сбой одной не мешает выходу.
-  for (const stop of [closeMiniWindowOnQuit, stopStreamerOnQuit, stopHubOnQuit]) {
+  for (const stop of [closeMiniWindowOnQuit, stopStreamerOnQuit, stopHubOnQuit, stopWeatherOnQuit]) {
     try {
       stop()
     } catch {
@@ -608,6 +609,7 @@ export async function createWindow(appConfig?: AppConfig): Promise<void> {
 
   // Внешние ссылки — только http/https через фильтр; переход окна на чужой адрес запрещён.
   hardenAppWindow(mainWindow)
+  initWeather(mainWindow)
 
   if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
     mainWindow.loadURL(process.env['ELECTRON_RENDERER_URL'])

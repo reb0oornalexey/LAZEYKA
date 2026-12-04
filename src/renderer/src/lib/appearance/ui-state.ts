@@ -2,10 +2,10 @@ import { create } from 'zustand'
 import { SIMPLE_GROUPS } from './tokens'
 import { locateSlot, variantOfKey } from './workshop'
 
-export type AppearanceTab = 'themes' | 'colors' | 'interface' | 'advanced'
+export type AppearanceTab = 'themes' | 'colors' | 'interface' | 'advanced' | 'weather'
 
 const LS_KEY = 'lazeyka.appearance.ui'
-const TABS: AppearanceTab[] = ['themes', 'colors', 'interface', 'advanced']
+const TABS: AppearanceTab[] = ['themes', 'colors', 'interface', 'advanced', 'weather']
 
 function load(): { tab: AppearanceTab; collapsed: boolean } {
   try {

@@ -130,38 +130,60 @@ async function installId(): Promise<string> {
 
 class AdminError extends Error {}
 
-const RETRYABLE_READS = new Set(['/admin/whoami', '/admin/stats', '/admin/donations', '/admin/warns', '/admin/templates', '/admin/dns'])
+const RETRYABLE_POSTS = new Set([
+  '/admin/whoami', '/admin/stats', '/admin/donations', '/admin/warns', '/admin/templates',
+  '/admin/dns', '/admin/reports', '/admin/reports/file',
+  // The Hub uses the reply nonce to deduplicate a request whose first response was lost.
+  '/admin/reports/reply'
+])
 
-async function rawFetch(url: string, init: RequestInit, retryRead: boolean): Promise<Response> {
-  const signal = AbortSignal.timeout(retryRead ? 8_000 : TIMEOUT_MS)
+type HubResponse = { status: number; data: Record<string, unknown> }
+
+async function readHubResponse(response: Response): Promise<HubResponse> {
+  const data = await response.json().catch((error) => {
+    if (response.ok) throw error
+    return null
+  })
+  return { status: response.status, data: data ?? {} }
+}
+
+async function rawFetch(url: string, init: RequestInit, retryable: boolean): Promise<HubResponse> {
+  const signal = AbortSignal.timeout(retryable ? 8_000 : TIMEOUT_MS)
   const opts = { ...init, cache: 'no-store' as const, redirect: 'error' as const }
   try {
     const { net } = await import('electron')
     const response = await net.fetch(url, { ...opts, signal } as Parameters<typeof net.fetch>[1])
-    if (!retryRead || ![502, 503, 504].includes(response.status)) return response
+    if (!retryable) return readHubResponse(response)
+    if (![502, 503, 504].includes(response.status)) return await readHubResponse(response)
     void response.body?.cancel().catch(() => void 0)
   } catch (e) {
-    if (!retryRead && signal.aborted) throw e
+    if (!retryable && signal.aborted) throw e
   }
-  return await fetch(url, { ...opts, signal: retryRead ? AbortSignal.timeout(TIMEOUT_MS) : signal })
+  try {
+    return await readHubResponse(await fetch(url, { ...opts, signal: retryable ? AbortSignal.timeout(TIMEOUT_MS) : signal }))
+  } catch (error) {
+    const route = new URL(url).pathname
+    if (route !== '/admin/reports/file' && route !== '/admin/reports/reply') throw error
+    const { fetchViaActiveIncy } = await import('./update-route')
+    const response = await fetchViaActiveIncy(url, { ...opts, signal: AbortSignal.timeout(TIMEOUT_MS) })
+    if (!response) throw error
+    return await readHubResponse(response)
+  }
 }
 
-async function postJson(route: string, method: 'POST' | 'PUT' | 'DELETE', body: Record<string, unknown>, key?: string): Promise<{ status: number; data: Record<string, unknown> }> {
-  let res: Response
+async function postJson(route: string, method: 'POST' | 'PUT' | 'DELETE', body: Record<string, unknown>, key?: string): Promise<HubResponse> {
   try {
-    res = await rawFetch(`${HUB_URL}${route}`, {
+    return await rawFetch(`${HUB_URL}${route}`, {
       method,
       headers: { 'Content-Type': 'application/json', 'User-Agent': 'LAZEYKA', ...(key ? { Authorization: `Bearer ${key}` } : {}) },
       body: JSON.stringify({ ...body, install: await installId() })
-    }, method === 'POST' && RETRYABLE_READS.has(route))
+    }, method === 'POST' && RETRYABLE_POSTS.has(route))
   } catch (error) {
     const cause = (error as { cause?: { code?: string } })?.cause?.code
     const code = cause && /^[A-Z0-9_]+$/.test(cause) ? cause : error instanceof Error ? error.name : 'unknown'
     logToFile({ time: Date.now(), type: 'warn', source: 'app', payload: `Hub ${method} ${route}: ${code}` })
     throw new AdminError('Сервер недоступен. Проверьте подключение к интернету.')
   }
-  const data = ((await res.json().catch(() => null)) ?? {}) as Record<string, unknown>
-  return { status: res.status, data }
 }
 
 /** Запрос автора. 401 — привязка отозвана или истекла: ключ стирается. */
@@ -727,6 +749,12 @@ export function registerHubAdminIpc(): void {
     return { now: Number(d.now) || 0, day: Number(d.day) || 0, label: typeof d.label === 'string' ? d.label : '' }
   })
   handle('hubAdmin:stats', async () => (await adminCall('/admin/stats', 'POST')).stats)
+  handle('hubAdmin:reports', async (before) =>
+    (await adminCall('/admin/reports', 'POST', { before })).reports)
+  handle('hubAdmin:reportFile', async (id) =>
+    (await adminCall('/admin/reports/file', 'POST', { id })).text)
+  handle('hubAdmin:reportReply', async (id, text, nonce) =>
+    (await adminCall('/admin/reports/reply', 'POST', { id, text, nonce })).id)
   /** Только локально: какие встроенные DNS автор изменил у себя. */
   handle('hubAdmin:dnsDiff', () => (readStored() ? dnsEdits() : []))
   handle('hubAdmin:dnsPublish', (arg) => dnsPublish(arg))

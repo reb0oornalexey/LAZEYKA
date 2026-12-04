@@ -2,6 +2,7 @@ import type { LzTone } from '@renderer/components/lz'
 import { verdictLabel } from '@renderer/components/site-check-card'
 import type { SiteCheckResult } from '@renderer/utils/ipc'
 import type { LeakResult, Tone, WhitelistResult, WifiResult } from '@renderer/utils/diag-api'
+import type { BufferbloatGrade, BufferbloatResult } from '../../../../shared/bufferbloat'
 
 /** Итог одной проверки для пульта «Диагностики»: тон и короткая строка. */
 export interface CheckSummary {
@@ -54,4 +55,18 @@ export function whitelistSummary(busy: boolean, r: WhitelistResult | null): Chec
   if (!r) return NONE
   if (!r.available || !r.verdict) return { tone: 'warn', short: 'не удалось проверить' }
   return { tone: WL_TONE[r.verdict.kind], short: r.verdict.headline }
+}
+
+export const BUFFERBLOAT_TONE: Record<BufferbloatGrade, 'on' | 'warn' | 'error'> = {
+  'A+': 'on', A: 'on', B: 'warn', C: 'warn', D: 'error', F: 'error'
+}
+
+export function bufferbloatSummary(busy: boolean, r: BufferbloatResult | null, error: string | null): CheckSummary {
+  if (busy) return BUSY
+  if (error || (r && !r.grade)) return { tone: 'warn', short: 'замер не завершён' }
+  if (!r?.grade) return NONE
+  return {
+    tone: BUFFERBLOAT_TONE[r.grade],
+    short: `${r.grade} · +${Math.round(Math.max(r.download.addedMs ?? 0, r.upload.addedMs ?? 0))} мс`
+  }
 }

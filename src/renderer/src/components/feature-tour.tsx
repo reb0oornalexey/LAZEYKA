@@ -120,7 +120,10 @@ export default function FeatureTour(): React.ReactElement | null {
         } else {
           markTourSeen(tour.version)
         }
-        if (!finished) toast('Обучение можно пройти снова: Информация → Обучение', { duration: 5000 })
+        if (!finished) {
+          const button = tour.kind === 'intro' ? 'Знакомство с программой' : `Что нового в ${tour.version}`
+          toast(`Экскурсию можно повторить через кнопку «${button}» в разделе «Информация»`, { duration: 5000 })
+        }
       }
       clearTourFocus()
       setTour(null)
@@ -273,8 +276,8 @@ export default function FeatureTour(): React.ReactElement | null {
       )}
       <div
         ref={cardRef}
-        className="pointer-events-auto absolute rounded-2xl border border-border/70 bg-background p-3.5 shadow-2xl transition-all duration-200"
-        style={{ width: CARD_W, ...cardStyle }}
+        className="pointer-events-auto absolute rounded-2xl border border-border/70 bg-[#f7f8fb] p-3.5 shadow-2xl transition-all duration-200 dark:bg-[#101521]"
+        style={{ width: CARD_W, backgroundImage: 'linear-gradient(var(--popover), var(--popover))', ...cardStyle }}
       >
         <div className="mb-1.5 flex items-center gap-2">
           <Compass className="size-4 shrink-0 text-primary" />
@@ -319,7 +322,7 @@ export default function FeatureTour(): React.ReactElement | null {
                 variant="outline"
                 className="h-8 border-primary/40 font-semibold"
                 onClick={() => close(false)}
-                title="Пропустить экскурсию. Её можно пройти позже: Информация → Обучение"
+                title="Пропустить экскурсию. Её можно повторить из раздела «Информация»"
               >
                 Пропустить
               </Button>

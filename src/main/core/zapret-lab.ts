@@ -140,6 +140,11 @@ async function launchModel(model: StrategyModel, signal: AbortSignal): Promise<{
   const dir = zapretBundleDir()
   const bat = path.join(dir, PROBE_BAT)
   writeFileAtomic(bat, generateBat(model, 'проверка'))
+  return launchProbeBat(bat, signal)
+}
+
+async function launchProbeBat(bat: string, signal: AbortSignal): Promise<{ ok: true; run: Running } | { ok: false; message: string }> {
+  const dir = zapretBundleDir()
   await killOwnWinwsForProbe()
   try {
     ensureWinDivertReady()
@@ -332,7 +337,7 @@ export interface AutopickState {
   problem?: { sni: boolean; stall: boolean; unfixable: Verdict[] }
   tries: PickTry[]
   /** Итог. */
-  outcome?: 'found' | 'partial' | 'not-needed' | 'unfixable' | 'nothing'
+  outcome?: 'found' | 'partial' | 'not-needed' | 'unfixable' | 'nothing' | 'kept'
   model?: StrategyModel
   modelLabel?: string
   why?: string
@@ -467,6 +472,23 @@ async function runAutopick(ac: AbortController): Promise<void> {
     let totalSteps = order.length
     const tries: PickTry[] = []
     let step = 0
+    const dir = zapretBundleDir()
+    const selected = (await getAppConfig()).zapret?.activeStrategy ?? 'general.bat'
+    let baseline: EvalResult | undefined
+    if (listStrategyFiles(dir).includes(selected)) {
+      setPick({ phase: 'families', current: 'Проверяю текущую стратегию' })
+      const current = await launchProbeBat(path.join(dir, selected), signal)
+      if (current.ok) {
+        try {
+          baseline = await evaluateTargets(targets, { timeoutMs: CHECK_TIMEOUT_MS, localAddress: local, signal })
+          tries.push({
+            label: `Текущая стратегия: ${selected.replace(/\.bat$/i, '')}`, family: base.family,
+            score: baseline.score, allOpen: baseline.allOpen, okChecks: baseline.okChecks, totalChecks: baseline.totalChecks
+          })
+          setPick({ tries: [...tries] })
+        } finally { await current.run.stop() }
+      }
+    }
     const tryModel = async (model: StrategyModel, label: string, phase: 'families' | 'refine'): Promise<EvalResult> => {
       if (signal.aborted) throw new Cancelled()
       step++
@@ -506,7 +528,16 @@ async function runAutopick(ac: AbortController): Promise<void> {
     for (const candidate of shortlist) {
       const second = await tryModel(candidate.model, `Повторная проверка: ${candidate.label}`, 'refine')
       const r = confirmedResult(candidate.r, second)
-      if (!best || r.score > best.r.score) best = { ...candidate, r }
+      const improves = !baseline || (r.okChecks > baseline.okChecks && confirmedResult(baseline, r).okChecks === baseline.okChecks)
+      if (improves && (!best || r.score > best.r.score)) best = { ...candidate, r }
+    }
+    if (!best && baseline) {
+      setPick({
+        phase: 'done', finishedAt: Date.now(), current: undefined, outcome: 'kept',
+        result: baseline, modelLabel: selected.replace(/\.bat$/i, ''),
+        why: `Текущая стратегия прошла ${baseline.okChecks} из ${baseline.totalChecks} проверок. Вариантов с подтверждённым улучшением нет.`
+      })
+      return
     }
     if (!best || best.r.score === 0) {
       setPick({

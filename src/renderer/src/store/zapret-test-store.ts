@@ -43,6 +43,7 @@ export const attachZapretTestStore = (): (() => void) => {
       report: p.phase === 'idle' ? null : (p.report ?? useZapretTestStore.getState().report)
     })
 
+    if (p.autopick) return
     if (p.phase === 'stopped' && p.report) {
       const done = Object.keys(p.report.results).length
       toast.info('Тест стратегий остановлен', {

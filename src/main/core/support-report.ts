@@ -15,7 +15,7 @@ import { isXrayAvailable, logDir } from '../utils/dirs'
 import { flushLogsNow } from '../utils/file-logger'
 import { getZapretStatus } from './zapret'
 import { getIncyStatus } from './incy-engine'
-import { singBoxVersion } from './incy-core-updater'
+import { singBoxVersion, xrayVersion } from './incy-core-updater'
 import { getTgwsStatus } from './tgws'
 import { describeSystemDns } from './dns-doh'
 import { lastLines, maskLogLine, maskText, type MaskOptions } from './hub-pure'
@@ -125,7 +125,10 @@ async function servicesSection(): Promise<string[]> {
 
   try {
     const i = getIncyStatus()
-    const core = await withTimeout(singBoxVersion().catch(() => undefined), 6000, undefined)
+    const [core, xray] = await Promise.all([
+      withTimeout(singBoxVersion().catch(() => undefined), 9000, undefined),
+      withTimeout(xrayVersion().catch(() => undefined), 9000, undefined)
+    ])
     out.push(
       `INCY: ${stateRu(i.state)}; режим подключения: ${CONN_RU[i.connectionMode] ?? i.connectionMode}; маршрутизация: ${ROUTE_RU[i.routingMode] ?? i.routingMode}` +
         `; узел выбран: ${yn(Boolean(i.selectedNodeId))}` +
@@ -134,7 +137,7 @@ async function servicesSection(): Promise<string[]> {
         // Текст ошибки может содержать адрес сервера — в отчёт идёт только факт.
         (i.lastError ? '; есть последняя ошибка (подробности в логе)' : '')
     )
-    out.push(`Ядра INCY: sing-box ${core ?? 'версия не определена'}; Xray: ${isXrayAvailable() ? 'есть' : 'нет'}`)
+    out.push(`Ядра INCY: sing-box ${core ?? 'версия не определена'}; Xray: ${xray ?? (isXrayAvailable() ? 'версия не определена' : 'нет')}`)
     out.push(
       `ExitLag: ${i.exitLagActive ? `включён (приложений в списке: ${i.exitLagApps?.length ?? 0})` : 'выключен'}`
     )

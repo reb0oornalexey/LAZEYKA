@@ -55,6 +55,12 @@ export const PV: Record<string, PvGroup> = {
   input: { label: 'Поле ввода', kind: 'leaf', props: [p('input-bg', 'Фон'), p('input-border', 'Рамка'), p('foreground', 'Текст'), p('muted-foreground', 'Подсказка')] },
   'input-focus': { label: 'Поле · фокус', kind: 'leaf', props: [p('input-focus-border', 'Рамка в фокусе'), p('input-focus-ring', 'Свечение')] },
   'input-invalid': { label: 'Поле · ошибка', kind: 'leaf', props: [p('destructive', 'Цвет ошибки')] },
+  'select-menu': {
+    label: 'Выпадающий список', kind: 'leaf', comp: 'adv-selects', props: [
+      p('select-menu-bg', 'Фон списка'), p('select-menu-fg', 'Текст пунктов'),
+      p('select-menu-hover', 'Пункт под курсором'), p('select-menu-selected', 'Выбранный пункт')
+    ]
+  },
   badge: badge('badge', 'обычный'),
   'badge-secondary': badge('badge-secondary', 'вторичный'),
   'badge-danger': badge('badge-danger', 'ошибка'),

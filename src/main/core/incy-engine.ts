@@ -583,6 +583,7 @@ export const DEFAULT_INCY_SETTINGS: IncySettings = {
 
 export interface IncyStatus {
   state: 'stopped' | 'running' | 'connecting' | 'error'
+  coreTopology?: 'SINGBOX_ONLY' | 'XRAY_ONLY' | 'CHAINED'
   /** VPN оборвался, Kill Switch держит закрытым трафик, шедший через VPN. */
   killSwitchActive?: boolean
   /** VPN оборвался, идёт автоматическое переподключение. */
@@ -5349,6 +5350,7 @@ async function connectIncyNodeImpl(nodeId: string | undefined, myEpoch: number):
       lastSession = { nodeId: target.id, mode, singBox: false }
       const okStatus = broadcastStatus({
         state: 'running',
+        coreTopology: topology.kind,
         activeNodeId: target.id,
         selectedNodeId: target.id,
         connectedAt: Date.now(),
@@ -5581,6 +5583,7 @@ async function connectIncyNodeImpl(nodeId: string | undefined, myEpoch: number):
       lastSession = { nodeId: target.id, mode, singBox: true }
       const daemonStatus = broadcastStatus({
         state: 'running',
+        coreTopology: topology.kind,
         activeNodeId: target.id,
         selectedNodeId: target.id,
         connectedAt: Date.now(),
@@ -5677,6 +5680,7 @@ async function connectIncyNodeImpl(nodeId: string | undefined, myEpoch: number):
     lastSession = { nodeId: target.id, mode, singBox: true }
     const status = broadcastStatus({
       state: 'running',
+      coreTopology: topology.kind,
       activeNodeId: target.id,
       selectedNodeId: target.id,
       connectedAt: Date.now(),

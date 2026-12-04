@@ -32,6 +32,7 @@ import { ZapretConsole } from '@renderer/components/zapret/zapret-console'
 import { LinuxZapretLists } from '@renderer/components/zapret/linux-lists'
 import { LinuxGameFilterCard } from '@renderer/components/zapret/linux-game-filter'
 import { LinuxZapretBuilder } from '@renderer/components/zapret/linux-builder'
+import { Zapret2Builder } from '@renderer/components/zapret/zapret2-builder'
 import { refreshZapretMeta } from '@renderer/components/zapret/zapret-meta'
 import { useTourTab } from '@renderer/lib/tour-focus'
 import ComponentUpdateDialog from '@renderer/components/component-update-dialog'
@@ -85,6 +86,7 @@ const Zapret: React.FC = () => {
   // На macOS конструктора нет — запомненная вкладка «Конструктор» открывает каталог.
   const [engine, setEngine] = useState<'winws.exe' | 'winws2.exe'>()
   const isZapret2 = engine === 'winws2.exe'
+  const [zapret2Base, setZapret2Base] = useState<string>()
   const tab: ZapretTab =
     isMac && tabState === 'builder' ? 'strategies' : tabState
   const [focusSignal, setFocusSignal] = useState(0)
@@ -144,7 +146,19 @@ const Zapret: React.FC = () => {
     if (useZapretTestStore.getState().isRunning) return
     useZapretTestStore.getState().set({ isRunning: true, progress: { phase: 'starting', strategy: file } })
     if (autoSelect) setCatalogAutopickRunning(true)
-    zapretRunStrategyTest({ resume, file, autoSelect }).catch((e: unknown) => {
+    zapretRunStrategyTest({ resume, file, autoSelect }).then((report) => {
+      if (!autoSelect || report.partial || useZapretTestStore.getState().progress?.phase === 'error') return
+      if (isZapret2) {
+        refreshStrategies()
+        return
+      }
+      if (report.bestStrategy) {
+        toast.success(`Подобрана стратегия «${displayName(report.bestStrategy)}»`)
+        refreshStrategies()
+      } else {
+        toast.info('Рабочая стратегия не найдена')
+      }
+    }).catch((e: unknown) => {
       const msg = e instanceof Error ? e.message : String(e)
       toast.error('Проверка стратегий не выполнена', { description: msg })
       useZapretTestStore.getState().set({ isRunning: false, progress: { phase: 'error', message: msg } })
@@ -257,7 +271,12 @@ const Zapret: React.FC = () => {
   }
 
   const startAutopick = (): void => {
-    if (isLinux || isZapret2) {
+    if (isZapret2) {
+      setAutopickOpen(true)
+      startTest(false, undefined, true)
+      return
+    }
+    if (isLinux) {
       setTab('strategies')
       startTest(false, undefined, true)
       return
@@ -378,7 +397,8 @@ const Zapret: React.FC = () => {
         onLater={dismissUpdate}
         onClose={() => setUpdateDialogOpen(false)}
       />
-      {hasWindowsBuilder && <ZapretAutopickDialog />}
+      {hasWindowsBuilder && <ZapretAutopickDialog
+        version2={isZapret2 ? { progress: testProgress, stop: stopTest, restart: startAutopick } : undefined} />}
       <div className={cn('mx-auto flex w-full max-w-[1080px] flex-col lz-page-gap lz-page-x pb-5', tab === 'strategies' && 'h-full')}>
         <ZapretConsole
           status={status}
@@ -422,6 +442,10 @@ const Zapret: React.FC = () => {
             strategies={strategies}
             active={active}
             isMac={!hasWindowsBuilder}
+            onCloneZapret2={isZapret2 ? (file) => {
+              setZapret2Base(file)
+              setTab('builder')
+            } : undefined}
             report={testReport}
             progress={testProgress}
             testRunning={isTestRunning}
@@ -436,7 +460,7 @@ const Zapret: React.FC = () => {
         )}
 
         {tab === 'builder' && hasWindowsBuilder && (isZapret2 ? (
-          <p className="lz-onwall text-sm">Конструктор поддерживает Zapret 1. В Zapret 2 можно выбрать готовую стратегию или запустить автоподбор в каталоге.</p>
+          <Zapret2Builder key={version} disabled={cardsDisabled} initialBase={zapret2Base} onSaved={refreshStrategies} />
         ) : <ZapretBuilder disabled={isTestRunning || picking} disabledReason={busyReason} onSaved={refreshStrategies} />)}
         {tab === 'builder' && isLinux &&
           <LinuxZapretBuilder strategies={strategies} disabled={cardsDisabled} onChanged={refreshStrategies} />}

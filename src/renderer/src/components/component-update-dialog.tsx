@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { AnimatePresence, motion } from 'motion/react'
-import { ArrowRight, ChevronDown, Download, ExternalLink, History, Loader2, RefreshCw, Sparkles, X } from 'lucide-react'
+import { ArrowRight, ChevronDown, Cpu, Download, ExternalLink, History, Loader2, RefreshCw, Sparkles, X } from 'lucide-react'
 import { Button } from '@renderer/components/ui/button'
 import ZapretIcon from '@renderer/components/zapret-icon'
 import { TelegramBrandIcon as TelegramIcon } from '@renderer/components/service-icons'
@@ -18,7 +18,9 @@ const PAGE_SIZE = 6
 
 const META: Record<UpdatableComponent, { name: string; author: string; repo: string }> = {
   zapret: { name: 'Zapret', author: 'Flowseal', repo: 'https://github.com/Flowseal/zapret-discord-youtube' },
-  tgws: { name: 'TgWsProxy', author: 'Flowseal', repo: 'https://github.com/Flowseal/tg-ws-proxy' }
+  tgws: { name: 'TgWsProxy', author: 'Flowseal', repo: 'https://github.com/Flowseal/tg-ws-proxy' },
+  'sing-box': { name: 'sing-box-lx', author: 'Leadaxe', repo: 'https://github.com/Leadaxe/sing-box-lx' },
+  xray: { name: 'Xray', author: 'XTLS', repo: 'https://github.com/XTLS/Xray-core' }
 }
 
 /** Конкретная версия для установки (откат или выбор из списка). */
@@ -62,6 +64,7 @@ function NoteCard({
   isDowngrade,
   busy,
   componentName,
+  isCore,
   onInstallVersion
 }: {
   note: ComponentReleaseNote
@@ -73,6 +76,7 @@ function NoteCard({
   /** Идёт установка — кнопки заблокированы. */
   busy: boolean
   componentName: string
+  isCore?: boolean
   onInstallVersion: (note: ComponentReleaseNote) => void
 }): React.ReactElement {
   const [open, setOpen] = useState(defaultOpen)
@@ -127,8 +131,9 @@ function NoteCard({
                     {isDowngrade ? `Откатить ${componentName} до v${note.version}?` : `Установить ${componentName} v${note.version}?`}
                   </div>
                   <p className="mt-1 text-muted-foreground">
-                    {componentName} ненадолго перезапустится. Настройки и списки сохранятся.
-                    {isDowngrade && ' Баннер обновления потом снова предложит новую версию — это нормально.'}
+                    {isCore
+                      ? `Версия вступит в силу при следующем подключении.${isDowngrade ? ' Автообновление ядра будет приостановлено.' : ''}`
+                      : `${componentName} ненадолго перезапустится. Настройки и списки сохранятся.${isDowngrade ? ' После отката приложение снова предложит свежую версию.' : ''}`}
                   </p>
                   <div className="mt-2 flex gap-2">
                     <Button
@@ -186,6 +191,7 @@ interface Props {
   onInstall: (target?: InstallTarget) => Promise<void>
   /** «Позже» — не напоминать об этой версии. */
   onLater?: () => void
+  onCancelInstall?: () => void
   onClose: () => void
 }
 
@@ -199,10 +205,12 @@ export default function ComponentUpdateDialog({
   info,
   onInstall,
   onLater,
+  onCancelInstall,
   onClose
 }: Props): React.ReactElement | null {
   const meta = META[component]
-  const Icon = component === 'zapret' ? ZapretIcon : TelegramIcon
+  const Icon = component === 'zapret' ? ZapretIcon : component === 'tgws' ? TelegramIcon : Cpu
+  const isCore = component === 'sing-box' || component === 'xray'
   const [notes, setNotes] = useState<ComponentReleaseNote[]>([])
   const [page, setPage] = useState(1)
   const [hasMore, setHasMore] = useState(true)
@@ -211,6 +219,12 @@ export default function ComponentUpdateDialog({
   const [installing, setInstalling] = useState(false)
   const [step, setStep] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const canClose = !installing || Boolean(onCancelInstall)
+  const close = useCallback(() => {
+    if (!canClose) return
+    if (installing) onCancelInstall?.()
+    onClose()
+  }, [canClose, installing, onCancelInstall, onClose])
 
   const loadPage = useCallback(
     async (p: number): Promise<void> => {
@@ -246,21 +260,18 @@ export default function ComponentUpdateDialog({
     const onStep = (_e: unknown, p: { component: string; message: string }): void => {
       if (p?.component === component) setStep(p.message)
     }
-    window.electron.ipcRenderer.on('component:updateStep', onStep)
-    return () => {
-      window.electron.ipcRenderer.removeAllListeners('component:updateStep')
-    }
+    return window.electron.ipcRenderer.on('component:updateStep', onStep)
   }, [open, component])
 
   // Esc закрывает окно, но не во время установки.
   useEffect(() => {
     if (!open) return
     const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape' && !installing) onClose()
+      if (e.key === 'Escape') close()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [open, installing, onClose])
+  }, [open, close])
 
   const installed = info?.installed
   const latest = info?.latest ?? notes[0]?.version
@@ -297,7 +308,7 @@ export default function ComponentUpdateDialog({
           transition={{ duration: 0.15 }}
           className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
           onMouseDown={(e) => {
-            if (e.target === e.currentTarget && !installing) onClose()
+            if (e.target === e.currentTarget) close()
           }}
         >
           <motion.div
@@ -347,8 +358,8 @@ export default function ComponentUpdateDialog({
               <button
                 type="button"
                 aria-label="Закрыть"
-                disabled={installing}
-                onClick={onClose}
+                disabled={!canClose}
+                onClick={close}
                 className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-destructive/15 hover:text-destructive disabled:opacity-40"
               >
                 <X className="size-4" />
@@ -372,6 +383,7 @@ export default function ComponentUpdateDialog({
                     isDowngrade={!!installed && cmpVersion(n.version, installed) < 0}
                     busy={installing}
                     componentName={meta.name}
+                    isCore={isCore}
                     onInstallVersion={(note) =>
                       note.assetUrl && void handleInstall({ assetUrl: note.assetUrl, version: note.version })
                     }
@@ -414,7 +426,7 @@ export default function ComponentUpdateDialog({
                   <div className="h-2 w-full overflow-hidden rounded-full bg-foreground/[0.08]">
                     <div className="h-full w-1/3 animate-pulse rounded-full bg-gradient-to-r from-primary to-st-ok" />
                   </div>
-                  <div className="truncate font-mono text-[11px] text-muted-foreground">
+                  <div className="text-xs text-muted-foreground" role="status">
                     {step ?? `Скачиваю и проверяю ${meta.name}…`}
                   </div>
                 </div>
@@ -428,7 +440,9 @@ export default function ComponentUpdateDialog({
                   Открыть на GitHub <ExternalLink className="size-3" />
                 </button>
                 <div className="flex items-center gap-2">
-                  {hasUpdate ? (
+                  {installing && onCancelInstall ? (
+                    <Button variant="outline" onClick={close}>Отменить</Button>
+                  ) : hasUpdate ? (
                     <>
                       <Button
                         variant="ghost"
@@ -455,13 +469,15 @@ export default function ComponentUpdateDialog({
                       </Button>
                     </>
                   ) : (
-                    <Button onClick={onClose}>Закрыть</Button>
+                    <Button disabled={!canClose} onClick={close}>Закрыть</Button>
                   )}
                 </div>
               </div>
               {hasUpdate && !installing && (
                 <p className="mt-3 text-[10.5px] leading-relaxed text-muted-foreground">
-                  {component === 'zapret'
+                  {isCore
+                    ? 'Новая версия применяется при следующем подключении INCY. При проблеме установки приложение восстановит предыдущую копию.'
+                    : component === 'zapret'
                     ? 'Zapret остановится на пару секунд и запустится с новой сборкой. Ваши списки и выбранная стратегия сохраняются.'
                     : 'Прокси Telegram перезапустится на пару секунд. Новая версия проверяется во встроенном Python до замены — если что-то не так, останется прежняя.'}
                 </p>

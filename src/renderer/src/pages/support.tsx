@@ -13,6 +13,7 @@ import { openExternalUrl } from '@renderer/utils/ipc'
 import { cn, SUPPORT_TELEGRAM_URL } from '@renderer/lib/utils'
 import { Hint } from '@renderer/components/prematch/hint'
 import { TelegramBrandIcon } from '@renderer/components/service-icons'
+import { useTourTab } from '@renderer/lib/tour-focus'
 
 /**
  * Отдельная страница про автора, поддержку и обратную связь.
@@ -39,6 +40,7 @@ const Support: React.FC = () => {
   const authorTap = useAuthorSecretTap()
   const handle = SUPPORT_TELEGRAM_URL.replace(/^https?:\/\//, '')
   const [tab, setTab] = React.useState<WriteTab>(readTab)
+  useTourTab<WriteTab>('/support', setTab)
   // Есть ли активный сбор: тогда старая карточка с постоянными ссылками не нужна — способы оплаты в сборе.
   const [hasCampaign, setHasCampaign] = React.useState(false)
   const openWrite = (t: WriteTab): void => {

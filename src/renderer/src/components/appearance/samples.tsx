@@ -7,6 +7,7 @@ import { Badge } from '@renderer/components/ui/badge'
 import { BrandText, NavItem } from '@renderer/components/app-chrome'
 import type { WsState } from '@renderer/lib/appearance/workshop'
 import { cn } from '@renderer/lib/utils'
+import { SelectField } from './section'
 
 /**
  * Живые образцы компонентов для «Тонкой настройки»: настоящие Button/Input/Switch/Badge/пункт меню,
@@ -365,9 +366,28 @@ export const SurfacesSample: React.FC<SampleProps> = ({ big, onPick }) => {
   )
 }
 
+export const SelectSample: React.FC<React.ComponentProps<typeof SelectField>> = (props) => (
+  <SelectField {...props} aria-label="Выпадающий список в предпросмотре">
+    <option value="system">Автоматически</option>
+    <option value="light">Светлая тема</option>
+    <option value="dark">Тёмная тема</option>
+  </SelectField>
+)
+
+const SelectMenuSample: React.FC<SampleProps> = ({ big }) => big ? (
+  <div className="mx-auto w-full max-w-[240px]">
+    <SelectSample />
+  </div>
+) : (
+  <div className="w-36" aria-hidden="true">
+    <SelectSample tabIndex={-1} />
+  </div>
+)
+
 export const SAMPLES: Record<string, React.FC<SampleProps>> = {
   'adv-buttons': ButtonsSample,
   'adv-inputs': InputsSample,
+  'adv-selects': SelectMenuSample,
   'adv-switches': SwitchesSample,
   'adv-toasts': ToastsSample,
   'adv-menu': MenuSample,

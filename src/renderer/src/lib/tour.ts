@@ -11,9 +11,8 @@
  *  - «Знакомство» (INTRO_TOUR) — для новой установки: проход по всему меню;
  *  - «Что нового в <версия>» (TOURS) — только для обновившихся.
  * Что показать при запуске, решает feature-tour.tsx (новая установка или
- * обновление — по install:state из main). Повторно обе открываются в блоке
- * «Обучение» на странице «Информация»; «Что нового» — ещё и из окна истории
- * версий.
+ * обновление — по install:state из main). Повторно обе открываются на
+ * странице «Информация». «Что нового» также доступно из истории версий.
  */
 
 import { VELVET_URL } from '@renderer/components/velvet-recommendation'
@@ -22,7 +21,7 @@ import { useUiState } from '@renderer/lib/appearance/ui-state'
 export interface TourStep {
   /** Маршрут страницы. */
   route: string
-  /** Внутренняя вкладка страницы (INCY: main | servers | routing | settings | stats; «Оформление»: themes | colors | interface | advanced). */
+  /** Внутренняя вкладка страницы. */
   tab?: string
   /** Значение атрибута data-tour у подсвечиваемого элемента. */
   target: string
@@ -181,6 +180,86 @@ export const INTRO_TOUR: Tour = {
 
 /** От новых к старым. Первая — та, что показывается после обновления. */
 export const TOURS: Tour[] = [
+  {
+    version: '2.0.3',
+    kind: 'whatsnew',
+    title: 'Что нового в LAZEYKA 2.0.3',
+    steps: [
+      {
+        route: '/home',
+        target: 'weather-shortcut',
+        title: 'Погода одним нажатием',
+        text: 'Тумблер со снежинкой находится между пожертвованиями и уведомлениями. Он включает и выключает выбранную погоду на любой странице.'
+      },
+      {
+        route: '/appearance',
+        tab: 'weather',
+        target: 'weather-settings',
+        title: 'Где будет идти снег',
+        text: 'Откройте «Оформление» → «Погода». Выберите эффект, его плотность и прозрачность. На Windows можно выбрать всё пространство экрана или только окно LAZEYKA.'
+      },
+      {
+        route: '/appearance',
+        tab: 'weather',
+        target: 'weather-holidays',
+        title: 'Ёлка и праздничные эффекты',
+        text: 'Галочка «Новый год» добавляет ёлку и подарки к снегопаду. В LAZEYKA ёлка стоит в боковом меню. В полноэкранном режиме она появляется на рабочем столе Windows.'
+      },
+      {
+        route: '/appearance',
+        tab: 'weather',
+        target: 'weather-accumulation',
+        title: 'Накопление и игра в снежки',
+        text: 'Выберите, где оседает снег. Ниже настраиваются таяние и реакция на курсор. На Windows здесь же можно включить снеговика и бросать в него снежки на рабочем столе.'
+      },
+      {
+        route: '/diagnostics',
+        tab: 'bufferbloat',
+        target: 'diag-bufferbloat',
+        title: 'Задержка под нагрузкой',
+        text: 'Bufferbloat измеряет задержку без нагрузки, при скачивании и при отдаче. После теста видны оценка от A+ до F, цифры и советы по результату.'
+      },
+      {
+        route: '/zapret',
+        tab: 'strategies',
+        target: 'zapret-update',
+        only: 'win32',
+        title: 'Стабильный Zapret 2',
+        text: 'История сборок открывается из шапки Zapret. В стабильной сборке Flowseal появился режим YouTube WS.'
+      },
+      {
+        route: '/zapret',
+        tab: 'builder',
+        target: 'zapret-tabs',
+        only: 'win32',
+        title: 'Конструктор Zapret 2',
+        text: 'С установленным Zapret 2 можно взять профиль за основу, изменить параметры Lua-действий, проверить результат и сохранить свою стратегию.'
+      },
+      {
+        route: '/zapret',
+        tab: 'strategies',
+        target: 'zapret-autopick',
+        only: 'win32',
+        title: 'Диагностика и автоподбор Zapret',
+        text: 'Zapret 2 показывает диагностику, подбор и перепроверку в отдельном окне. Обе версии сравнивают результат с текущей стратегией и сохраняют её, если улучшение не подтвердилось.'
+      },
+      {
+        route: '/incy',
+        tab: 'settings',
+        target: 'incy-core-versions',
+        only: 'win32',
+        title: 'Версии sing-box и Xray',
+        text: 'В «Ядрах подключения» можно выбрать версию, обновиться или откатиться. Скачивание можно отменить, совместимость проверяется перед заменой.'
+      },
+      {
+        route: '/support',
+        tab: 'report',
+        target: 'support-write',
+        title: 'Отчёты с версиями ядер',
+        text: 'Диагностический отчёт теперь показывает версии sing-box и Xray. Ответ автора приходит в уведомления в шапке приложения.'
+      }
+    ]
+  },
   {
     version: '2.0.0',
     kind: 'whatsnew',
@@ -403,6 +482,8 @@ export function seenTourVersion(): string | null {
 
 export function markTourSeen(version: string): void {
   try {
+    const seen = seenTourVersion()
+    if (seen && versionAtLeast(seen, version)) return
     localStorage.setItem(SEEN_KEY, version)
   } catch {
     /* хранилище недоступно — экскурсия просто покажется ещё раз */
@@ -482,7 +563,7 @@ export function decideStartupTour(opts: {
   const { fresh, onboardingDone, seenVersion, latestVersion, appVersion } = opts
   // Новичок: чистая установка, знакомство ещё не проходил и экскурсий не видел.
   if (fresh === true && !onboardingDone && seenVersion === null) return 'intro'
-  if (!latestVersion || seenVersion === latestVersion) return null
+  if (!latestVersion || (seenVersion && versionAtLeast(seenVersion, latestVersion))) return null
   // Экскурсия от будущей версии (сборка разработчика) не показывается.
   if (appVersion && !versionAtLeast(appVersion, latestVersion)) return null
   return 'whatsnew'

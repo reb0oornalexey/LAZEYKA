@@ -197,7 +197,27 @@ export function incyRuntimeDir(): string {
   return path.join(runtimeDir(), 'incy')
 }
 
-const coreVersionCache = new Map<string, { mtimeMs: number; version: number[] | null }>()
+export function incyCorePinPath(core: 'sing-box' | 'xray'): string {
+  return path.join(incyRuntimeDir(), `${core}.pinned`)
+}
+
+const coreVersionCache = new Map<string, { mtimeMs: number; size: number; version: number[] }>()
+
+function parseCoreVersion(text: string): number[] | null {
+  const version = /(\d+)\.(\d+)\.(\d+)(?:-lx\.(\d+))?/.exec(text)
+  return version ? [Number(version[1]), Number(version[2]), Number(version[3]), version[4] ? Number(version[4]) : -1] : null
+}
+
+export function rememberIncyCoreVersion(bin: string, version: string): void {
+  const parsed = parseCoreVersion(version)
+  if (!parsed) return
+  const { mtimeMs, size } = statSync(bin)
+  coreVersionCache.set(bin, { mtimeMs, size, version: parsed })
+}
+
+export function forgetIncyCoreVersion(bin: string): void {
+  coreVersionCache.delete(bin)
+}
 
 /**
  * Версия ядра `x.y.z` (sing-box/xray печатают её в `version`) плюс номер
@@ -205,13 +225,12 @@ const coreVersionCache = new Map<string, { mtimeMs: number; version: number[] | 
  */
 function coreVersion(bin: string): number[] | null {
   try {
-    const mtimeMs = statSync(bin).mtimeMs
+    const { mtimeMs, size } = statSync(bin)
     const cached = coreVersionCache.get(bin)
-    if (cached && cached.mtimeMs === mtimeMs) return cached.version
+    if (cached && cached.mtimeMs === mtimeMs && cached.size === size) return cached.version
     const r = spawnSync(bin, ['version'], { windowsHide: true, timeout: 5000, encoding: 'utf8' })
-    const m = /(\d+)\.(\d+)\.(\d+)(?:-lx\.(\d+))?/.exec(String(r.stdout ?? ''))
-    const version = m ? [Number(m[1]), Number(m[2]), Number(m[3]), m[4] ? Number(m[4]) : -1] : null
-    coreVersionCache.set(bin, { mtimeMs, version })
+    const version = r.status === 0 ? parseCoreVersion(`${r.stdout ?? ''}\n${r.stderr ?? ''}`) : null
+    if (version) coreVersionCache.set(bin, { mtimeMs, size, version })
     return version
   } catch {
     return null
@@ -226,11 +245,12 @@ function coreVersion(bin: string): number[] | null {
  * навсегда перекрывал вшитый 1.13: конфиг в новом формате отклонялся, и
  * каждое подключение шло через откат «dns-legacy».
  */
-function newerCore(runtimePath: string, bundledPath: string): string {
+function newerCore(runtimePath: string, bundledPath: string, core: 'sing-box' | 'xray'): string {
   const hasRt = existsSync(runtimePath)
   const hasBundled = existsSync(bundledPath)
   if (!hasRt) return bundledPath
   if (!hasBundled) return runtimePath
+  if (existsSync(incyCorePinPath(core)) && coreVersion(runtimePath)) return runtimePath
   const a = coreVersion(runtimePath)
   const b = coreVersion(bundledPath)
   if (!a) return bundledPath
@@ -244,7 +264,7 @@ function newerCore(runtimePath: string, bundledPath: string): string {
 }
 
 export function incyBinaryPath(): string {
-  return newerCore(path.join(incyRuntimeDir(), binName('sing-box')), path.join(bundledNetworkDir(), 'incy', binName('sing-box')))
+  return newerCore(path.join(incyRuntimeDir(), binName('sing-box')), path.join(bundledNetworkDir(), 'incy', binName('sing-box')), 'sing-box')
 }
 
 /**
@@ -258,7 +278,7 @@ export function incyBinaryPath(): string {
  * %APPDATA%\lazeyka\runtime\incy wins over the one shipped in the installer.
  */
 export function xrayBinaryPath(): string {
-  return newerCore(path.join(incyRuntimeDir(), binName('xray')), path.join(bundledNetworkDir(), 'incy', binName('xray')))
+  return newerCore(path.join(incyRuntimeDir(), binName('xray')), path.join(bundledNetworkDir(), 'incy', binName('xray')), 'xray')
 }
 
 /** True when an xray.exe is available in either location. */

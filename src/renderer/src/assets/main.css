@@ -957,11 +957,94 @@ html[data-ui-btn-size='large'] [data-slot='button'][data-size='sm'] { height: 2.
 html[data-ui-btn-size='large'] [data-slot='button'][data-size='default'] { height: 2.75rem; padding-inline: 1.25rem; font-size: 0.95rem; }
 html[data-ui-btn-size='large'] [data-slot='switch'] { transform: scale(1.15); transform-origin: center; }
 
-/* Родные выпадающие списки — в цвет темы, а не белым списком Windows. */
+/* Запасные цвета для движков без настраиваемого списка. */
 select option,
 select optgroup {
-  background-color: var(--popover);
-  color: var(--popover-foreground);
+  background-color: var(--select-menu-bg, var(--popover));
+  color: var(--select-menu-fg, var(--popover-foreground));
+}
+
+@supports (appearance: base-select) and selector(::picker(select)) {
+  :where(select:not([multiple], [size])),
+  :where(select:not([multiple], [size]))::picker(select) {
+    appearance: base-select;
+  }
+
+  :where(select:not([multiple], [size])) {
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    cursor: pointer;
+  }
+
+  :where(select:not([multiple], [size])):disabled {
+    cursor: not-allowed;
+  }
+
+  :where(select:not([multiple], [size]))::picker-icon {
+    content: '';
+    align-self: center;
+    inline-size: 0.375rem;
+    block-size: 0.375rem;
+    margin-inline: auto 0.1875rem;
+    flex-shrink: 0;
+    border-block-end: 1.5px solid var(--muted-foreground);
+    border-inline-end: 1.5px solid var(--muted-foreground);
+    transform: translateY(-20%) rotate(45deg);
+  }
+
+  :where(select:not([multiple], [size])):open::picker-icon {
+    transform: translateY(20%) rotate(225deg);
+  }
+
+  :where(select:not([multiple], [size]))::picker(select) {
+    min-inline-size: anchor-size(width);
+    max-inline-size: min(28rem, calc(100dvw - 1rem));
+    max-block-size: min(16rem, 55dvh);
+    margin-block: 0.25rem;
+    padding: 0.25rem;
+    border: 1px solid color-mix(in oklab, var(--select-menu-fg, var(--popover-foreground)) 24%, var(--select-menu-bg, var(--popover)));
+    border-radius: 0.75rem;
+    background: oklch(from var(--select-menu-bg, var(--popover)) l c h / 1);
+    color: var(--select-menu-fg, var(--popover-foreground));
+    box-shadow: 0 12px 30px rgb(0 0 0 / 28%);
+    overflow: auto;
+  }
+
+  select:not([multiple], [size]) option {
+    gap: 0.5rem;
+    padding: 0.375rem 0.5rem;
+    border-radius: 0.5rem;
+    background: transparent;
+    color: inherit;
+    overflow-wrap: anywhere;
+    cursor: pointer;
+  }
+
+  select:not([multiple], [size]) option:checked {
+    background: var(--select-menu-selected, color-mix(in oklab, var(--primary) 16%, transparent));
+    font-weight: 600;
+  }
+
+  select:not([multiple], [size]) option:not(:disabled, :checked):is(:hover, :focus-visible) {
+    background: var(--select-menu-hover, color-mix(in oklab, var(--popover-foreground) 12%, transparent));
+  }
+
+  select:not([multiple], [size]) option:focus-visible {
+    outline: 1px solid var(--primary);
+    outline-offset: -1px;
+  }
+
+  select:not([multiple], [size]) option:disabled {
+    opacity: 0.55;
+    cursor: default;
+  }
+
+  select:not([multiple], [size]) option::checkmark {
+    order: 1;
+    margin-inline-start: auto;
+    color: var(--primary);
+  }
 }
 
 /* Режим стримера: размывает всё с data-sensitive. Классы ставит initStreamerMode() на <html>

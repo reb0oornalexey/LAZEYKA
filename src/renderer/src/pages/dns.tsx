@@ -28,6 +28,8 @@ import {
 } from 'lucide-react'
 import BasePage from '@renderer/components/base/base-page'
 import { Button } from '@renderer/components/ui/button'
+import { Switch } from '@renderer/components/ui/switch'
+import { HubModal } from '@renderer/components/hub/modal'
 import { Hint } from '@renderer/components/prematch/hint'
 import { LiveNumber, LzHero, LzPanel, LzSectionHead, Segmented, StatChip, StatusRing, TONE_TEXT, type LzTone, type RingSegment } from '@renderer/components/lz'
 import { SignalBars } from '@renderer/components/incy/signal'
@@ -337,13 +339,16 @@ export default function DnsPage(): React.ReactElement {
   const macNeedsProfile = isMac && !state?.macProfileReady
 
 
-  const apply = async (p: DohProvider | 'dhcp'): Promise<void> => {
+  const [pendingApply, setPendingApply] = useState<DohProvider | 'dhcp' | null>(null)
+  const [useIpv6, setUseIpv6] = useState(false)
+
+  const apply = async (p: DohProvider | 'dhcp', withIpv6 = false): Promise<void> => {
     const id = p === 'dhcp' ? 'dhcp' : p.id
     setApplyingId(id)
     try {
-      const res = await dnsApplySystem(id)
+      const res = await dnsApplySystem(id, withIpv6)
       if (!res.success) {
-        toast.error('DNS не изменён', { description: res.message, duration: 10000 })
+        toast.error('Не удалось применить DNS полностью', { description: res.message, duration: 10000 })
         return
       }
       if (res.needsProfile && p !== 'dhcp') {
@@ -361,6 +366,15 @@ export default function DnsPage(): React.ReactElement {
       void loadCatalog()
       void runHealth()
     }
+  }
+
+  const requestApply = (target: DohProvider | 'dhcp'): void => {
+    if (platform !== 'win32') {
+      void apply(target)
+      return
+    }
+    setUseIpv6(false)
+    setPendingApply(target)
   }
 
   const refreshList = async (): Promise<void> => {
@@ -654,7 +668,7 @@ export default function DnsPage(): React.ReactElement {
                 <Button
                   size="lg"
                   className="h-11 rounded-xl px-5 text-[14px]"
-                  onClick={() => void apply(fastest)}
+                  onClick={() => requestApply(fastest)}
                   title="Включить сервер, который ответил быстрее всех по последнему замеру"
                 >
                   <Zap className="size-4" />
@@ -677,7 +691,7 @@ export default function DnsPage(): React.ReactElement {
                 size="lg"
                 className="h-10 rounded-xl px-5 text-[13px]"
                 disabled={busy}
-                onClick={() => void apply('dhcp')}
+                onClick={() => requestApply('dhcp')}
                 title="Вернуть DNS, который стоял до LAZEYKA, или стандартный от провайдера (DHCP)"
               >
                 {applyingId === 'dhcp' ? <Loader2 className="size-4 animate-spin" /> : <Undo2 className="size-4" />}
@@ -728,7 +742,7 @@ export default function DnsPage(): React.ReactElement {
               size="sm"
               className="h-8 rounded-lg text-xs"
               disabled={busy}
-              onClick={() => void apply(activeProvider)}
+              onClick={() => requestApply(activeProvider)}
               title="Выставить в системе новые адреса этого сервера. Это то же самое, что нажать «Включить» ещё раз."
             >
               {applyingId === activeProvider.id ? <Loader2 className="size-3.5 animate-spin" /> : <RotateCw className="size-3.5" />}
@@ -1103,7 +1117,7 @@ export default function DnsPage(): React.ReactElement {
                           className="h-8 w-[7.25rem] rounded-lg text-xs"
                           disabled={busy || lockedOnMac}
                           title={lockedOnMac ? 'Сначала установите профиль с шифрованным DNS' : undefined}
-                          onClick={() => void apply(p)}
+                          onClick={() => requestApply(p)}
                         >
                           {applyingId === p.id ? (
                             <Loader2 className="size-3.5 animate-spin" />
@@ -1122,6 +1136,46 @@ export default function DnsPage(): React.ReactElement {
         )}
 
         {tab === 'ai' && <AiDnsCheckCard />}
+
+        <HubModal
+          open={pendingApply !== null}
+          onClose={() => setPendingApply(null)}
+          icon={pendingApply === 'dhcp' ? Undo2 : Server}
+          className="max-w-md"
+          title={pendingApply === 'dhcp' ? 'Восстановить системный DNS?' : `Включить DNS ${pendingApply?.name ?? ''}?`}
+          subtitle={pendingApply === 'dhcp'
+            ? 'Windows вернёт прежние настройки IPv4 и IPv6.'
+            : 'DNS изменится в Windows для всего компьютера после подтверждения.'}
+          footer={(
+            <>
+              <Button variant="ghost" onClick={() => setPendingApply(null)}>Отмена</Button>
+              <Button onClick={() => {
+                if (!pendingApply) return
+                const target = pendingApply
+                setPendingApply(null)
+                void apply(target, useIpv6)
+              }}>{pendingApply === 'dhcp' ? 'Восстановить DNS' : 'Применить DNS'}</Button>
+            </>
+          )}
+        >
+          {pendingApply && pendingApply !== 'dhcp' && (
+            <div className="space-y-3">
+              <div className="flex items-center justify-between gap-3 text-xs">
+                <span className="font-semibold">IPv4 DNS</span>
+                <span className="tabular-nums text-muted-foreground">{[pendingApply.ip, pendingApply.secondaryIp].filter(Boolean).join(', ')}</span>
+              </div>
+              {Boolean(pendingApply.ipv6?.length) && (
+                <div className="flex items-center justify-between gap-3 border-t border-foreground/[0.08] pt-3">
+                  <div className="space-y-0.5">
+                    <label className="block text-xs font-semibold" htmlFor="dns-apply-ipv6">Добавить IPv6 DNS</label>
+                    <p className="text-[11px] text-muted-foreground">Если выключено, Windows использует прежние настройки IPv6 DNS.</p>
+                  </div>
+                  <Switch id="dns-apply-ipv6" checked={useIpv6} onCheckedChange={setUseIpv6} />
+                </div>
+              )}
+            </div>
+          )}
+        </HubModal>
 
         <DnsRemoveDialog
           key={removeTarget?.id ?? 'none'}

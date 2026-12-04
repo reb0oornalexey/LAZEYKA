@@ -1,7 +1,7 @@
 /**
  * «Сейчас онлайн» — сколько копий LAZEYKA запущено прямо сейчас.
  *
- * Раз в 5 минут (со случайным сдвигом) программа отправляет на свой
+ * Раз в 10 минут (со случайным сдвигом) программа отправляет на свой
  * Cloudflare Worker (cloudflare/online-counter) анонимный случайный ID этой
  * установки и получает в ответ число онлайн и общую статистику (всего
  * установок, активные за 24 ч / 7 / 30 дней, рекорд). Ключей в программе нет — только
@@ -23,13 +23,13 @@ import { logToFile } from '../utils/file-logger'
  */
 export const ONLINE_COUNTER_URL = 'https://lazeyka-online.reb0oorn-alexey.workers.dev'
 
-const INTERVAL_MS = 5 * 60 * 1000
+const INTERVAL_MS = 10 * 60 * 1000
 const JITTER_MS = 40 * 1000
 
 let lastOnline: OnlineStats | null = null
 let timer: ReturnType<typeof setTimeout> | null = null
 let zapretHintDone = false
-/** Подряд неудачных отметок — после сбоя повторяем через минуту, а не через 5. */
+/** Подряд неудачных отметок — в первые три раза повторяем через минуту. */
 let failures = 0
 
 function numFile(): string {

@@ -21,6 +21,25 @@ export interface AdminState {
   until: number | null
 }
 
+export interface AdminReport {
+  id: number
+  label: string
+  at: number
+  install: string
+  version?: string
+  os?: string
+  isp?: string
+  note?: string
+  singBox?: string | null
+  xray?: string | null
+  hasFile: boolean
+}
+
+export const adminReports = (before?: number): Promise<AdminReport[]> => invoke('hubAdmin:reports', before)
+export const adminReportFile = (id: number): Promise<string> => invoke('hubAdmin:reportFile', id)
+export const adminReportReply = (id: number, text: string, nonce: string): Promise<number> =>
+  invoke('hubAdmin:reportReply', id, text, nonce)
+
 export type PairResult = { ok: true; until: number } | { ok: false; message: string }
 
 export type AnnounceOs = 'all' | 'win' | 'mac' | 'linux'
@@ -102,6 +121,7 @@ export interface CfUsage {
   message?: string
   at?: number
   rows?: CfUsageRow[]
+  writesByNamespace?: { label: string; today: number; yesterday: number }[]
   errors?: { today: number; yesterday: number }
   cpuP99Ms?: number | null
   cpuLimitMs?: number

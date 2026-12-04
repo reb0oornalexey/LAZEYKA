@@ -8,6 +8,7 @@ import { cn } from '@renderer/lib/utils'
 import { PageHeader } from '@renderer/components/app-chrome'
 import { HubBell } from '@renderer/components/hub/hub-bell'
 import { DonateShortcut } from '@renderer/components/hub/donate-shortcut'
+import { WeatherShortcut } from '@renderer/components/appearance/weather-shortcut'
 import { useZapretStore } from '@renderer/store/zapret-store'
 import { useTgwsStore } from '@renderer/store/tgws-store'
 import { useIncyStore } from '@renderer/store/incy-store'
@@ -84,6 +85,7 @@ const BasePage = forwardRef<HTMLDivElement, Props>((props, ref) => {
           <>
             {props.header}
             <DonateShortcut />
+            <WeatherShortcut />
             <HubBell />
             {!isMac && <WindowControls />}
           </>

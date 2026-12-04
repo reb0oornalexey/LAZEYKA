@@ -189,6 +189,21 @@ against them.
 
 ---
 
+## 9. Snowhush fir artwork
+
+The selectable Snowhush fir is a PNG rendered offline using the original
+Windows tree renderer, shader and needle textures from Snowhush v0.14.0.
+It is a separate artwork file. LAZEYKA's weather code does not link to
+Snowhush or include its code.
+
+- Upstream: <https://github.com/mbezruchko/Snowhush/tree/v0.14.0>
+- Artwork: `native/weather/art/snowhush-fir.png`
+- License: PolyForm Noncommercial 1.0.0, supplied as
+  `native/weather/art/SNOWHUSH-LICENSE.txt` and beside the PNG in the build
+- Required Notice: Copyright 2026 Mykhailo Bezruchko (https://github.com/mbezruchko/Snowhush)
+
+---
+
 ## How attribution works in practice
 
 * Every source file copied or substantially adapted from one of the

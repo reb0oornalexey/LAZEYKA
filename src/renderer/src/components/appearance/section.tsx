@@ -1,5 +1,5 @@
 import React, { memo, useEffect, useRef, useState } from 'react'
-import { ChevronDown, Info, RotateCcw } from 'lucide-react'
+import { Info, RotateCcw } from 'lucide-react'
 import { cn } from '@renderer/lib/utils'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { useUiState } from '@renderer/lib/appearance/ui-state'
@@ -28,10 +28,11 @@ export const SectionCard: React.FC<{
   title: string
   tip?: React.ReactNode
   right?: React.ReactNode
+  tour?: string
   className?: string
   children: React.ReactNode
-}> = ({ icon: Icon, title, tip, right, className, children }) => (
-  <section className={cn('ui-glow rounded-xl border border-border bg-card p-4 text-card-foreground', className)}>
+}> = ({ icon: Icon, title, tip, right, tour, className, children }) => (
+  <section data-tour={tour} className={cn('ui-glow rounded-xl border border-border bg-card p-4 text-card-foreground', className)}>
     <div className="mb-3 flex min-h-6 items-center gap-1.5">
       <Icon className="size-4 text-primary" />
       <h3 className="text-[13px] font-semibold text-[color:var(--text-title)]">{title}</h3>
@@ -105,6 +106,7 @@ export const SliderRow = memo(function SliderRow({
       </div>
       <input
         type="range"
+        aria-label={label}
         className="cp-range"
         style={track}
         min={min}
@@ -161,24 +163,20 @@ export function Segmented<T extends string>({
   )
 }
 
-/** Выпадающий список в стиле полей ввода приложения (нативный список, свой вид и стрелка). */
+/** Выпадающий список в стиле полей ввода приложения. */
 export function SelectField({ className, children, ...props }: React.ComponentProps<'select'>): React.JSX.Element {
   return (
-  <div className="relative min-w-0">
     <select
       {...props}
       className={cn(
-        'h-8 w-full cursor-pointer appearance-none rounded-lg border border-[color:var(--input-border)] bg-[color:var(--input-bg)] pr-7 pl-2 text-xs text-foreground outline-none transition-colors',
+        'h-8 w-full min-w-0 rounded-lg border border-[color:var(--input-border)] bg-[color:var(--input-bg)] px-2 text-xs text-foreground outline-none transition-colors',
         'hover:border-primary/50 focus-visible:border-[color:var(--input-focus-border)] focus-visible:ring-2 focus-visible:ring-[color:var(--input-focus-ring)]',
-        '[&>option]:bg-popover [&>option]:text-popover-foreground',
         className
       )}
     >
       {children}
     </select>
-    <ChevronDown className="pointer-events-none absolute top-1/2 right-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
-  </div>
-)
+  )
 }
 
 /** Единая кнопка сброса в правой части заголовка раздела. */

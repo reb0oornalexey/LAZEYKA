@@ -2,6 +2,7 @@ import { resolve } from 'path'
 import { defineConfig, externalizeDepsPlugin } from 'electron-vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
+import { weatherBuild } from './scripts/build-weather.mjs'
 
 // NOTE: vite-plugin-monaco-editor was removed together with base-editor.tsx —
 // nothing in the renderer imports Monaco anymore, so emitting its ~10 MB of
@@ -16,7 +17,7 @@ const BUILD_ID = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
 
 export default defineConfig({
   main: {
-    plugins: [externalizeDepsPlugin()],
+    plugins: [externalizeDepsPlugin(), weatherBuild()],
     define: {
       __BUILD_ID__: JSON.stringify(BUILD_ID)
     }
