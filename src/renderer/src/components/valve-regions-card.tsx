@@ -83,7 +83,7 @@ const ValveRegionsCard: React.FC = () => {
       toast.success(what, {
         description: ready
           ? tail || undefined
-          : 'Осталось включить Game Filter и IPset в настройках Zapret — подсказка под кнопкой.'
+          : 'Для замера пинга Game Filter не требуется. В CS2 он может мешать подключению.'
       })
       void loadFilters()
     } catch (e) {
@@ -154,18 +154,18 @@ const ValveRegionsCard: React.FC = () => {
         {filters && (gameOk && ipsetOk ? (
           <p className="flex items-center gap-1.5 text-xs text-st-ok-text">
             <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-            Game Filter ({GAME_LABEL[filters.game]}) и IPset включены: Zapret обрабатывает игровой трафик Valve.
+            Game Filter ({GAME_LABEL[filters.game]}) и IPset включены. Если CS2 не подключается, сравните с выключенным фильтром.
           </p>
         ) : (
           <div className="flex items-center justify-between gap-3 rounded-xl border border-st-warn/40 bg-st-warn/10 px-3 py-2">
             <div className="min-w-0 space-y-1 text-xs">
               <p className="flex items-center gap-1.5 font-semibold text-st-warn-text">
                 <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                Чтобы это работало в игре, включите в настройках Zapret:
+                Пинг можно измерить без Game Filter. Для фильтрации адресов Valve нужны
               </p>
               {!gameOk && (
                 <p className="text-muted-foreground">
-                  • Game Filter: <span className="font-semibold text-foreground">TCP + UDP</span> (сейчас «{GAME_LABEL[filters.game]}»)
+                  • Game Filter: <span className="font-semibold text-foreground">UDP или «Оба»</span> (сейчас «{GAME_LABEL[filters.game]}»)
                 </p>
               )}
               {!ipsetOk && (

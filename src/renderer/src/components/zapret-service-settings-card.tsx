@@ -1,3 +1,4 @@
+import { DownloadProblem } from '@renderer/components/download-problem'
 import React, { useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import {
@@ -12,23 +13,21 @@ import {
   Gamepad2,
   Loader2,
   Network,
-  Play,
   RefreshCw,
   Server,
   Sparkles,
   Stethoscope,
   Trash2,
-  Wrench,
-  Youtube
+  Wrench
 } from 'lucide-react'
+import { YouTubeBrandIcon } from '@renderer/components/service-icons'
 import { Button } from '@renderer/components/ui/button'
 import GamePortsEditor from '@renderer/components/game-ports-editor'
 import { Segmented } from '@renderer/components/lz'
 import { Rows, SettingRow, SettingsGroup, SubHead, SwitchRow } from '@renderer/components/settings/setting-row'
-import { useZapretMeta } from '@renderer/components/zapret/zapret-meta'
+import { refreshGameMode, useZapretMeta } from '@renderer/components/zapret/zapret-meta'
 import { cn, POWER_ON_BANNER_STYLE } from '@renderer/lib/utils'
 import {
-  zapretGetGameFilter,
   zapretSetGameFilter,
   zapretGetYoutubeWs,
   zapretSetYoutubeWs,
@@ -41,7 +40,6 @@ import {
   zapretRunDiagnostics,
   zapretFixDiagnostic,
   zapretGetWindowsServiceStatus,
-  zapretInstallWindowsService,
   zapretRemoveWindowsService,
   zapretCheckHostsFile,
   zapretUpdateHostsFile,
@@ -66,6 +64,7 @@ interface Props {
   focusFilters?: boolean
   /** Блок под «Играми и IP» в левой колонке (автопилот и игровой режим). */
   aside?: React.ReactNode
+  blockcheck?: React.ReactNode
 }
 
 const GAME_FILTER_OPTIONS: { id: GameFilterMode; label: string; title: string }[] = [
@@ -91,6 +90,7 @@ const ZapretServiceSettingsCard: React.FC<Props> = ({
   onAutoUpdateCheckChange,
   onManualCheckUpdate,
   focusFilters = false,
+  blockcheck,
   aside
 }) => {
   const patchMeta = useZapretMeta((s) => s.patch)
@@ -108,19 +108,23 @@ const ZapretServiceSettingsCard: React.FC<Props> = ({
     }, 150)
     return () => clearTimeout(t)
   }, [focusFilters])
-  const [gameFilter, setGameFilterState] = useState<GameFilterMode | null>(null)
+  const gameFilter = useZapretMeta((s) => s.gameFilter)
+  const filterError = useZapretMeta((s) => s.filterError)
+  const automatic = useZapretMeta((s) => s.gameMode?.enabled)
   const [ipset, setIpset] = useState<IpsetFilterSnapshot | null>(null)
   const [fakes, setFakes] = useState<ActiveFakesState | null>(null)
   const [serviceStatus, setServiceStatus] = useState<ZapretServiceStatus | null>(null)
   const [youtubeWs, setYoutubeWs] = useState<YoutubeWsSettings | null>(null)
   const [busyYoutubeWs, setBusyYoutubeWs] = useState(false)
+  const [listError, setListError] = useState('')
+  const [hostsError, setHostsError] = useState('')
   const [hostsResult, setHostsResult] = useState<HostsCheckResult | null>(null)
   const [diagnostics, setDiagnostics] = useState<DiagnosticReport | null>(null)
 
   const [busyGame, setBusyGame] = useState(false)
   const [busyIpset, setBusyIpset] = useState<IpsetFilterMode | 'update' | null>(null)
   const [busyFake, setBusyFake] = useState<'discord' | 'game' | null>(null)
-  const [busyService, setBusyService] = useState<'install' | 'remove' | null>(null)
+  const [busyService, setBusyService] = useState<'remove' | null>(null)
   const [busyHosts, setBusyHosts] = useState<'check' | 'update' | null>(null)
   const [busyDiag, setBusyDiag] = useState(false)
   const [busyFix, setBusyFix] = useState<string | null>(null)
@@ -138,33 +142,15 @@ const ZapretServiceSettingsCard: React.FC<Props> = ({
     if (guide && gameFilter !== null && ipset !== null && !gameNeedsUdp && !ipsetOff) setGuide(false)
   }, [guide, gameFilter, ipset, gameNeedsUdp, ipsetOff])
 
-  const refresh = async (): Promise<void> => {
-    try {
-      const [gf, ip, fk, svc, hst] = await Promise.all([
-        zapretGetGameFilter(),
-        zapretGetIpsetFilter(),
-        zapretGetActiveFakes(),
-        zapretGetWindowsServiceStatus(),
-        zapretCheckHostsFile()
-      ])
-      setGameFilterState(gf)
-      setIpset(ip)
-      setFakes(fk)
-      setServiceStatus(svc)
-      setHostsResult(hst)
-    } catch {
-      setGameFilterState(null)
-      setIpset(null)
-      setFakes(null)
-      setServiceStatus(null)
-      setHostsResult(null)
-    }
-  }
-
   useEffect(() => {
     if (loadedRef.current) return
     loadedRef.current = true
-    void refresh()
+    // A slow service query or an unreadable hosts file must not block Game Filter.
+    void refreshGameMode()
+    void zapretGetIpsetFilter().then(setIpset).catch(() => setIpset(null))
+    void zapretGetActiveFakes().then(setFakes).catch(() => setFakes(null))
+    void zapretGetWindowsServiceStatus().then(setServiceStatus).catch(() => setServiceStatus(null))
+    void refreshHosts()
     void zapretGetYoutubeWs().then(setYoutubeWs).catch(() => setYoutubeWs(null))
   }, [])
 
@@ -182,14 +168,13 @@ const ZapretServiceSettingsCard: React.FC<Props> = ({
   }
 
   const pickGameFilter = async (mode: GameFilterMode): Promise<void> => {
-    if (busyGame || mode === gameFilter) return
+    if (busyGame || (mode === gameFilter && !automatic)) return
     setBusyGame(true)
     try {
       const next = await zapretSetGameFilter(mode)
-      setGameFilterState(next)
       patchMeta({ gameFilter: next })
       toast.success('Game Filter обновлён', {
-        description: 'Если Zapret включён, он перезапущен — изменения уже действуют',
+        description: automatic ? 'Игровой режим выключен. Выбранный фильтр сохранится после перезапуска.' : 'Режим сохранён для следующих запусков.',
         style: POWER_ON_BANNER_STYLE
       })
     } catch (e) {
@@ -224,6 +209,7 @@ const ZapretServiceSettingsCard: React.FC<Props> = ({
   const updateList = async (): Promise<void> => {
     if (busyIpset) return
     setBusyIpset('update')
+    setListError('')
     const tId = toast.loading('Скачиваем ipset-список…')
     try {
       const next = await zapretUpdateIpsetList()
@@ -231,10 +217,8 @@ const ZapretServiceSettingsCard: React.FC<Props> = ({
       patchMeta({ ipset: next })
       toast.success(`Список обновлён — ${next.lines} записей`, { id: tId, style: POWER_ON_BANNER_STYLE })
     } catch (e) {
-      toast.error('Не удалось обновить ipset-список', {
-        id: tId,
-        description: e instanceof Error ? e.message : String(e)
-      })
+      toast.dismiss(tId)
+      setListError(e instanceof Error ? e.message : String(e))
     } finally {
       setBusyIpset(null)
     }
@@ -260,21 +244,23 @@ const ZapretServiceSettingsCard: React.FC<Props> = ({
     }
   }
 
-  const installService = async (): Promise<void> => {
+  const removeService = async (): Promise<void> => {
     if (busyService) return
-    setBusyService('install')
-    const tId = toast.loading('Устанавливаем Windows-службу Zapret…')
+    if (!window.confirm('Остановить и удалить прежнюю службу Zapret этой установки? Стратегии и драйвер сохранятся.')) return
+    setBusyService('remove')
+    const tId = toast.loading('Удаляем прежнюю службу Zapret…')
     try {
-      const next = await zapretInstallWindowsService()
+      const next = await zapretRemoveWindowsService()
       setServiceStatus(next)
       patchMeta({ service: next })
-      toast.success('Служба Zapret успешно установлена и запущена', {
+      if (next.installed) throw new Error('Служба осталась в системе. Перезагрузите компьютер и попробуйте снова.')
+      toast.success('Служба Zapret удалена', {
         id: tId,
-        description: 'Zapret теперь автоматически работает как системная служба Windows',
+        description: 'Теперь запускайте Zapret из приложения',
         style: POWER_ON_BANNER_STYLE
       })
     } catch (e) {
-      toast.error('Не удалось установить службу Zapret', {
+      toast.error('Не удалось удалить службу', {
         id: tId,
         description: e instanceof Error ? e.message : String(e)
       })
@@ -283,33 +269,23 @@ const ZapretServiceSettingsCard: React.FC<Props> = ({
     }
   }
 
-  const removeService = async (): Promise<void> => {
-    if (busyService) return
-    setBusyService('remove')
-    const tId = toast.loading('Удаляем службы Zapret и WinDivert…')
+  async function refreshHosts(): Promise<void> {
+    setBusyHosts('check')
+    setHostsError('')
     try {
-      const next = await zapretRemoveWindowsService()
-      setServiceStatus(next)
-      patchMeta({ service: next })
-      if (next.installed) throw new Error('Служба осталась в системе. Перезагрузите компьютер и попробуйте снова.')
-      toast.success('Службы успешно удалены', {
-        id: tId,
-        description: 'Службы Zapret и WinDivert остановлены и очищены',
-        style: POWER_ON_BANNER_STYLE
-      })
+      setHostsResult(await zapretCheckHostsFile())
     } catch (e) {
-      toast.error('Не удалось удалить службы', {
-        id: tId,
-        description: e instanceof Error ? e.message : String(e)
-      })
+      setHostsResult(null)
+      setHostsError(e instanceof Error ? e.message : String(e))
     } finally {
-      setBusyService(null)
+      setBusyHosts(null)
     }
   }
 
   const updateHosts = async (): Promise<void> => {
     if (busyHosts) return
     setBusyHosts('update')
+    setHostsError('')
     const tId = toast.loading('Синхронизируем файл hosts с Flowseal…')
     try {
       const res = await zapretUpdateHostsFile()
@@ -317,10 +293,8 @@ const ZapretServiceSettingsCard: React.FC<Props> = ({
       const next = await zapretCheckHostsFile()
       setHostsResult(next)
     } catch (e) {
-      toast.error('Не удалось обновить файл hosts', {
-        id: tId,
-        description: e instanceof Error ? e.message : String(e)
-      })
+      toast.dismiss(tId)
+      setHostsError(e instanceof Error ? e.message : String(e))
     } finally {
       setBusyHosts(null)
     }
@@ -401,12 +375,6 @@ const ZapretServiceSettingsCard: React.FC<Props> = ({
   }
 
   const ipsetLoadedLocked = !!ipset && ipset.mode !== 'loaded' && !ipset.hasBackup
-  const svcText = serviceStatus?.installed
-    ? serviceStatus.running
-      ? `Работает и запускается вместе с Windows${serviceStatus.strategyName ? ` · стратегия ${serviceStatus.strategyName}` : ''}`
-      : 'Установлена, но остановлена'
-    : 'Не установлена. Обход будет работать в фоне, даже когда LAZEYKA закрыта.'
-
   return (
     <>
       <div className="flex min-w-0 flex-col gap-3">
@@ -421,12 +389,16 @@ const ZapretServiceSettingsCard: React.FC<Props> = ({
                 id="zapret-game-filter"
                 icon={<Gamepad2 />}
                 title="Game Filter"
-                desc="Игровые порты: игры и голос Discord"
-                hint="Расширяет фильтрацию на игровые порты (по умолчанию все 1024–65535). Нужен играм и голосу в Discord, которые используют случайные порты. Ниже можно оставить только порты своих игр."
+                desc={automatic ? 'Автоматически · ручной выбор отключит игровой режим' : 'Игровые порты и голос Discord'}
+                hint="«Оба» включает TCP и UDP на портах 1024–65535 по умолчанию. Если адрес сервера входит в IPset, обработка UDP может мешать входу в матч CS2. Попробуйте «Выкл» или только TCP. Остальные правила Zapret продолжат работать."
                 on={gameFilter !== null && gameFilter !== 'off'}
                 control={
                   gameFilter === null ? (
-                    <span className="text-[12px] text-muted-foreground">не прочитан</span>
+                    filterError ? (
+                      <button type="button" className="text-xs text-primary hover:underline" onClick={() => void refreshGameMode()}>
+                        Не удалось прочитать · Повторить
+                      </button>
+                    ) : <span className="text-xs text-muted-foreground">Читаю…</span>
                   ) : (
                     <Segmented
                       size="sm"
@@ -452,12 +424,16 @@ const ZapretServiceSettingsCard: React.FC<Props> = ({
                         <ChevronDown className={cn('size-3.5 transition-transform', !portsOpen && '-rotate-90')} />
                         Только порты своих игр
                       </button>
+                      {(gameFilter === 'all' || gameFilter === 'udp') && (
+                        <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
+                          Если CS2 не подключается к FACEIT, попробуйте «Выкл». Остальные правила Zapret сохранятся.
+                        </p>
+                      )}
                       {portsOpen && (
                         <GamePortsEditor
-                          disabled={disabled}
+                          disabled={disabled || busyGame}
                           mode={gameFilter}
                           onModeChange={(m) => {
-                            setGameFilterState(m)
                             patchMeta({ gameFilter: m })
                           }}
                         />
@@ -506,28 +482,30 @@ const ZapretServiceSettingsCard: React.FC<Props> = ({
               control={
                 <Button size="sm" variant="outline" onClick={() => void updateList()} disabled={disabled || !!busyIpset} className="h-8 rounded-lg text-xs">
                   {busyIpset === 'update' ? <Loader2 className="size-3.5 animate-spin" /> : <RefreshCw className="size-3.5" />}
-                  Обновить список
+                  {listError ? 'Повторить загрузку' : 'Обновить список'}
                 </Button>
               }
             />
           </Rows>
+          {listError && <DownloadProblem title="Не удалось обновить IPset" message={listError} />}
         </SettingsGroup>
         {aside}
       </div>
 
       <SettingsGroup
-        title="Служба и обслуживание"
-        hint="Служба Windows, обновления сборки, файл hosts и проверка системы."
+        title="Проверки и обслуживание"
+        hint="Проверка системы, файла hosts и обновлений сборки."
         sub={disabled ? disabledReason : undefined}
         data-tour="zapret-settings"
       >
         <Rows>
+          {blockcheck}
           {youtubeWs && (
             <SettingRow
               id="zapret-youtube-ws"
-              icon={<Youtube />}
+              icon={<YouTubeBrandIcon />}
               title="YouTube WS"
-              desc={serviceStatus?.installed ? 'Для службы применится после переустановки' : 'Режим загрузки видео YouTube'}
+              desc="Режим загрузки видео YouTube"
               hint="Дополнительный профиль Flowseal для загрузки видео YouTube. Некоторые режимы могут снизить скорость. Проверяйте воспроизведение самого ролика."
               on={youtubeWs.mode !== 'disabled'}
               control={<select className={selectCls} aria-label="YouTube WS" value={youtubeWs.mode}
@@ -538,42 +516,24 @@ const ZapretServiceSettingsCard: React.FC<Props> = ({
               </select>}
             />
           )}
-          <SettingRow
-            id="zapret-service"
-            icon={<Server />}
-            title="Служба Windows"
-            desc={svcText}
-            hint="Установка Zapret системной службой Windows: обход работает всегда, в фоне, даже при закрытой LAZEYKA."
-            on={!!serviceStatus?.running}
-            control={
-              <>
-                {serviceStatus?.installed && !serviceStatus.running && <AlertTriangle className="size-4 text-st-warn-text" aria-label="Служба остановлена" />}
-                <Button
-                  size="sm"
-                  variant={serviceStatus?.installed ? 'outline' : 'default'}
-                  onClick={() => void installService()}
-                  disabled={disabled || !!busyService}
-                  className="h-8 rounded-lg text-xs"
-                >
-                  {busyService === 'install' ? <Loader2 className="size-3.5 animate-spin" /> : <Play className="size-3.5" />}
-                  {serviceStatus?.installed ? 'Переустановить' : 'Установить'}
+          {serviceStatus?.installed && (
+            <SettingRow
+              id="zapret-service"
+              icon={<Server />}
+              title="Прежняя служба Zapret"
+              desc={serviceStatus.owned
+                ? 'Удалите службу, чтобы запускать Zapret только из LAZEYKA. Стратегии сохранятся.'
+                : 'Служба другой установки. Управляйте ей в исходной программе.'}
+              on={serviceStatus.running}
+              control={serviceStatus.owned ? (
+                <Button size="sm" variant="outline" onClick={() => void removeService()}
+                  disabled={!!busyService || disabled}>
+                  {busyService ? <Loader2 className="size-4 animate-spin" /> : <Trash2 className="size-4" />}
+                  Удалить службу
                 </Button>
-                {serviceStatus?.installed && (
-                  <Button
-                    size="icon-sm"
-                    variant="outline"
-                    onClick={() => void removeService()}
-                    disabled={disabled || !!busyService}
-                    title="Удалить службы Zapret и WinDivert"
-                    aria-label="Удалить службу"
-                    className="size-8 rounded-lg text-st-err-text hover:border-st-err/40 hover:text-st-err-text"
-                  >
-                    {busyService === 'remove' ? <Loader2 className="size-3.5 animate-spin" /> : <Trash2 className="size-3.5" />}
-                  </Button>
-                )}
-              </>
-            }
-          />
+              ) : <AlertTriangle className="size-4 text-st-warn-text" />}
+            />
+          )}
           <SwitchRow
             id="zapret-auto-update"
             icon={<Sparkles />}
@@ -594,7 +554,7 @@ const ZapretServiceSettingsCard: React.FC<Props> = ({
             icon={<FileCode2 />}
             title="Файл hosts"
             desc={
-              hostsResult?.needsUpdate ? (
+              busyHosts === 'check' ? 'Идёт сверка с Flowseal…' : hostsResult?.checkError || hostsError ? 'Сверка не завершена' : hostsResult?.needsUpdate ? (
                 <span className="text-st-warn-text">
                   Нужно обновить{hostsResult.hasYoutubeEntries ? ': есть старые записи youtube.com' : ''}
                 </span>
@@ -605,14 +565,17 @@ const ZapretServiceSettingsCard: React.FC<Props> = ({
               )
             }
             hint="Сверка и дополнение системного файла C:\Windows\System32\drivers\etc\hosts записями Flowseal."
-            on={!!hostsResult && !hostsResult.needsUpdate}
+            on={!!hostsResult && !hostsError && !hostsResult.checkError && !hostsResult.needsUpdate}
             control={
-              <Button size="sm" variant="outline" onClick={() => void updateHosts()} disabled={disabled || !!busyHosts} className="h-8 rounded-lg text-xs">
+              <Button size="sm" variant="outline" onClick={() => void (hostsResult?.checkError || (!hostsResult && hostsError) ? refreshHosts() : updateHosts())} disabled={disabled || !!busyHosts} className="h-8 rounded-lg text-xs">
                 {busyHosts === 'update' ? <Loader2 className="size-3.5 animate-spin" /> : <FileCode2 className="size-3.5" />}
-                Обновить
+                {hostsResult?.checkError || (!hostsResult && hostsError) ? 'Повторить сверку' : 'Обновить'}
               </Button>
             }
           />
+          {(hostsError || hostsResult?.checkError) && (
+            <DownloadProblem title={hostsError && hostsResult ? 'Не удалось обновить hosts' : 'Не удалось сверить hosts'} message={hostsError || hostsResult?.checkError || ''} />
+          )}
           <SettingRow
             id="zapret-diagnostics"
             icon={<Stethoscope />}

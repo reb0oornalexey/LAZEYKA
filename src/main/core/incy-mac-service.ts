@@ -232,7 +232,7 @@ export async function macServiceState(): Promise<MacServiceInfo> {
   const base = { installed: true, paired, serviceVersion: sidecar?.version, bundledVersion: bundled }
   if (!target) return { state: 'not_paired', ...base }
 
-  let reach: 'ok' | 'untrusted' | 'down' = 'down'
+  let reach: 'ok' | 'untrusted' | 'down'
   try {
     const r = await pinnedRequest(target, 'GET', 'status', undefined, 3000)
     reach = r.status === 200 ? 'ok' : r.status === 403 ? 'untrusted' : 'down'

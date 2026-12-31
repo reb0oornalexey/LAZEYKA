@@ -1,3 +1,4 @@
+import { useWindowHidden } from '@renderer/store/lite-mode'
 import React, { useEffect, useState } from 'react'
 import { ArrowLeftRight, Globe, Loader2, MapPinned, Route } from 'lucide-react'
 import { Hint } from '@renderer/components/prematch/hint'
@@ -32,11 +33,14 @@ function uptimeText(ms: number): string {
 
 /** Время подключения; свой таймер у маленького компонента, страница не перерисовывается. */
 export const Uptime: React.FC<{ since: number; className?: string }> = ({ since, className }) => {
+  const hidden = useWindowHidden()
   const [now, setNow] = useState(() => Date.now())
   useEffect(() => {
+    if (hidden) return
+    setNow(Date.now())
     const id = setInterval(() => setNow(Date.now()), 15_000)
     return () => clearInterval(id)
-  }, [since])
+  }, [since, hidden])
   return <LiveNumber value={uptimeText(Math.max(0, now - since))} className={className} />
 }
 

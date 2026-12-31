@@ -8,7 +8,8 @@
  * физического адаптера, мимо VPN, как и пинг.
  */
 import https from 'node:https'
-import http from 'node:http'
+import { evaluateLoad, type LoadSeries } from './load-quality'
+import { summarizeReplies, parseWinPingRtts } from './prematch-stats'
 import { execFile } from 'node:child_process'
 import { physicalSourceIp } from './core-probe'
 import { macPingArgs, parseMacPingRtts, runMacPing } from '../utils/mac-net'
@@ -16,8 +17,8 @@ import { appendLog } from './incy-engine'
 
 export interface BufferbloatResult {
   target: string
-  idle: { avgMs: number | null; maxMs: number | null; lossPct: number }
-  loaded: { avgMs: number | null; maxMs: number | null; lossPct: number }
+  idle: LoadSeries
+  loaded: LoadSeries
   /** Средняя скорость скачивания во время теста, Мбит/с. */
   downloadMbps: number | null
   increaseMs: number | null
@@ -27,13 +28,14 @@ export interface BufferbloatResult {
 
 const DOWNLOAD_URLS = [
   'https://speed.cloudflare.com/__down?bytes=300000000',
-  'http://speedtest.tele2.net/1GB.zip',
   'https://proof.ovh.net/files/1Gb.dat'
 ]
 
 function pingSeries(ip: string, count: number, src?: string): Promise<number[]> {
   if (process.platform === 'darwin') {
-    return runMacPing(macPingArgs({ count, waitMs: 1000, src }, ip), count * 1500 + 3000).then(parseMacPingRtts)
+    return runMacPing(macPingArgs({ count, waitMs: 1000, src }, ip), count * 1500 + 3000).then(
+      parseMacPingRtts
+    )
   }
   return new Promise((resolve) => {
     if (process.platform !== 'win32') return resolve([])
@@ -41,93 +43,89 @@ function pingSeries(ip: string, count: number, src?: string): Promise<number[]> 
       'ping.exe',
       ['-n', String(count), '-w', '1000', ...(src ? ['-S', src] : []), ip],
       { windowsHide: true, timeout: count * 1500 + 3000, encoding: 'latin1' },
-      (_e, stdout) => resolve([...String(stdout ?? '').matchAll(/[=<](\d+)\s*[^\s\d]{0,4}\s+TTL=/gi)].map((m) => Math.max(1, Number(m[1]))))
+      (error, stdout) => resolve(error?.killed ? [] : parseWinPingRtts(String(stdout ?? '')))
     )
   })
 }
 
-function summarize(r: number[], sent: number): BufferbloatResult['idle'] {
-  return {
-    avgMs: r.length ? Math.round(r.reduce((a, b) => a + b, 0) / r.length) : null,
-    maxMs: r.length ? Math.max(...r) : null,
-    lossPct: Math.round(((sent - r.length) / sent) * 100)
-  }
-}
-
 /** Качать, пока не прервут; вернуть число байт. */
-function download(url: string, src: string | undefined, signal: AbortSignal, onBytes: (n: number) => void): Promise<void> {
+function download(
+  url: string,
+  src: string | undefined,
+  signal: AbortSignal,
+  onBytes: (n: number) => void
+): Promise<void> {
   return new Promise((resolve) => {
-    const mod = url.startsWith('https:') ? https : http
-    const req = mod.get(url, { ...(src ? { localAddress: src } : {}), headers: { 'User-Agent': 'LAZEYKA' }, timeout: 8000 }, (res) => {
-      if ((res.statusCode ?? 0) >= 300) {
-        res.resume()
-        return resolve()
+    const req = https.get(
+      url,
+      {
+        signal,
+        ...(src ? { localAddress: src } : {}),
+        headers: { 'User-Agent': 'LAZEYKA' },
+        timeout: 8000
+      },
+      (res) => {
+        if ((res.statusCode ?? 0) >= 300) {
+          res.destroy()
+          return resolve()
+        }
+        res.on('data', (d: Buffer) => onBytes(d.length))
+        res.on('end', () => resolve())
+        res.on('error', () => resolve())
       }
-      res.on('data', (d: Buffer) => onBytes(d.length))
-      res.on('end', () => resolve())
-      res.on('error', () => resolve())
-    })
+    )
     req.on('error', () => resolve())
     req.on('timeout', () => req.destroy())
-    signal.addEventListener('abort', () => {
-      req.destroy()
-      resolve()
-    })
+    req.on('close', () => resolve())
   })
 }
 
 export async function runBufferbloatTest(targetIp = '1.1.1.1'): Promise<BufferbloatResult> {
   const src = (await physicalSourceIp()) ?? undefined
-  const idleR = await pingSeries(targetIp, 10, src)
-  const idle = summarize(idleR, 10)
-
-  // Нагрузка: два потока скачивания на ~10 секунд, пинг идёт параллельно.
-  const ctrl = new AbortController()
-  let bytes = 0
-  let started = 0
-  const loads: Promise<void>[] = []
+  const idle = summarizeReplies(await pingSeries(targetIp, 10, src), 10)
+  const skipped = summarizeReplies([], 0)
+  if (idle.received < 5) return evaluateLoad(targetIp, idle, skipped, 0, 0, 0)
+  // Stop each unsuccessful source before trying another. Cap combined traffic at 300 MB.
   for (const url of DOWNLOAD_URLS) {
-    // Первый источник, который начал отдавать данные, берём в два потока.
-    const before = bytes
-    const probe = download(url, src, ctrl.signal, (n) => {
-      if (!started) started = Date.now()
+    const ctrl = new AbortController()
+    let bytes = 0
+    let measuring = false
+    const windows = new Set<number>()
+    let start = 0
+    const receive = (n: number): void => {
+      if (ctrl.signal.aborted) return
       bytes += n
-    })
-    await new Promise((r) => setTimeout(r, 1500))
-    if (bytes > before) {
-      loads.push(probe, download(url, src, ctrl.signal, (n) => (bytes += n)))
-      break
+      if (measuring) windows.add(Math.floor((performance.now() - start) / 1000))
+      if (bytes >= 300_000_000) ctrl.abort()
+    }
+    const jobs = [download(url, src, ctrl.signal, receive)]
+    try {
+      await new Promise((r) => setTimeout(r, 1500))
+      if (!bytes) continue
+      if (ctrl.signal.aborted) return evaluateLoad(targetIp, idle, skipped, 0, 0, 0)
+      jobs.push(download(url, src, ctrl.signal, receive))
+      const before = bytes
+      start = performance.now()
+      measuring = true
+      const loaded = summarizeReplies(await pingSeries(targetIp, 10, src), 10)
+      const seconds = (performance.now() - start) / 1000
+      const result = evaluateLoad(targetIp, idle, loaded, bytes - before, seconds, windows.size)
+      appendLog(
+        '[под нагрузкой] ICMP ' +
+          targetIp +
+          ' · ответы ' +
+          idle.received +
+          '/10 и ' +
+          loaded.received +
+          '/10 · ' +
+          result.verdict,
+        'exitlag'
+      )
+      return result
+    } finally {
+      ctrl.abort()
+      await Promise.allSettled(jobs)
     }
   }
-  const loadedR = await pingSeries(targetIp, 10, src)
-  ctrl.abort()
-  await Promise.all(loads).catch(() => void 0)
-  const secs = started ? (Date.now() - started) / 1000 : 0
-  const downloadMbps = secs > 1 && bytes > 0 ? Math.round(((bytes * 8) / secs / 1e6) * 10) / 10 : null
-  const loaded = summarize(loadedR, 10)
-
-  const increaseMs = idle.avgMs != null && loaded.avgMs != null ? loaded.avgMs - idle.avgMs : null
-  let grade: BufferbloatResult['grade'] = 'unknown'
-  let verdict: string
-  if (downloadMbps == null) {
-    verdict = 'Не удалось нагрузить канал (серверы скачивания недоступны) — проверка не состоялась.'
-  } else if (increaseMs == null) {
-    verdict = 'Пинг не измерился.'
-  } else {
-    grade = increaseMs < 5 ? 'A' : increaseMs < 30 ? 'B' : increaseMs < 100 ? 'C' : 'D'
-    verdict =
-      grade === 'A'
-        ? 'Отлично: под нагрузкой пинг почти не растёт. Скачивания в сети на игру не влияют.'
-        : grade === 'B'
-          ? `Под нагрузкой пинг растёт на ${increaseMs} мс. Терпимо, но во время матча лучше не качать.`
-          : `Под нагрузкой пинг растёт на ${increaseMs} мс${loaded.lossPct ? ` и теряется ${loaded.lossPct}% пакетов` : ''} — это bufferbloat. ` +
-            'Когда кто-то в сети качает (Steam, торрент, обновления), в игре будут скачки и потери. Лечится в роутере: ' +
-            'включите SQM / Smart Queue / «QoS» (fq_codel, CAKE) с ограничением скорости на 85–90% от тарифа, либо ограничьте скорость загрузки в Steam и торрент-клиенте.'
-  }
-  appendLog(
-    `[под нагрузкой] ${targetIp}: покой ${idle.avgMs ?? '—'} мс, нагрузка ${loaded.avgMs ?? '—'} мс (потери ${loaded.lossPct}%), ` +
-      `скачивание ${downloadMbps ?? '—'} Мбит/с, оценка ${grade}`,
-    'exitlag'
-  )
-  return { target: targetIp, idle, loaded, downloadMbps, increaseMs, grade, verdict }
+  return evaluateLoad(targetIp, idle, skipped, 0, 0, 0)
 }

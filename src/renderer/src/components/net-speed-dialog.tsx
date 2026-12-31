@@ -37,6 +37,19 @@ const PHASE_TEXT: Record<NetSpeedProgress['phase'], string> = {
   error: 'Ошибка'
 }
 
+const Metric = ({ icon, label, value, unit, active }: { icon: React.ReactNode; label: string; value: string; unit: string; active: boolean }): React.ReactElement => (
+  <div className={cn('ui-glow rounded-2xl border px-4 py-3 transition-colors', active ? 'border-primary/50 bg-primary/[0.08]' : 'border-border bg-card/60')}>
+    <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+      {icon}
+      {label}
+    </div>
+    <div className="mt-1 flex items-baseline gap-1">
+      <span className="text-3xl font-black tabular-nums text-foreground">{value}</span>
+      <span className="text-xs text-muted-foreground">{unit}</span>
+    </div>
+  </div>
+)
+
 /**
  * Тест скорости интернета (кнопка «Скорость» на главной). Как у всех
  * спидтестов: если INCY подключён — замер идёт через него, иначе напрямую.
@@ -62,8 +75,11 @@ export default function NetSpeedDialog({
   const [economy, setEconomy] = useState(false)
   const [nodeId, setNodeId] = useState<string>('')
   useEffect(() => {
-    if (open) setNodeId(nodes?.length ? (initialNodeId ?? nodes[0].id) : '')
-  }, [open, initialNodeId, nodes])
+    if (!open || ownRun.current) return
+    setNodeId(nodes?.length ? (initialNodeId ?? nodes[0].id) : '')
+    setResult(null)
+    setProgress(null)
+  }, [open, initialNodeId, nodes?.length])
   const [running, setRunning] = useState(false)
   const ownRun = useRef(false)
   const [stopping, setStopping] = useState(false)
@@ -136,19 +152,6 @@ export default function NetSpeedDialog({
   const down = result?.downloadMbps ?? (phase === 'download' ? live?.mbps : live?.downloadMbps) ?? null
   const up = result?.uploadMbps ?? (phase === 'upload' ? live?.mbps : null) ?? null
 
-  const Metric = ({ icon, label, value, unit, active }: { icon: React.ReactNode; label: string; value: string; unit: string; active: boolean }): React.ReactElement => (
-    <div className={cn('ui-glow rounded-2xl border px-4 py-3 transition-colors', active ? 'border-primary/50 bg-primary/[0.08]' : 'border-border bg-card/60')}>
-      <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-        {icon}
-        {label}
-      </div>
-      <div className="mt-1 flex items-baseline gap-1">
-        <span className="text-3xl font-black tabular-nums text-foreground">{value}</span>
-        <span className="text-xs text-muted-foreground">{unit}</span>
-      </div>
-    </div>
-  )
-
   return createPortal(
     <div
       className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
@@ -156,7 +159,7 @@ export default function NetSpeedDialog({
         if (e.target === e.currentTarget) close()
       }}
     >
-      <div className="relative w-full max-w-lg overflow-hidden rounded-2xl border border-border/70 bg-background shadow-2xl">
+      <div className="relative max-h-[92vh] w-full max-w-lg overflow-y-auto rounded-2xl border border-border/70 bg-background shadow-2xl">
         <div className="flex items-start justify-between gap-3 px-5 pt-5">
           <div>
             <div className="flex items-center gap-2 text-lg font-black">
@@ -179,7 +182,7 @@ export default function NetSpeedDialog({
             <NodePicker
               value={nodeId}
               disabled={running}
-              onChange={setNodeId}
+              onChange={id => { setNodeId(id); setResult(null); setProgress(null) }}
               emptyLabel={vpnOn ? 'Текущее подключение' : 'Напрямую, без VPN'}
               nodes={nodes}
             />
@@ -190,7 +193,7 @@ export default function NetSpeedDialog({
                 key={s.id}
                 type="button"
                 disabled={running}
-                onClick={() => setService(s.id)}
+                onClick={() => { setService(s.id); setResult(null); setProgress(null) }}
                 title={s.hint}
                 className={cn(
                   'cursor-pointer rounded-lg px-2 py-1.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed',
@@ -208,6 +211,24 @@ export default function NetSpeedDialog({
             <Metric icon={<ArrowUp className="size-3" />} label="Отдача" value={fmt(up)} unit="Мбит/с" active={phase === 'upload' && running} />
           </div>
 
+          {nodeId && !result && <p className="text-xs text-muted-foreground">
+            Дополнительно проверим 10 запросов UDP через этот узел к Cloudflare STUN.
+          </p>}
+          {result?.stability && <div className="space-y-1 rounded-xl border border-border bg-card/40 p-3 text-xs">
+            <div className="flex items-center justify-between gap-2 font-semibold">
+              <span>Стабильность узла</span>
+              <span>{result.stability.httpsAttempts
+                ? 'HTTPS · ' + result.stability.httpsReplies + ' из ' + result.stability.httpsAttempts + ' ответов'
+                : 'Нет замеров HTTPS'}</span>
+            </div>
+            <div className="text-muted-foreground">
+              {!result.stability.udp ? 'UDP через этот узел проверить не удалось.'
+                : !result.stability.udp.received ? 'STUN не ответил. Потери оценить нельзя.'
+                : <>UDP · {result.stability.udp.received} из {result.stability.udp.sent} ответов · без ответа {result.stability.udp.unansweredPct}%
+                  {result.stability.udp.spreadMs != null && <> · размах {result.stability.udp.spreadMs} мс</>}</>}
+            </div>
+            <p className="text-muted-foreground">Замер до Cloudflare STUN с ожиданием 1,2 с. В игре маршрут может отличаться.</p>
+          </div>}
           <div className="space-y-1.5">
             <div className="h-1.5 w-full overflow-hidden rounded-full bg-foreground/[0.07]">
               <div
@@ -226,7 +247,7 @@ export default function NetSpeedDialog({
               />
             </div>
             <div className="flex justify-between text-[11px] text-muted-foreground">
-              <span>{running ? (stopping ? 'Останавливаю…' : PHASE_TEXT[phase ?? 'prepare']) : result?.error === 'Замер остановлен' ? result.error : result?.error ? `Не получилось: ${result.error}` : result ? `Готово · джиттер ${result.jitterMs ?? '—'} мс` : 'Замер длится ~25 секунд'}</span>
+              <span>{running ? (stopping ? 'Останавливаю…' : progress?.message || PHASE_TEXT[phase ?? 'prepare']) : result?.error === 'Замер остановлен' ? result.error : result?.error ? `Не получилось: ${result.error}` : result ? `Готово · джиттер ${result.jitterMs ?? '—'} мс` : 'Замер длится ~25 секунд'}</span>
               {result && !result.error && <span>скачано {result.downloadedMB} МБ · отдано {result.uploadedMB} МБ</span>}
             </div>
           </div>

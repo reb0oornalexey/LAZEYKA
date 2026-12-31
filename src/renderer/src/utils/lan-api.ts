@@ -62,6 +62,8 @@ export interface LanState {
   setupUrl: string | null
   proxy: { host: string; port: number; active: boolean; authRequired: boolean } | null
   stats: LanProxyStats | null
+  deviceHint: string
+  diagnosticEpoch: number
   networkCategory: 'public' | 'private' | 'domain' | 'unknown'
   firewallRule: boolean
   /** Запрещающие правила брандмауэра для самой программы; null — ещё не проверяли. */

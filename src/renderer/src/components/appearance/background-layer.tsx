@@ -1,3 +1,4 @@
+import { useWindowHidden } from '@renderer/store/lite-mode'
 import React, { useEffect, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { isSafeCssValue } from '@renderer/lib/appearance/color'
@@ -15,34 +16,28 @@ const safe = (v: string, def: string): string => (isSafeCssValue(v) ? v : def)
  * видео стоит на паузе, а GIF заменён неподвижным кадром — нагрузка ~0.
  */
 function useBgActive(enabled: boolean, animate: boolean, pauseOnBlur: boolean): boolean {
-  const [visible, setVisible] = useState(() => document.visibilityState !== 'hidden')
+  const hidden = useWindowHidden()
   const [focused, setFocused] = useState(() => document.hasFocus())
   useEffect(() => {
     if (!enabled) return
     // Пока слушателей не было (фон был статичным), фокус и видимость могли смениться —
     // берём текущие значения, иначе видео могло не запуститься до следующего переключения окна.
-    setVisible(document.visibilityState !== 'hidden')
     setFocused(document.hasFocus())
-    const onVis = (): void => setVisible(document.visibilityState !== 'hidden')
     const onFocus = (): void => setFocused(true)
     const onBlur = (): void => setFocused(false)
-    document.addEventListener('visibilitychange', onVis)
     window.addEventListener('focus', onFocus)
     window.addEventListener('blur', onBlur)
     const off = window.electron.ipcRenderer.on('window:visibility', (_e, kind: string) => {
-      if (kind === 'hide' || kind === 'minimize') setVisible(false)
-      else if (kind === 'show' || kind === 'restore') setVisible(true)
-      else if (kind === 'focus') setFocused(true)
+      if (kind === 'focus') setFocused(true)
       else if (kind === 'blur') setFocused(false)
     })
     return () => {
-      document.removeEventListener('visibilitychange', onVis)
       window.removeEventListener('focus', onFocus)
       window.removeEventListener('blur', onBlur)
       off()
     }
   }, [enabled])
-  return animate && visible && (!pauseOnBlur || focused)
+  return animate && !hidden && (!pauseOnBlur || focused)
 }
 
 function usePoster(name: string, wanted: boolean): string | null {
@@ -101,7 +96,7 @@ const BackgroundLayerImpl: React.FC<{ settings: AppearanceSettings; staticOnly?:
     if (st.bgBlur > 0) filter.transform = 'scale(1.05)'
   }
 
-  let media: React.ReactNode = null
+  let media: React.ReactNode
   if (hasImage && kind === 'video' && !staticOnly) {
     media = (
       <video

@@ -4,9 +4,9 @@
  * прочитанные старше 30 дней удаляются, у каждого — отметка «прочитано».
  */
 
-export type HubNoteKind = 'reply' | 'theme_ok' | 'theme_no' | 'announce' | 'warn' | 'ban' | 'don_ok' | 'don_no'
+export type HubNoteKind = 'reply' | 'theme_ok' | 'theme_no' | 'announce' | 'warn' | 'ban' | 'don_ok' | 'don_no' | 'don_style'
 
-export const NOTE_KINDS: readonly HubNoteKind[] = ['reply', 'theme_ok', 'theme_no', 'announce', 'warn', 'ban', 'don_ok', 'don_no']
+export const NOTE_KINDS: readonly HubNoteKind[] = ['reply', 'theme_ok', 'theme_no', 'announce', 'warn', 'ban', 'don_ok', 'don_no', 'don_style']
 const isKind = (v: unknown): v is HubNoteKind => typeof v === 'string' && (NOTE_KINDS as readonly string[]).includes(v)
 
 /** Цвет акцента объявления: ключ набора сбора (как DON_PALETTE в Hub). */
@@ -15,6 +15,8 @@ export type AccentKey = (typeof ACCENT_KEYS)[number]
 const isAccent = (v: unknown): v is AccentKey => typeof v === 'string' && (ACCENT_KEYS as readonly string[]).includes(v)
 
 export interface HubNote {
+  /** Только в локальном снимке. null означает, что голосование уже недоступно. */
+  ballot?: HubAnnounce | null
   /** r<id ответа сервера> или a<id объявления>. */
   id: string
   kind: HubNoteKind
@@ -41,14 +43,10 @@ export const NOTES_READ_TTL_MS = 30 * 24 * 60 * 60 * 1000
 // eslint-disable-next-line no-control-regex
 const clip = (v: unknown, max: number): string => String(v ?? '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').slice(0, max)
 
-/** Эмодзи объявления (как cleanEmoji в Hub): 1–8 символов, без латиницы, цифр и управляющих символов. */
 export function noteEmoji(v: unknown): string | undefined {
   if (typeof v !== 'string') return undefined
   const t = v.trim()
-  const n = Array.from(t).length
-  // eslint-disable-next-line no-control-regex
-  if (n < 1 || n > 8 || /[A-Za-z0-9\s\u0000-\u001f\u007f\u2028\u2029\u202a-\u202e\u2066-\u2069]/.test(t)) return undefined
-  return t
+  return t.length <= 32 && /^(?:[0-9#*]\uFE0F?\u20E3|\p{Regional_Indicator}{2}|\u{1F3F4}[\u{E0061}-\u{E007A}]{2,6}\u{E007F}|\p{Extended_Pictographic}\uFE0F?\p{Emoji_Modifier}?(?:\u200D\p{Extended_Pictographic}\uFE0F?\p{Emoji_Modifier}?)*)$/u.test(t) ? t : undefined
 }
 
 /** Вид ответа: от сервера (kind) или, у старого сервера, по тексту. Неизвестный вид — обычный ответ. */
@@ -149,6 +147,8 @@ export function addNotes(list: HubNote[], incoming: HubNote[], now: number = Dat
 // ---- Объявления: несколько сразу -----------------------------------------------------------------
 
 export interface HubAnnounce {
+  poll?: { multiple: boolean; options: string[] }
+  voted?: boolean
   id: string
   text: string
   at: number
@@ -181,6 +181,10 @@ export function cleanAnnounce(x: unknown): HubAnnounce | null {
     const reAt = Number(a.reAt)
     if (Number.isFinite(reAt) && reAt > 0) out.reAt = reAt
   }
+  const poll = a.poll as { options?: unknown; multiple?: unknown } | undefined
+  if (Array.isArray(poll?.options) && poll.options.length >= 2 && poll.options.length <= 8 &&
+      poll.options.every(o => typeof o === 'string' && o.trim() && o.length <= 70) && typeof poll.multiple === 'boolean')
+    out.poll = { options: poll.options, multiple: poll.multiple }
   const emoji = noteEmoji(a.emoji)
   if (emoji) out.emoji = emoji
   if (isAccent(a.accent)) out.accent = a.accent
@@ -229,7 +233,7 @@ export function announceNotes(list: HubAnnounce[], notified: string[], dismissed
   return visibleAnnounces(list, dismissed, now)
     .filter((a) => !done.has(a.id))
     .map((a) => {
-      const n: HubNote = { id: `a${a.id}`, kind: 'announce', title: a.re ? 'Дополнение к объявлению' : 'Объявление', text: a.text, at: a.at || now, read: false }
+      const n: HubNote = { id: `a${a.id}`, kind: 'announce', title: a.poll ? 'Опрос' : a.re ? 'Дополнение к объявлению' : 'Объявление', text: a.text, at: a.poll ? now : a.at || now, read: false }
       if (a.emoji) n.emoji = a.emoji
       if (a.accent) n.accent = a.accent
       return n

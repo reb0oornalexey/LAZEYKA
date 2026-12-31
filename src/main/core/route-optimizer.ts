@@ -1,3 +1,6 @@
+import { socksUdpAssociate } from './socks-udp'
+import { samePingTarget } from './incy-measurements'
+import { summarizeSeries } from './prematch-stats'
 /**
  * Оптимизатор маршрута ExitLag (Faceit / CS2 и любые Source-серверы).
  *
@@ -10,8 +13,8 @@
  *      UDP ASSOCIATE. Это ровно тот путь, которым пойдёт UDP-трафик игры.
  *
  * По серии запросов считаются пинг (медиана), джиттер (среднее отклонение
- * соседних замеров) и потери. Итоговая оценка: пинг + 2×джиттер + 5 мс за
- * каждый процент потерь — стабильность в CS2 важнее пары миллисекунд.
+ * соседних замеров) и доля запросов без ответа. Итоговая оценка: пинг + 2×джиттер + 5 мс за
+ * каждый процент пропущенных ответов — стабильность в CS2 важнее пары миллисекунд.
  *
  * Если сервер не отвечает на A2S ни напрямую, ни через узлы (так бывает у
  * серверов с защитой от флуда), честно показывается оценка: задержка до узла
@@ -28,7 +31,6 @@ import {
   getIncyStatus,
   getLiveConnectionMode,
   connectIncyNode,
-  selectIncyNode,
   isNodeAllowedForAuto,
   appendLog,
   type IncyNode
@@ -51,7 +53,7 @@ export interface PathStats {
   /** Медиана RTT, мс. */
   pingMs: number | null
   jitterMs: number | null
-  /** Потери, % (0–100). */
+  /** Доля запросов без ответа, % (0–100). */
   lossPct: number | null
   sent: number
   received: number
@@ -95,6 +97,7 @@ export interface RouteOptimizerResult {
   directViaTunnel: boolean
   /** Сервер отвечает на A2S хотя бы по одному пути. */
   a2sSupported: boolean
+  comparable: boolean
   measuredNodes: number
   totalNodes: number
   nodes: NodeRouteResult[]
@@ -140,7 +143,7 @@ function fmtStats(p: PathStats): string {
   if (p.pingMs == null) return `${p.method === 'failed' ? 'нет ответа' : p.method}`
   const parts = [`${p.pingMs} мс`]
   if (p.jitterMs != null) parts.push(`±${p.jitterMs}`)
-  if (p.lossPct != null && p.method !== 'estimate') parts.push(`потери ${p.lossPct}%`)
+  if (p.lossPct != null && p.method !== 'estimate') parts.push(`без ответа ${p.lossPct}%`)
   return `${parts.join(' ')} (${p.method === 'a2s' ? `A2S ${p.received}/${p.sent}` : p.method === 'icmp' ? 'ICMP' : 'оценка'})`
 }
 
@@ -153,26 +156,13 @@ function progress(done: number, total: number, stage: string): void {
 // ---- stats -----------------------------------------------------------------
 
 function summarize(method: ProbeMethod, samples: (number | null)[]): PathStats {
-  const ok = samples.filter((s): s is number => typeof s === 'number')
-  const sent = samples.length
-  if (ok.length === 0) return { method: 'failed', pingMs: null, jitterMs: null, lossPct: 100, sent, received: 0 }
-  const sorted = [...ok].sort((a, b) => a - b)
-  const median = sorted[Math.floor(sorted.length / 2)]
-  let jitter = 0
-  for (let i = 1; i < ok.length; i++) jitter += Math.abs(ok[i] - ok[i - 1])
-  jitter = ok.length > 1 ? jitter / (ok.length - 1) : 0
-  return {
-    method,
-    pingMs: Math.round(median),
-    jitterMs: Math.round(jitter * 10) / 10,
-    lossPct: Math.round(((sent - ok.length) / sent) * 100),
-    sent,
-    received: ok.length
-  }
+  const {medianMs,jitterMs,lossPct,sent,received}=summarizeSeries(samples)
+  return {method:received?method:'failed',pingMs:medianMs,jitterMs,lossPct,sent,received}
 }
 
 function scoreOf(p: PathStats): number | null {
-  if (p.pingMs == null) return null
+  // Compare only like-for-like A2S series. ICMP and estimates remain visible.
+  if (p.method !== 'a2s' || p.received < 5 || p.pingMs == null) return null
   return Math.round(p.pingMs + 2 * (p.jitterMs ?? 0) + 5 * (p.lossPct ?? 0))
 }
 
@@ -189,12 +179,12 @@ function isA2sReply(msg: Buffer): boolean {
 async function a2sSeries(
   sock: dgram.Socket,
   send: (payload: Buffer) => void,
-  unwrap: (msg: Buffer) => Buffer | null
+  unwrap: (msg: Buffer, peer: dgram.RemoteInfo) => Buffer | null
 ): Promise<(number | null)[]> {
   const results: (number | null)[] = []
   let pending: { start: number; resolve: (v: number | null) => void } | null = null
-  const onMessage = (raw: Buffer): void => {
-    const msg = unwrap(raw)
+  const onMessage = (raw: Buffer, peer: dgram.RemoteInfo): void => {
+    const msg = unwrap(raw, peer)
     if (!msg || !isA2sReply(msg) || !pending) return
     const p = pending
     pending = null
@@ -250,7 +240,7 @@ async function directA2s(ip: string, port: number, sourceIp?: string): Promise<(
     return await a2sSeries(
       sock,
       (p) => sock.send(p, port, ip),
-      (m) => m
+      (m, peer) => peer.address === ip && peer.port === port ? m : null
     )
   } catch {
     return [null]
@@ -287,44 +277,6 @@ function icmpSeries(ip: string, count = 10, sourceIp?: string): Promise<(number 
 
 // ---- per-node path via temporary core ---------------------------------------
 
-/** SOCKS5 UDP ASSOCIATE → адрес UDP-релея. Управляющее TCP-соединение держим открытым. */
-function socksUdpAssociate(port: number): Promise<{ ctrl: net.Socket; relayPort: number }> {
-  return new Promise((resolve, reject) => {
-    const ctrl = net.createConnection({ host: '127.0.0.1', port })
-    let stage = 0
-    let buf = Buffer.alloc(0)
-    const fail = (e: Error): void => {
-      ctrl.destroy()
-      reject(e)
-    }
-    ctrl.setTimeout(4000, () => fail(new Error('SOCKS timeout')))
-    ctrl.once('error', fail)
-    // Закрытие до ответа — ошибка, а не вечное ожидание (после resolve
-    // reject уже ничего не делает).
-    ctrl.once('close', () => fail(new Error('SOCKS closed')))
-    ctrl.once('connect', () => ctrl.write(Buffer.from([0x05, 0x01, 0x00])))
-    ctrl.on('data', (d) => {
-      buf = Buffer.concat([buf, d])
-      if (stage === 0 && buf.length >= 2) {
-        if (buf[0] !== 0x05 || buf[1] !== 0x00) return fail(new Error('SOCKS auth rejected'))
-        buf = buf.subarray(2)
-        stage = 1
-        ctrl.write(Buffer.from([0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0]))
-      }
-      if (stage === 1 && buf.length >= 10) {
-        if (buf[1] !== 0x00) return fail(new Error(`SOCKS UDP ASSOCIATE refused (${buf[1]})`))
-        const atyp = buf[3]
-        const off = atyp === 0x01 ? 8 : atyp === 0x04 ? 20 : 5 + buf[4]
-        if (buf.length < off + 2) return
-        const relayPort = buf.readUInt16BE(off)
-        ctrl.setTimeout(0)
-        stage = 2
-        resolve({ ctrl, relayPort })
-      }
-    })
-  })
-}
-
 async function a2sViaSocks(socksPort: number, ip: string, port: number): Promise<(number | null)[]> {
   const { ctrl, relayPort } = await socksUdpAssociate(socksPort)
   const sock = dgram.createSocket('udp4')
@@ -340,11 +292,14 @@ async function a2sViaSocks(socksPort: number, ip: string, port: number): Promise
     return await a2sSeries(
       sock,
       (p) => sock.send(Buffer.concat([header, p]), relayPort, '127.0.0.1'),
-      (m) => {
-        if (m.length < 10 || m[2] !== 0x00) return null
-        const atyp = m[3]
-        const off = atyp === 0x01 ? 10 : atyp === 0x04 ? 22 : 7 + m[4]
-        return m.subarray(off)
+      (m, peer) => {
+        if (peer.address !== '127.0.0.1' || peer.port !== relayPort || m.length < 10) return null
+        if (m.subarray(0, 10).equals(header)) return m.subarray(10)
+        // IPv4-mapped IPv6 address returned by a dual-stack relay.
+        if (m.length >= 22 && m.readUInt32BE(0) === 4 &&
+            m.subarray(4, 14).every(byte => byte === 0) && m.readUInt16BE(14) === 0xffff &&
+            m.subarray(16, 22).equals(header.subarray(4))) return m.subarray(22)
+        return null
       }
     )
   } finally {
@@ -389,6 +344,8 @@ export async function optimizeRoute(input: string): Promise<RouteOptimizerResult
   running = true
   const temps: TempCore[] = []
   try {
+    const incy = getIncyStatus()
+    const initial = loadIncySettings()
     const parsed = parseGameServerAddress(input)
     if (!parsed) throw new Error('Не удалось распознать адрес. Вставьте строку «connect IP:порт» из комнаты матча.')
 
@@ -398,7 +355,6 @@ export async function optimizeRoute(input: string): Promise<RouteOptimizerResult
     if (!net.isIPv4(targetIp)) throw new Error(`Не удалось определить IPv4-адрес сервера «${parsed.host}».`)
     const warnings: string[] = []
 
-    const incy = getIncyStatus()
     const tunUp = getLiveConnectionMode() === 'tun'
     const sourceIp = tunUp ? ((await physicalSourceIp()) ?? undefined) : undefined
     const directViaTunnel = tunUp && !incy.exitLagActive && !sourceIp
@@ -517,13 +473,13 @@ export async function optimizeRoute(input: string): Promise<RouteOptimizerResult
     }
 
     // 5) Итог.
-    const directScore = scoreOf(direct)
+    const directScore = directViaTunnel ? null : scoreOf(direct)
     for (const m of measured) {
       m.score = scoreOf(m.path)
       m.totalPing = m.path.pingMs
       m.nodeToGamePing =
         m.path.pingMs != null && m.userToNodePing != null ? Math.max(0, m.path.pingMs - m.userToNodePing) : 0
-      m.savingMs = direct.pingMs != null && m.path.pingMs != null ? direct.pingMs - m.path.pingMs : null
+      m.savingMs = directScore != null && m.score != null && direct.pingMs != null && m.path.pingMs != null ? direct.pingMs - m.path.pingMs : null
     }
     // При почти равной оценке (до 3 мс) выше узел с нативным UDP.
     measured.sort((a, b) => {
@@ -531,12 +487,18 @@ export async function optimizeRoute(input: string): Promise<RouteOptimizerResult
       if (Math.abs(d) <= 3 && a.udpTransport !== b.udpTransport) return a.udpTransport === 'udp' ? -1 : 1
       return d
     })
-    const best = measured.find((m) => m.score != null)
-    if (best && (directScore == null || best.score! < directScore)) best.isBest = true
+    const best = measured.find(m => m.score != null && directScore != null && m.score < directScore)
+    const comparable = directScore !== null && measured.some(m => m.score != null)
+    if (!comparable) {
+      warnings.push('Для сравнения нужно хотя бы пять ответов A2S напрямую и через узел. Пинг ICMP и расчёт по расстоянию показаны отдельно.')
+    } else if (best) {
+      best.isBest = true
+    }
     olog(
+      !comparable ? 'Недостаточно сопоставимых ответов A2S. Маршрут не выбран.' :
       best?.isBest
-        ? `лучший маршрут: ${best.nodeName} — ${fmtStats(best.path)} (напрямую ${direct.pingMs ?? '—'} мс)`
-        : `ни один узел не быстрее прямого пути (${fmtStats(direct)}); проверено узлов: ${measured.length} из ${all.length}`
+        ? `Лучший по задержке и стабильности — ${best.nodeName} · ${fmtStats(best.path)} (напрямую ${direct.pingMs} мс)`
+        : `Узлы не улучшили прямой результат (${fmtStats(direct)}). Проверено ${measured.length} из ${all.length}.`
     )
     if (best?.isBest && best.udpTransport === 'tcp') {
       const udpAlt = measured.find((m) => m.udpTransport === 'udp' && m.score != null)
@@ -545,36 +507,44 @@ export async function optimizeRoute(input: string): Promise<RouteOptimizerResult
           (udpAlt ? ` Узел с нативным UDP: «${udpAlt.nodeName}» — ${udpAlt.path.pingMs ?? '—'} мс.` : ' Для игр лучше узлы Hysteria2 / WireGuard.')
       )
     }
-    for (const w of warnings) olog(`внимание: ${w}`)
-
     // Автоподключение — только если пользователь сам включил его и лучший узел
     // измерен по-настоящему (не «оценка»).
     let autoConnectedNodeId: string | undefined
     // Для автоподключения — лучший среди узлов, разрешённых правилами автовыбора
     // (например, без узлов с ограниченным пакетом трафика).
     const settingsNow = loadIncySettings()
-    const allowed = new Set(all.filter((n) => isNodeAllowedForAuto(n, settingsNow)).map((n) => n.id))
-    const bestAllowed = measured.find((m) => m.score != null && allowed.has(m.nodeId))
-    const bestNode =
-      bestAllowed && (directScore == null || bestAllowed.score! < directScore) ? bestAllowed : undefined
+    const currentNodes = loadIncyNodes()
+    const allowed = new Set(currentNodes.filter(n => isNodeAllowedForAuto(n, settingsNow)).map(n => n.id))
     for (const m of measured) m.autoAllowed = allowed.has(m.nodeId)
-    if (
-      settingsNow.routeAutoConnectBest &&
-      bestNode &&
-      bestNode.path.method === 'a2s' &&
-      bestNode.nodeId !== getIncyStatus().activeNodeId
-    ) {
-      try {
-        selectIncyNode(bestNode.nodeId)
-        await connectIncyNode(bestNode.nodeId)
-        // connectIncyNode молча выходит, если подключение уже идёт, — сверяем.
-        const st = getIncyStatus()
-        if (st.state === 'running' && st.activeNodeId === bestNode.nodeId) autoConnectedNodeId = bestNode.nodeId
-        else warnings.push(`Автоподключение к «${bestNode.nodeName}» не состоялось: идёт другое подключение.`)
-      } catch (e) {
-        warnings.push(`Автоподключение к «${bestNode.nodeName}» не удалось: ${e instanceof Error ? e.message : String(e)}`)
+    const bestNode = measured.find(m => m.score != null && directScore != null &&
+      m.score < directScore && allowed.has(m.nodeId))
+    const now = getIncyStatus()
+    if (initial.routeAutoConnectBest && settingsNow.routeAutoConnectBest && bestNode &&
+        bestNode.nodeId !== now.activeNodeId) {
+      const before = all.find(n => n.id === bestNode.nodeId)
+      const after = currentNodes.find(n => n.id === bestNode.nodeId)
+      const changed = !before || !after || !samePingTarget(before, after) || now.state !== incy.state || now.activeNodeId !== incy.activeNodeId ||
+        now.selectedNodeId !== incy.selectedNodeId || now.connectedAt !== incy.connectedAt ||
+        now.connectionMode !== incy.connectionMode || now.routingMode !== incy.routingMode ||
+        now.recovering || (now.state !== 'running' && now.state !== 'stopped')
+      if (changed) {
+        warnings.push('Во время замера изменилось подключение или выбранный сервер. Автоподключение пропущено.')
+      } else if (initial.chainEntryNodeId || settingsNow.chainEntryNodeId || settingsNow.blockUdp) {
+        warnings.push('Замер отдельного узла не учитывает цепочку VPN или блокировку UDP. Автоподключение пропущено.')
+      } else if (bestNode.path.received < SAMPLES * 0.8) {
+        warnings.push('Для автоподключения нужно не менее 16 ответов из 20 через узел. Текущий маршрут сохранён.')
+      } else {
+        try {
+          await connectIncyNode(bestNode.nodeId)
+          const st = getIncyStatus()
+          if (st.state === 'running' && st.activeNodeId === bestNode.nodeId) autoConnectedNodeId = bestNode.nodeId
+          else warnings.push(`Автоподключение к «${bestNode.nodeName}» не состоялось. Проверьте состояние VPN.`)
+        } catch (e) {
+          warnings.push(`Автоподключение к «${bestNode.nodeName}» не удалось. ${e instanceof Error ? e.message : String(e)}`)
+        }
       }
     }
+    for (const w of warnings) olog(`Внимание · ${w}`)
 
     return {
       targetHost: parsed.host,
@@ -584,6 +554,7 @@ export async function optimizeRoute(input: string): Promise<RouteOptimizerResult
       direct,
       directViaTunnel,
       a2sSupported,
+      comparable,
       measuredNodes: measured.length,
       totalNodes: all.length,
       nodes: measured,

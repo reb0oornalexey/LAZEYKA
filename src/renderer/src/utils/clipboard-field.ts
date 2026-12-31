@@ -46,7 +46,7 @@ export function insertIntoField(
   const value = el instanceof HTMLInputElement ? text.replace(/\r?\n/g, ' ').trim() : text.replace(/\r\n/g, '\n')
   el.focus()
   if (mode === 'replace') el.select()
-  let ok = false
+  let ok: boolean
   try {
     ok = document.execCommand('insertText', false, value)
   } catch {

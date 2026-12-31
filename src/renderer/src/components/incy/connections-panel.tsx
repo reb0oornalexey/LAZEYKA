@@ -1,3 +1,4 @@
+import { useWindowHidden } from '@renderer/store/lite-mode'
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import { toast } from 'sonner'
 import { ChevronDown, Pause, Play, Search, X } from 'lucide-react'
@@ -161,14 +162,7 @@ const ConnectionsPanel: React.FC<PanelProps> = ({ appList }) => {
   const [filter, setFilter] = useState<Filter>('all')
   const [sort, setSort] = useState<Sort>('speed')
   const [menuId, setMenuId] = useState<string | null>(null)
-  const [hidden, setHidden] = useState(typeof document !== 'undefined' && document.hidden)
-
-  useEffect(() => {
-    const onVis = (): void => setHidden(document.hidden)
-    document.addEventListener('visibilitychange', onVis)
-    return () => document.removeEventListener('visibilitychange', onVis)
-  }, [])
-
+  const hidden = useWindowHidden()
   const live = !paused && !hidden
   useEffect(() => {
     if (!live) return
@@ -205,7 +199,7 @@ const ConnectionsPanel: React.FC<PanelProps> = ({ appList }) => {
     const q = query.trim().toLowerCase()
     const rows = (ev?.rows ?? []).filter(
       (r) =>
-        (!embedded || !onlyListed || listHasProc(appList ?? [], r.process, r.appRule)) &&
+        (!embedded || !onlyListed || r.scenarioRoute || listHasProc(appList ?? [], r.process, r.appRule)) &&
         (filter === 'all' || (filter === 'vpn' ? r.route === 'vpn' : r.route === 'direct')) &&
         (!q || r.process.toLowerCase().includes(q) || r.host.toLowerCase().includes(q) || r.rule.toLowerCase().includes(q))
     )

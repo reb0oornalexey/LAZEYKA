@@ -169,7 +169,16 @@ function checkStrategyPatch(patch: Partial<AppConfig>, base: AppConfig): void {
   }
 }
 
-export async function patchAppConfig(patch: Partial<AppConfig>): Promise<void> {
+export function patchAppConfig(patch: Partial<AppConfig>): Promise<void> {
+  return savePatch(patch)
+}
+
+// Local profile and Game Filter writes supply the rollback callback. It is never passed from IPC.
+export function commitProfileConfig(patch: Partial<AppConfig>, applyFiles: () => () => void): Promise<void> {
+  return savePatch(patch, applyFiles)
+}
+
+async function savePatch(patch: Partial<AppConfig>, applyFiles?: () => () => void): Promise<void> {
   const previous = writePromise
   const prevAutoLaunch = appConfig?.autoLaunch
   const prevDisableTray = appConfig?.disableTray
@@ -183,13 +192,27 @@ export async function patchAppConfig(patch: Partial<AppConfig>): Promise<void> {
     // deepMerge не меняет аргументы: `base` (текущая память) остаётся прежней,
     // пока файл не записан. Запись атомарная (временный файл + rename).
     const next = deepMerge(base, patch)
-    await safeWriteConfig(stringifyYaml(next))
+    const serialized = stringifyYaml(next)
+    const changeStartup = applyFiles && patch.autoLaunch !== undefined && patch.autoLaunch !== base.autoLaunch
+    if (changeStartup) await (patch.autoLaunch ? enableAutoRun() : disableAutoRun())
+    let undo: (() => void) | undefined
+    try {
+      undo = applyFiles?.()
+      await safeWriteConfig(serialized)
+    } catch (error) {
+      try {
+        undo?.()
+      } finally {
+        if (changeStartup) await (base.autoLaunch ? enableAutoRun() : disableAutoRun())
+      }
+      throw error
+    }
     // Память меняем только после успешной записи — иначе они расходились.
     appConfig = next
   })()
   await writePromise
   notifyConfigChanged()
-  if (patch.autoLaunch !== undefined && patch.autoLaunch !== prevAutoLaunch) {
+  if (!applyFiles && patch.autoLaunch !== undefined && patch.autoLaunch !== prevAutoLaunch) {
     try {
       if (patch.autoLaunch) await enableAutoRun()
       else await disableAutoRun()
@@ -197,7 +220,7 @@ export async function patchAppConfig(patch: Partial<AppConfig>): Promise<void> {
       // Задача не создалась — не делаем вид, что автозапуск включён.
       if (patch.autoLaunch) {
         await patchAppConfig({ autoLaunch: false })
-        throw new Error(`Не удалось включить автозапуск: ${e instanceof Error ? e.message : String(e)}`)
+        throw new Error(`Не удалось включить автозапуск: ${e instanceof Error ? e.message : String(e)}`, { cause: e })
       }
     }
   }

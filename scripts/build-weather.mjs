@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -32,23 +33,75 @@ export function weatherBuild() {
     buildStart() {
       const { env, cargo, rustup } = cargoEnvironment()
       const options = { cwd: crate, env, stdio: 'inherit' }
-      for (const file of ['Cargo.toml', 'Cargo.lock', 'src/lib.rs', 'src/main.rs', 'src/desktop.rs', 'src/seasonal.rs', 'src/snowballs.rs']) {
+      const sources = [
+        'Cargo.toml',
+        'Cargo.lock',
+        'src/lib.rs',
+        'src/main.rs',
+        'src/desktop.rs',
+        'src/seasonal.rs',
+        'src/snowballs.rs'
+      ]
+      for (const file of sources) {
         this.addWatchFile(join(crate, file))
       }
       this.addWatchFile(join(root, 'src', 'renderer', 'src', 'assets', 'logo.png'))
       this.addWatchFile(join(crate, 'art', 'snowhush-fir.png'))
       this.addWatchFile(join(crate, 'art', 'SNOWHUSH-LICENSE.txt'))
+      // Кэшируем только неизменённые модули для текущей системы и архитектуры.
+      const stamp = join(
+        crate,
+        'target',
+        'weather-' + process.platform + '-' + process.arch + '.sha256'
+      )
+      const files = [
+        ...sources,
+        '../../src/renderer/src/assets/logo.png',
+        'target/wasm32-unknown-unknown/release/lazeyka_weather.wasm'
+      ]
+      if (process.platform === 'win32') files.push('target/release/lazeyka-desktop-weather.exe')
+      const digest = () => {
+        const hash = createHash('sha256')
+        for (const file of files) {
+          const data = readFileSync(join(crate, file))
+          hash.update(file + ':' + data.length + ':').update(data)
+        }
+        return hash.digest('hex')
+      }
+      if (
+        existsSync(stamp) &&
+        files.every((file) => existsSync(join(crate, file))) &&
+        readFileSync(stamp, 'utf8').trim() === digest()
+      ) {
+        console.log('Weather cache verified (SHA256)')
+        return
+      }
       try {
-        const targets = execFileSync(rustup, ['target', 'list', '--installed'], { ...options, stdio: 'pipe', encoding: 'utf8' })
+        const targets = execFileSync(rustup, ['target', 'list', '--installed'], {
+          ...options,
+          stdio: 'pipe',
+          encoding: 'utf8'
+        })
         if (!targets.split(/\s+/).includes('wasm32-unknown-unknown')) {
           execFileSync(rustup, ['target', 'add', 'wasm32-unknown-unknown'], options)
         }
-        execFileSync(cargo, ['build', '--locked', '--release', '--lib', '--target', 'wasm32-unknown-unknown'], options)
+        execFileSync(
+          cargo,
+          ['build', '--locked', '--release', '--lib', '--target', 'wasm32-unknown-unknown'],
+          options
+        )
         if (process.platform === 'win32') {
-          execFileSync(cargo, ['build', '--locked', '--release', '--bin', 'lazeyka-desktop-weather'], options)
+          execFileSync(
+            cargo,
+            ['build', '--locked', '--release', '--bin', 'lazeyka-desktop-weather'],
+            options
+          )
         }
+        writeFileSync(stamp, digest())
       } catch (error) {
-        this.error(`Сборка погоды LAZEYKA. Нужен Rust через rustup и цель wasm32-unknown-unknown. ${error.message}`)
+        this.error(
+          `Сборка погоды LAZEYKA. Нужен Rust через rustup и цель wasm32-unknown-unknown. ${error.message}`
+        )
       }
     },
     writeBundle() {
@@ -59,7 +112,10 @@ export function weatherBuild() {
       }
       if (process.platform === 'win32') {
         mkdirSync(outDir, { recursive: true })
-        copyChanged(join(crate, 'target', 'release', 'lazeyka-desktop-weather.exe'), join(outDir, 'lazeyka-weather.exe'))
+        copyChanged(
+          join(crate, 'target', 'release', 'lazeyka-desktop-weather.exe'),
+          join(outDir, 'lazeyka-weather.exe')
+        )
       }
     }
   }

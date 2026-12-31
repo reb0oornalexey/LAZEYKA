@@ -14,7 +14,7 @@ export interface MaskOptions {
 
 /** Схемы ссылок на узлы и прокси: от них не остаётся ничего, кроме схемы. */
 const PROXY_SCHEMES = 'vless|vmess|trojan|ssr?|hysteria2?|hy2|tuic|wireguard|wg|awg|socks[45]?|anytls|naive\\+https|tg|mtproto'
-const PROXY_LINK_RE = new RegExp(`\\b(${PROXY_SCHEMES})://[^\\s"'<>)\\]]+`, 'gi')
+const PROXY_LINK_RE = new RegExp(`\\b(${PROXY_SCHEMES})://[^\\s"'<>]+`, 'gi')
 const URL_RE = /\b(https?):\/\/([^\s/?#"'<>]+)([^\s"'<>]*)/gi
 const TOKEN_SEGMENT_RE = /^[A-Za-z0-9_=+%~-]{16,}$/
 const UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi
@@ -25,8 +25,8 @@ const IPV4_RE = /(?<![0-9A-Za-z.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?![
 const EMAIL_RE = /\b[A-Za-z0-9._%+-]{1,64}@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)\b/g
 const WORKERS_RE = /\b(?:[A-Za-z0-9-]+\.)+workers\.dev\b/gi
 const SECRET_KV_RE =
-  /(["']?)\b(pass(?:word|wd)?|pwd|token|secret|api[_-]?key|private[_-]?key|preshared[_-]?key|psk|auth(?:orization)?|x-hwid|hwid|sub(?:scription)?[_-]?(?:url|token|id))\1(\s*[:=]\s*)(["']?)(?!\*\*\*)(?!Bearer\b)[^\s"',;&}]+/gi
-const BEARER_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/g
+  /(["']?)\b(pass(?:word|wd)?|pwd|token|secret|api[_-]?key|private[_-]?key|preshared[_-]?key|psk|auth(?:orization)?|x-hwid|hwid|sub(?:scription)?[_-]?(?:url|token|id))\1(\s*[:=]\s*)(["']?)(?!\*\*\*)(?!(?:Bearer|Basic)[ \t]+\*\*\*)[^\s"',;&}]+/gi
+const BEARER_RE = /\b(Bearer|(?<=\bauth(?:orization)?[ \t]*[:=][ \t]*)Basic)[ \t]+[A-Za-z0-9._~+/=-]+/gi
 
 /** Адрес: оставляем первые два октета. */
 function maskV4(a: string, b: string, c: string, d: string): string {
@@ -63,12 +63,8 @@ function escapeRe(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
-/**
- * Прячет из текста всё, что нельзя показывать посторонним: адреса, ссылки с
- * токенами, ключи, секреты, имя пользователя. Идемпотентна.
- */
-export function maskText(input: string, opts: MaskOptions = {}): string {
-  let t = String(input ?? '')
+function maskAccountData(input: string): string {
+  let t = String(input ?? '').replace(/\bS-1-5-21(?:-\d+){3,}\b/gi, '[SID скрыт]')
 
   // 1. Ссылки на узлы и прокси (vless://…, tg://proxy?…) — целиком.
   t = t.replace(PROXY_LINK_RE, (_m, scheme: string) => `${scheme.toLowerCase()}://***`)
@@ -84,8 +80,11 @@ export function maskText(input: string, opts: MaskOptions = {}): string {
   t = t.replace(WORKERS_RE, '***.workers.dev')
 
   // 5. password=…, token: …, Authorization: Bearer …
-  t = t.replace(SECRET_KV_RE, (_m, q1: string, key: string, sep: string, q2: string) => `${q1}${key}${q1}${sep}${q2}***`)
+  // Quoted values may contain whitespace, commas and escaped quotes.
+  t = t.replace(/(\b(?:password|passwd|pass|pwd|token|secret|api[_-]?key|private[_-]?key|preshared[_-]?key|psk|auth(?:orization)?|x-hwid|hwid)["']?\s*[:=]\s*)(?:"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*')/gi, '$1"***"')
+  t = t.replace(/(--(?:secret|password|token|api-key|private-key)\s+)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s]+)/gi, '$1***')
   t = t.replace(BEARER_RE, '$1 ***')
+  t = t.replace(SECRET_KV_RE, (_m, q1: string, key: string, sep: string, q2: string) => `${q1}${key}${q1}${sep}${q2}***`)
 
   // 6. Ключи WireGuard (base64, 44 знака), UUID, hex-секреты (Telegram-прокси и т. п.).
   t = t.replace(WG_KEY_RE, '[ключ скрыт]')
@@ -101,6 +100,21 @@ export function maskText(input: string, opts: MaskOptions = {}): string {
   t = t.replace(MAC_RE, (_m, a: string, sep: string, b: string, c: string) => `${a}${sep}${b}${sep}${c}${sep}**${sep}**${sep}**`)
   t = t.replace(EMAIL_RE, '***@$1')
 
+  return t
+}
+
+/** Remove secrets before broadcasting or writing local logs. Keep endpoint
+ * addresses for local troubleshooting. Reports also mask addresses below. */
+export function maskLocalLog(text: string): string {
+  return maskAccountData(redactConnectionLinks(text))
+}
+
+/**
+ * Прячет из текста всё, что нельзя показывать посторонним: адреса, ссылки с
+ * токенами, ключи, секреты, имя пользователя. Идемпотентна.
+ */
+export function maskText(input: string, opts: MaskOptions = {}): string {
+  let t = maskAccountData(input)
   // 9. IPv6 (проверка настоящим разбором, чтобы не трогать время 12:34:56), затем IPv4.
   t = t.replace(/(?<![0-9A-Za-z:.])[0-9A-Fa-f:.]{2,45}(?:%[0-9A-Za-z]+)?(?![0-9A-Za-z:])/g, (m) => {
     const bare = m.split('%')[0]
@@ -122,15 +136,41 @@ const SAFE_HOST_RE =
   /(^|\.)(github\.com|githubusercontent\.com|google\.com|googleapis\.com|gstatic\.com|youtube\.com|ytimg\.com|googlevideo\.com|discord\.com|discord\.gg|discordapp\.com|discordapp\.net|telegram\.org|t\.me|cloudflare\.com|cloudflare-dns\.com|one\.one\.one\.one|dns\.google|yandex\.ru|ya\.ru|vk\.com|twitch\.tv|steampowered\.com|microsoft\.com|windows\.com|apple\.com|localhost)$/i
 const HOST_RE = /(?<![A-Za-z0-9@-])(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,24}(?![A-Za-z0-9-])/g
 
+export function telegramLogLevel(line: string): 'error' | 'warn' | 'info' {
+  if (/\b(?:ERROR|FATAL|CRITICAL|Traceback)\b/.test(line)) return 'error'
+  if (/\bWARN(?:ING)?\b/.test(line)) return 'warn'
+  return 'info'
+}
+
+// Ignore the transient client port and timings, but keep HTTP and OS error codes.
+export function telegramLogKey(line: string): string {
+  return line
+    .replace(/\[127\.0\.0\.1:\d+\]\s*/g, '')
+    .replace(/\b\d+(?:\.\d+)?\s*(ms|s|KB|MB|B)\b/g, 'N$1')
+}
+
+export function isRoutineTelegramInfo(line: string): boolean {
+  return /^\s*(?:INFO\s+)?(?:stats:\s+total=|CF proxy domain pool updated from GitHub\b)/i.test(line)
+}
+
+export function isRoutineTelegramRecord(line: string): boolean {
+  const match = /^(?:\d{4}-\d\d-\d\d )?\d\d:\d\d:\d\d \[info\] \[tgws\] (.*)$/i.exec(line)
+  return !!match && isRoutineTelegramInfo(match[1])
+}
+
+export function redactConnectionLinks(line: string): string {
+  return line.replace(PROXY_LINK_RE, '[ссылка скрыта]').replace(/\bhttps?:\/\/[^\s"'<>]+/gi, '[ссылка скрыта]')
+}
+
 /**
  * Строка лога: маскируем всё, как в maskText, а для строк INCY и ExitLag дополнительно
  * убираем названия узлов в «ёлочках» и имена хостов, которых нет в списке известных
  * (там встречается адрес сервера). Строка формата `HH:MM:SS [тип] [источник] текст`.
  */
 export function maskLogLine(line: string, opts: MaskOptions = {}): string {
-  let t = String(line ?? '')
+  let t = redactConnectionLinks(String(line ?? ''))
   if (t.length > 600) t = t.slice(0, 600) + '…'
-  const m = /^(\d{2}:\d{2}:\d{2} \[[a-z]+\] \[)([a-z]+)(\] )/.exec(t)
+  const m = /^((?:\d{4}-\d\d-\d\d )?\d{2}:\d{2}:\d{2} \[[a-z]+\] \[)([a-z]+)(\] )/.exec(t)
   const source = m?.[2] ?? ''
   t = t.replace(/«[^»\n]*»/g, '«***»')
   t = t.replace(/(Подключение к узлу:\s*).+?(\s+\([A-Za-z0-9-]+\))/g, '$1***$2')

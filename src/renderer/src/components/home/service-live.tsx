@@ -1,3 +1,4 @@
+import { ScoreCells } from '../zapret/score-cells'
 import React from 'react'
 import { Globe, Monitor } from 'lucide-react'
 import { TelegramBrandIcon as TelegramIcon } from '@renderer/components/service-icons'
@@ -11,45 +12,30 @@ import type { StrategyTestResult } from '@renderer/utils/ipc'
 
 const box = 'rounded-xl border border-foreground/[0.07] bg-foreground/[0.03] px-3 py-2'
 
-/** Zapret: результат последней проверки выбранной стратегии — делениями. */
+/** Zapret: результат последней проверки выбранной стратегии. */
 export const StrategyScore: React.FC<{ result: StrategyTestResult | null; on: boolean; testing: boolean }> = ({ result, on, testing }) => {
   const total = result?.totalCount ?? 0
   const ok = result?.okCount ?? 0
-  const cells = Math.max(total, 10)
+  const measured = result && !result.notRun
   return (
-    <div className={box} title={result ? `Последняя проверка этой стратегии: открылось ${ok} из ${total}` : 'Эту стратегию ещё не проверяли на вкладке Zapret'}>
+    <div className={box} title={result?.notRun ? "Замер не состоялся" : result ? `Последняя проверка этой стратегии: пройдено ${ok} из ${total}` : 'Эту стратегию ещё не проверяли на вкладке Zapret'}>
       <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
         <span>{testing ? 'Идёт проверка стратегий…' : 'Проверка стратегии'}</span>
-        {result && (
+        {measured && (
           <span className={cn('font-semibold tabular-nums', ok === total ? 'text-primary' : 'text-st-warn-text')}>
             {ok} из {total}
           </span>
         )}
       </div>
-      <div className="mt-1.5 flex gap-[3px]">
-        {Array.from({ length: cells }, (_, i) => {
-          const filled = result ? i < Math.round((ok / Math.max(1, total)) * cells) : false
-          return (
-            <span
-              key={i}
-              className={cn(
-                'h-1.5 flex-1 rounded-full transition-colors duration-500',
-                filled ? (ok === total ? 'bg-primary' : 'bg-st-warn') : 'bg-foreground/10',
-                filled && !on && 'opacity-50'
-              )}
-              style={{ transitionDelay: `${i * 30}ms` }}
-            />
-          )
-        })}
-      </div>
-      {!result && !testing && <div className="mt-1 text-[11px] text-muted-foreground">не проверялась</div>}
+      {measured && <ScoreCells ok={ok} total={total} dim={!on} className="mt-1.5 block w-full" size="md" />}
+      {!measured && !testing && <div className="mt-1 text-[11px] text-muted-foreground">{result ? 'замер не состоялся' : 'не проверялась'}</div>}
     </div>
   )
 }
 
 /** Telegram: путь «компьютер → прокси LAZEYKA → сеть», точки бегут, пока прокси работает. */
 export const ProxyPath: React.FC<{ port: number; on: boolean }> = ({ port, on }) => (
-  <div className={cn(box, 'flex items-center gap-2')} title={on ? `Telegram подключается через прокси 127.0.0.1:${port}` : 'Прокси выключен'}>
+  <div data-proxy-path className={cn(box, 'flex items-center gap-2')} title={on ? `Telegram подключается через прокси 127.0.0.1:${port}` : 'Прокси выключен'}>
     <Monitor className={cn('size-4 shrink-0', on ? 'text-foreground' : 'text-muted-foreground')} />
     <span className={cn('h-2 min-w-4 flex-1', on ? 'lz-travel text-primary' : 'border-t border-dashed border-foreground/20 self-center')} />
     <span
@@ -66,7 +52,7 @@ export const ProxyPath: React.FC<{ port: number; on: boolean }> = ({ port, on })
   </div>
 )
 
-/** VPN: узел с флагом и пинг — делениями «силы сигнала». */
+/** VPN: узел с флагом и пинг «силы сигнала». */
 export const PingMeter: React.FC<{ node: string | null; ping: number | null; on: boolean }> = ({ node, ping, on }) => {
   const bars = ping === null ? 0 : ping < 60 ? 5 : ping < 100 ? 4 : ping < 160 ? 3 : ping < 250 ? 2 : 1
   return (

@@ -155,10 +155,10 @@ const ServicesPanel: React.FC = () => {
         })}
       </div>
       {Object.values(results).some((r) => r.state === 'region') && (
-        <p className="text-[11px] text-muted-foreground">Недоступно в вашем регионе (поможет DNS или VPN): проверьте вкладку «DNS» — там есть проверка нейросетей.</p>
+        <p className="text-[11px] text-muted-foreground">Есть признаки регионального ограничения. Сравнить ответы сайтов можно в разделе «DNS → Проверка сервисов».</p>
       )}
       {anyPartial && (
-        <p className="text-[11px] text-muted-foreground">«Частично» — сервис отвечает, но его часть (видео, картинки, обновления) не грузится. Подробности — при наведении на плитку.</p>
+        <p className="text-[11px] text-muted-foreground">«Частично» — доступ подтверждён не для всех адресов сервиса. Наведите на плитку, чтобы увидеть подробности.</p>
       )}
     </div>
   )

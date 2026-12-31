@@ -1,3 +1,5 @@
+import type { StrategyTestResult } from '../../../shared/strategy-check'
+import {readProfileUi} from './profile-ui'
 interface IpcResult<T> {
   ok: boolean
   value?: T
@@ -32,9 +34,12 @@ export interface RescueItem {
 }
 export interface RescueFixResult {
   success: boolean
+  pendingRestart?: boolean
+  cancelled?: boolean
   message: string
   undo?: RescueAction
 }
+export const rescueGroup = (input: string[] | 'undo' | 'status'): Promise<import('../../../shared/rescue-group').RepairGroupResult> => invoke('rescue:group', input)
 export const rescueRun = (): Promise<RescueItem[]> => invoke('rescue:run')
 export const rescueFix = (a: RescueAction): Promise<RescueFixResult> => invoke('rescue:fix', a.action, a.arg)
 // ---- Сценарии ----------------------------------------------------------------
@@ -52,6 +57,9 @@ export interface Scenario {
   exitlagApps?: string[]
   tgws: ScenarioToggle
   dns: string
+  watchApps?: string[]
+  watchVpnRoute?: boolean
+  leaveRunning?: boolean
   hotkey?: string
   /** Свой порядок шагов (2.0): ключи действий; нет — порядок по умолчанию. */
   order?: string[]
@@ -191,14 +199,14 @@ export const zapretInstallUpdate = (
 export const zapretDismissUpdate = (tag: string): Promise<void> =>
   invoke('zapret:dismissUpdate', tag)
 
+export const blockcheckStart = (): Promise<void> => invoke('zapret:blockcheckStart')
+export const blockcheckStop = (): Promise<void> => invoke('zapret:blockcheckStop')
+export const blockcheckClear = (): Promise<void> => invoke('zapret:blockcheckClear')
+export const getBlockcheckState = (): Promise<import('../../../shared/blockcheck2').BlockcheckState> =>
+  invoke('zapret:blockcheckState')
+
 // ---- Zapret strategy tester -------------------------------------------------
-export interface StrategyTestResult {
-  passed: boolean
-  okCount: number
-  totalCount: number
-  score: number
-  tested: true
-}
+export type { StrategyTestResult } from '../../../shared/strategy-check'
 export interface StrategyTestReport {
   ranAt: number
   durationMs: number
@@ -206,6 +214,12 @@ export interface StrategyTestReport {
   results: Record<string, StrategyTestResult>
   bestStrategy?: string
   keptCurrent?: boolean
+  pendingFiles?: string[]
+  variantIds?: string[]
+  autoProbe?: { key: string; hints: import('../../../shared/blockcheck2').BlockcheckHint[] }
+  tuning?: { base?: string; baseCount?: number; gained?: string[]; probeNote?: string; suggested?: string; reused?: number; checked?: number; choices?: { file: string; reason: string }[]; before?: number; targets: string[]; contentChecked?: boolean; blockcheckTrials?: number; issue?: 'dns' | 'rateLimit' }
+  tuned?: { file: string; base: string; label: string }
+  trials?: { label: string; score: number; okCount: number; totalCount: number; notRun?: StrategyTestResult['notRun'] }[]
   partial?: boolean
   totalStrategies?: number
 }
@@ -220,11 +234,14 @@ export interface StrategyTestProgress {
   done?: Record<string, StrategyTestResult>
   autopick?: {
     stage: 'diagnose' | 'families' | 'refine'
+    reused?: number
+    choices?: { file: string; reason: string }[]
+    trials?: StrategyTestReport['trials']
     startedAt: number
     baseline?: { id: string; label: string; ok: boolean }[]
   }
 }
-export const zapretRunStrategyTest = (opts: { resume?: boolean; file?: string; autoSelect?: boolean } = {}): Promise<StrategyTestReport> =>
+export const zapretRunStrategyTest = (opts: { recheckAll?: boolean; resume?: boolean; file?: string; autoSelect?: boolean; blockcheck?: import('../../../shared/blockcheck2').BlockcheckHint[] } = {}): Promise<StrategyTestReport> =>
   invoke('zapret:runStrategyTest', opts)
 export const zapretLinuxUserLists = (): Promise<{ include: string[]; exclude: string[] }> =>
   invoke('zapret:linuxUserLists')
@@ -309,6 +326,8 @@ export interface GameServerIpResult {
   restarted: boolean
   running: boolean
 }
+export const zapretCheckGameFilter = (target: string): Promise<string> =>
+  invoke('zapret:checkGameFilter', target)
 export const zapretAddGameServerIp = (target: string): Promise<GameServerIpResult> =>
   invoke('zapret:addGameServerIp', target)
 export const zapretApplyIpListPatch = (patch: IpListPatch): Promise<IpListApplyResult> =>
@@ -395,6 +414,7 @@ export const zapretFixDiagnostic = (
 
 // ---- Zapret Windows Service Manager -----------------------------------------
 export interface ZapretServiceStatus {
+  owned?: boolean
   installed: boolean
   running: boolean
   strategyName: string | null
@@ -403,14 +423,12 @@ export interface ZapretServiceStatus {
 
 export const zapretGetWindowsServiceStatus = (): Promise<ZapretServiceStatus> =>
   invoke('zapret:getWindowsServiceStatus')
-export const zapretInstallWindowsService = (
-  strategy?: string
-): Promise<ZapretServiceStatus> => invoke('zapret:installWindowsService', strategy)
 export const zapretRemoveWindowsService = (): Promise<ZapretServiceStatus> =>
   invoke('zapret:removeWindowsService')
 
 // ---- Zapret Hosts File & Tests ----------------------------------------------
 export interface HostsCheckResult {
+  checkError?: string
   needsUpdate: boolean
   firstLineFound: boolean
   lastLineFound: boolean
@@ -456,13 +474,14 @@ export const appCheckUpdate = (force = false): Promise<AppUpdateInfo> =>
 export const appCheckUpdateNow = (): Promise<AppUpdateInfo> => invoke('app:checkUpdateNow')
 export const appInstallUpdate = (
   url: string,
-  expectedVersion?: string
+  expectedVersion?: string,
+  backup?: boolean
 ): Promise<{ scheduled: true }> =>
-  invoke('app:installUpdate', url, expectedVersion)
+  invoke('app:installUpdate', url, expectedVersion, backup,backup===false?undefined:readProfileUi())
 
 /** Ход загрузки обновления. Приходит событием `app:updateProgress`. */
 export interface AppUpdateProgress {
-  state: 'downloading' | 'installing' | 'error' | 'cancelled'
+  state: 'downloading' | 'preparing' | 'installing' | 'error' | 'cancelled'
   receivedBytes: number
   totalBytes: number | null
   percent: number | null
@@ -645,7 +664,7 @@ export interface IncyNode {
   id: string
   name: string
   description?: string
-  protocol: 'vless' | 'vmess' | 'trojan' | 'shadowsocks' | 'hysteria2' | 'wireguard'
+  protocol: 'vless' | 'vmess' | 'trojan' | 'shadowsocks' | 'hysteria2' | 'wireguard' | 'masque' | 'group'
   server: string
   port: number
   uuid?: string
@@ -663,6 +682,8 @@ export interface IncyNode {
   providerHints?: IncyProviderHints
   rawUri?: string
   rawJson?: any
+  rawOutbound?: Record<string, any>
+  rawOutboundDialect?: 'sing-box' | 'xray'
   latencyMs: number | null
   /**
    * When the latency was measured. Absent means "never measured in this
@@ -817,6 +838,8 @@ export interface IncySettings {
   xudpConcurrency: number
   xudpProxy443: 'reject' | 'allow'
   sniffing: boolean
+  lxOptions?: import('../../../shared/incy-lx').LxOptions
+  wireguardFastFail?: boolean
   perAppProxy: boolean
   perAppMode?: 'proxy_only' | 'bypass_only'
   perAppProcesses?: string[]
@@ -824,7 +847,7 @@ export interface IncySettings {
   routeAutoConnectBest?: boolean
   /** Автопереключение при сбое узла. */
   autoFailover?: boolean
-  /** Оптимизатор: добавлять IP игрового сервера в список Zapret (по умолчанию — да). */
+  /** Добавлять IP сервера при вставке только по явному выбору пользователя. */
   optimizerAddToZapret?: boolean
   /** Узлы, запрещённые для автовыбора (ключ «имя|сервер:порт»). */
   autoSelectExcludedKeys?: string[]
@@ -861,6 +884,8 @@ export interface IncySettings {
   /** Переподключаться, если ядро VPN неожиданно завершилось. */
   reconnectOnDrop?: boolean
   /** Сетевой стек TUN. */
+  autoDiagnostic?: boolean
+  tunAdapter?: 'auto' | 'ipv4' | 'dual'
   tunStack?: 'mixed' | 'system' | 'gvisor'
   /** MTU адаптера TUN (0 — авто). */
   tunMtu?: number
@@ -891,7 +916,10 @@ export interface IncyStatus {
   /** Сессия поднята в режиме ExitLag (через VPN только приложения из списка). */
   exitLagActive?: boolean
   exitLagApps?: string[]
+  scenarioRuleCount?: number
   /** VPN оборвался, Kill Switch закрыл трафик мимо VPN. */
+  vpnDiagnostic?: string
+  activeAdapter?: 'ipv4' | 'dual'
   killSwitchActive?: boolean
   /** Идёт автоматическое переподключение после обрыва. */
   recovering?: boolean
@@ -927,6 +955,7 @@ export interface NetSpeedProgress {
   message?: string
 }
 export interface NetSpeedResult {
+  stability?: import('../../../shared/node-stability').NodeStability
   service: SpeedService
   server: string
   viaVpn: boolean
@@ -948,6 +977,7 @@ export const speedRunNode = (nodeId: string, service: SpeedService, economy: boo
 export const incyUpdateSingBoxNow = (): Promise<{ success: boolean; message?: string }> => invoke('incy:updateSingBoxNow')
 
 export interface IncyCoreUpdate {
+  checkError?: string
   id: IncyCoreId
   installed?: string
   latest?: string
@@ -971,6 +1001,7 @@ export const incySaveLatencies = (results: { id: string; latencyMs: number | nul
 export const incyRemoveNode = (nodeId: string): Promise<IncyNode[]> => invoke('incy:removeNode', nodeId)
 export const incyClearManualNodes = (): Promise<IncyNode[]> => invoke('incy:clearManualNodes')
 export const incyGetSubscription = (): Promise<IncySubscription | null> => invoke('incy:getSubscription')
+export const incySingBoxVersion = (): Promise<string> => invoke('incy:singBoxVersion')
 export const incyGetSettings = (): Promise<IncySettings> => invoke('incy:getSettings')
 export const incySaveSettings = (settings: IncySettings): Promise<void> => invoke('incy:saveSettings', settings)
 /** Переподключить туннель INCY, если он поднят (true — переподключение запущено). */
@@ -1115,6 +1146,7 @@ export const incyGeoCategories = (): Promise<GeoCategoryInfo[]> => invoke('incy:
 
 /** State of one geo database file. Mirrors GeoDbState in the main process. */
 export interface GeoDbState {
+  checkError?: string
   id: 'geoip' | 'geosite'
   fileName: string
   installedTag?: string
@@ -1126,11 +1158,17 @@ export interface GeoDbState {
 }
 
 export interface GeoUpdateInfo {
+  ready: boolean
   databases: GeoDbState[]
   hasUpdate: boolean
   /** True when neither file exists anywhere — routing rules would be inert. */
   missing: boolean
 }
+
+export const incyInstallGeoUpdate = (): Promise<{
+  updated: { fileName: string; sizeBytes: number; tag?: string }[]
+  failed: { fileName: string; error: string }[]
+}> => invoke('incy:installGeoUpdate')
 
 export const incyCheckGeoUpdate = (): Promise<GeoUpdateInfo> => invoke('incy:checkGeoUpdate')
 
@@ -1181,6 +1219,8 @@ export const incyBackupLink = (): Promise<string> => invoke('incy:backupLink')
 
 // ---- Strategy Builder --------------------------------------------------------
 export interface Zapret2Template {
+  originalRepeats?: string
+  originalSplit?: string
   file: string
   title: string
   repeats: boolean
@@ -1308,6 +1348,7 @@ export interface HostTraffic {
   lastSeen: number
 }
 export interface AppTraffic {
+  scenarioRoute?: boolean
   name: string
   download: number
   upload: number
@@ -1323,6 +1364,7 @@ export interface AppTraffic {
   hosts?: HostTraffic[]
 }
 export interface LiveConnection {
+  scenarioRoute?: boolean
   id: string
   process: string
   host: string
@@ -1383,8 +1425,8 @@ export interface TraceResult {
 export const optimizerTrace = (target: string): Promise<TraceResult> => invoke('optimizer:trace', target)
 export interface BufferbloatResult {
   target: string
-  idle: { avgMs: number | null; maxMs: number | null; lossPct: number }
-  loaded: { avgMs: number | null; maxMs: number | null; lossPct: number }
+  idle: { avgMs: number | null; maxMs: number | null; lossPct: number | null; sent:number; received:number }
+  loaded: { avgMs: number | null; maxMs: number | null; lossPct: number | null; sent:number; received:number }
   downloadMbps: number | null
   increaseMs: number | null
   grade: 'A' | 'B' | 'C' | 'D' | 'unknown'
@@ -1402,6 +1444,7 @@ export const appResetSettings = (): Promise<void> => invoke('app:resetSettings')
 export const appRefreshOnlineCount = (): Promise<void> => invoke('app:refreshOnlineCount')
 
 export interface SiteHostProbe {
+  httpStatus?:number
   host: string
   ip: string | null
   dnsMs: number | null
@@ -1444,6 +1487,9 @@ export interface SiteCheckResult {
   pageStatusCode?: number | null
   pageTimedOut: boolean
   pageError?: string
+  resources:string[]
+  expectedRoute:string
+  observedRoute:string
   pageHosts: SitePageHost[]
   probes: SiteHostProbe[]
   zapretRunning: boolean
@@ -1558,6 +1604,7 @@ export interface GamePingResult {
   direct?: RoutePathStats
   directViaTunnel?: boolean
   a2sSupported?: boolean
+  comparable?: boolean
   measuredNodes?: number
   totalNodes?: number
   warnings?: string[]

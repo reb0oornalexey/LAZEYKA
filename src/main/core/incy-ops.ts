@@ -70,12 +70,15 @@ export interface OpsNode {
   subscriptionId?: string | null
 }
 
+export type PingSelection = (results: ReadonlyMap<string, { latencyMs: number | null }>) => string | undefined
+
 export interface OpsDeps<N extends OpsNode> {
+  prepareSelection?(list: N[]): PingSelection | undefined
   nodes(): N[]
   subscriptions(): { id: string; title: string }[]
   /** Замер одного сервера с настройками пинга. signal — на случай, если замер умеет прерываться. */
   pingNode(node: N, signal: AbortSignal): Promise<number | null>
-  saveLatencies(results: { id: string; latencyMs: number | null }[]): void
+  saveLatencies(results: { id: string; latencyMs: number | null }[], baseline: ReadonlyMap<string, N>): void
   /** Обновить одну подписку (та же функция, что у кнопки в программе). */
   refreshOne(subId: string): Promise<unknown>
   /** «Пинг после обновления подписки». */
@@ -300,10 +303,20 @@ export class IncyOpsManager<N extends OpsNode> {
     return this.ac
   }
 
-  private finish(ok: boolean, text: string, stopped: boolean): void {
+  private finish(ok: boolean, text: string, stopped: boolean, select?: PingSelection): void {
     if (!this.cur) return
     this.cur = { ...this.cur, running: false, stopping: false, stopped, ok, text, finishedAt: this.now() }
     this.ac = null
+    // A connection change may synchronously trigger a route event. Mark
+    // the operation complete before applying the one selection it owns.
+    if (ok && !stopped && select) {
+      try {
+        const action = select(this.results)
+        if (action) this.cur.text += '. ' + action
+      } catch {
+        this.cur.text += '. Не удалось применить автовыбор'
+      }
+    }
     this.emit()
     try {
       this.deps.onFinish?.(this.view()!)
@@ -323,6 +336,15 @@ export class IncyOpsManager<N extends OpsNode> {
   private async runPing(scope: OpScope, list: N[], source: OpSource): Promise<void> {
     const ac = this.begin('ping', scope, source, list.length)
     const signal = ac.signal
+    let select: PingSelection | undefined
+    if (source === 'app' && list.length > 1) {
+      try {
+        select = this.deps.prepareSelection?.(list)
+      } catch {
+        /* A missing baseline disables switching, not measurement. */
+      }
+    }
+    const baseline = new Map(list.map(node => [node.id, node]))
     this.targetIds = list.map((n) => n.id)
     this.results = new Map()
     this.emit()
@@ -358,7 +380,7 @@ export class IncyOpsManager<N extends OpsNode> {
           const part = got.slice(savedUpTo)
           savedUpTo = got.length
           try {
-            this.deps.saveLatencies(part.map((r) => ({ id: r.id, latencyMs: r.latencyMs })))
+            this.deps.saveLatencies(part.map((r) => ({ id: r.id, latencyMs: r.latencyMs })), baseline)
           } catch {
             /* не мешаем замеру; в конце сохраним ещё раз */
           }
@@ -369,12 +391,12 @@ export class IncyOpsManager<N extends OpsNode> {
     const stopped = (): boolean => signal.aborted
     try {
       await Promise.all(Array.from({ length: Math.max(1, Math.min(this.deps.concurrency ?? 5, list.length)) }, worker))
-      if (got.length > savedUpTo) this.deps.saveLatencies(got.slice(savedUpTo).map((r) => ({ id: r.id, latencyMs: r.latencyMs })))
+      if (got.length > savedUpTo) this.deps.saveLatencies(got.slice(savedUpTo).map((r) => ({ id: r.id, latencyMs: r.latencyMs })), baseline)
       if (stopped()) {
         this.finish(true, `Проверено ${got.length} из ${list.length}, ${typeof signal.reason === 'string' ? signal.reason : 'остановлено'}`, true)
       } else {
         const sum = pingSummary(got)
-        this.finish(sum.ok, sum.text, false)
+        this.finish(sum.ok, sum.text, false, select)
       }
     } catch (e) {
       this.finish(false, `Не удалось проверить пинг: ${e instanceof Error ? e.message : String(e)}`, stopped())

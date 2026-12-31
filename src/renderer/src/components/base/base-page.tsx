@@ -1,3 +1,5 @@
+import { SupporterSpot } from '@renderer/components/hub/supporter'
+import { useLiteMode } from '@renderer/store/lite-mode'
 import { Button } from '@renderer/components/ui/button'
 import { platform } from '@renderer/utils/init'
 import WindowControls from '@renderer/components/window-controls'
@@ -36,6 +38,7 @@ const sidebarPaths = new Set([
   '/settings',
   '/appearance',
   '/about',
+  '/rewards',
   '/support',
   '/admin'
 ])
@@ -50,6 +53,7 @@ interface Props {
 }
 
 const BasePage = forwardRef<HTMLDivElement, Props>((props, ref) => {
+  const lite = useLiteMode(s => s.enabled)
   const location = useLocation()
   const navigate = useNavigate()
   const zapret = useZapretStore((s) => s.status.state === 'running')
@@ -84,8 +88,9 @@ const BasePage = forwardRef<HTMLDivElement, Props>((props, ref) => {
         right={
           <>
             {props.header}
+            <SupporterSpot place="header" />
             <DonateShortcut />
-            <WeatherShortcut />
+            {!lite && <WeatherShortcut />}
             <HubBell />
             {!isMac && <WindowControls />}
           </>

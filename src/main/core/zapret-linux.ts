@@ -8,7 +8,7 @@ import { bundledNetworkDir } from '../utils/dirs'
 import type { StrategyDescriptor } from './zapret-strategy'
 
 const exec = promisify(execFile)
-const unit = 'lazeyka-zapret.service'
+const service = '/opt/LAZEYKA/resources/zapret/service.py'
 const control = '/usr/lib/lazeyka/zapret-control'
 const lists = '/var/lib/lazeyka-zapret'
 
@@ -68,7 +68,7 @@ export async function linuxZapretVersion(): Promise<string | null> {
 }
 
 export async function linuxZapretSystemState(): Promise<{ state: string; pid: number; strategy?: string }> {
-  const { stdout } = await exec('/usr/bin/systemctl', ['show', unit, '-p', 'ActiveState', '-p', 'MainPID'], { timeout: 2500 })
+  const { stdout } = await exec('/usr/bin/python3', ['-I', service, 'show'], { timeout: 2500 })
   const state = /^ActiveState=(.*)$/m.exec(stdout)?.[1] ?? 'inactive'
   const pid = Number(/^MainPID=(\d+)$/m.exec(stdout)?.[1] ?? 0)
   if (state !== 'active') return { state, pid }
@@ -86,11 +86,11 @@ async function runControl(args: string[]): Promise<void> {
     await exec('/usr/bin/pkexec', ['--disable-internal-agent', control, ...args], { timeout: 120_000 })
   } catch (e) {
     const error = e as { code?: number; stderr?: string; killed?: boolean }
-    if (error.code === 126) throw new Error('Подтверждение запуска Zapret отменено.')
-    if (error.code === 127) throw new Error('Подтвердите управление Zapret в диалоге администратора Linux.')
-    if (error.killed) throw new Error('Истекло время ожидания подтверждения Zapret.')
+    if (error.code === 126) throw new Error('Подтверждение запуска Zapret отменено.', { cause: e })
+    if (error.code === 127) throw new Error('Подтвердите управление Zapret в диалоге администратора Linux.', { cause: e })
+    if (error.killed) throw new Error('Истекло время ожидания подтверждения Zapret.', { cause: e })
     const details = error.stderr?.trim()
-    throw new Error(details ? `Служба Zapret не выполнила команду.\n${details}` : 'Служба Zapret не выполнила команду. Проверьте системный журнал.')
+    throw new Error(details ? `Служба Zapret не выполнила команду.\n${details}` : 'Служба Zapret не выполнила команду. Проверьте системный журнал.', { cause: e })
   }
 }
 

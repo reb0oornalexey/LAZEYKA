@@ -18,20 +18,33 @@ async function invoke<T>(channel: string, ...args: unknown[]): Promise<T> {
   return res.value as T
 }
 
+export interface LevelLook {
+  badge?: DonBadge
+  effect?: 'gradient' | 'shine' | 'pulse'
+  tint?: string
+  frame?: NonNullable<NickEffects['decor']>['frame']
+}
+
 export interface DonLevel {
+  look?: LevelLook
+  halo?: 'off'|'soft'|'bright'
   from: number
   name: string
   /** Ключ набора (gray, violet, gold…) или #rrggbb. */
   color: string
 }
 
+export type PublicLook = {scene:string|null; insignia:string[]}
 export interface DonWallItem {
+  look?: PublicLook
+  personal?: DonStyle
   nick: string
   total: number
   level: number
 }
 
 export interface DonRecentItem {
+  personal?: DonStyle
   nick: string
   amount: number
   at: number
@@ -62,19 +75,38 @@ export interface DonMethod {
   icon: DonMethodIcon
 }
 
-export type DonBadge = 'crown' | 'star' | 'fire' | 'diamond' | 'heart' | 'bolt'
-export const DON_BADGES: DonBadge[] = ['crown', 'star', 'fire', 'diamond', 'heart', 'bolt']
+export type DonBadge = 'crown' | 'star' | 'fire' | 'diamond' | 'heart' | 'bolt' | 'moon' | 'planet' | 'rocket' | 'spark' | 'game' | 'trophy' | 'shield' | 'music' | 'cat' | 'paw' | 'flower' | 'snow'
+export const DON_BADGES: DonBadge[] = ['crown', 'star', 'fire', 'diamond', 'heart', 'bolt', 'moon', 'planet', 'rocket', 'spark', 'game', 'trophy', 'shield', 'music', 'cat', 'paw', 'flower', 'snow']
 export const DON_BADGE_RU: Record<DonBadge, string> = {
   crown: 'Корона',
   star: 'Звезда',
   fire: 'Огонь',
   diamond: 'Бриллиант',
   heart: 'Сердце',
-  bolt: 'Молния'
+  bolt: 'Молния',
+  moon: 'Луна', planet: 'Планета', rocket: 'Ракета', spark: 'Искры', game: 'Игры', trophy: 'Кубок', shield: 'Щит', music: 'Музыка', cat: 'Кот', paw: 'Лапка', flower: 'Цветок', snow: 'Снег'
 }
 
 /** Личный стиль ника поверх цвета уровня. */
-export interface DonStyle {
+export interface NickEffects {
+  font?: 'serif' | 'mono' | 'rounded' | 'heavy' | 'hand' | 'book' | 'narrow' | 'pixel' | 'poster'
+  effect?: 'gradient' | 'shine' | 'rainbow' | 'aurora' | 'pulse' | 'letters'
+  decor?: {
+    pace?: 'fast' | 'slow'
+    direction?: 'back' | 'down' | 'diagonal'
+    frame?: 'double' | 'dashed' | 'square' | 'plain' | 'glass'
+    halo?: 'soft' | 'bright'
+    spacing?: 'wide' | 'tight'
+    weight?: 'normal' | 'bold'
+    underline?: 'line' | 'dotted'
+    slant?: 'italic'
+    middle?: string
+    letters?: string[]
+  }
+  tint?: string
+}
+
+export interface DonStyle extends NickEffects {
   color?: string
   emoji?: string
   badge?: DonBadge
@@ -82,6 +114,7 @@ export interface DonStyle {
 }
 
 export interface DonCampaignPublic {
+  stages?: {goal:number; cur:string; changed:number}[]
   id: number
   title: string
   goal: number
@@ -104,6 +137,9 @@ export interface DonCampaignPublic {
 }
 
 export interface DonationsPublic {
+  preview?:WallPage
+  allTimeWall?:boolean
+  cardMinimum?:number
   levels: DonLevel[]
   campaigns: DonCampaignPublic[]
   /** Ключ — ник в нижнем регистре. */
@@ -132,6 +168,15 @@ export interface DonCampaignAdmin {
 }
 
 export interface DonItemAdmin {
+  person?: number
+  wallOwner?: number
+  owner?: string
+  original?: string
+  thanks?: string
+  award?:string
+  bonusUsed?:boolean
+  card?: boolean
+  gift?: 'none' | 'sent' | 'used'
   id: number
   camp: number
   nick: string
@@ -144,6 +189,7 @@ export interface DonItemAdmin {
 export type DonClaimStatus = 'wait' | 'ok' | 'no'
 
 export interface DonClaimAdmin {
+  don?: number
   id: number
   camp: number
   nick: string
@@ -155,7 +201,8 @@ export interface DonClaimAdmin {
   install: string
 }
 
-export interface DonStyleAdmin {
+export interface DonStyleAdmin extends NickEffects {
+  person?: number
   nick: string
   color: string | null
   emoji: string | null
@@ -164,6 +211,13 @@ export interface DonStyleAdmin {
 }
 
 export interface DonationsAdmin {
+  granted?:Record<string,string[]>
+  ranks?:Record<string,number>
+  cardMinimum?: number
+  editions?:import('../../../main/core/hub-donations-logic').Edition[]
+  accessControl?: boolean
+  levelLooks?: boolean
+  rewards?: boolean
   levels: DonLevel[]
   campaigns: DonCampaignAdmin[]
   donations: DonItemAdmin[]
@@ -227,7 +281,8 @@ export interface ClaimInput {
 
 export type ClaimResult = { ok: true; claim: LocalClaim } | { ok: false; error: string; message: string }
 
-export interface StyleSave {
+export interface StyleSave extends NickEffects {
+  person?: number
   nick: string
   color: string | null
   emoji: string | null
@@ -246,10 +301,10 @@ export const adminCampDelete = (id: number): Promise<DonationsAdmin> => invoke('
 /** null — уровни по умолчанию. */
 export const adminLevelsSave = (levels: DonLevel[] | null): Promise<DonationsAdmin> => invoke('hubAdmin:levelsSave', levels)
 /** Решение по заявке: 'ok' (amount — другая сумма) или 'no' (reason — причина). */
-export const adminClaimDecide = (id: number, action: 'ok' | 'no', extra?: { amount?: number; reason?: string }): Promise<DonationsAdmin> =>
+export const adminClaimDecide = (id: number, action: 'ok' | 'no', extra?: { amount?: number; reason?: string; grant?: boolean; thanks?: string }): Promise<DonationsAdmin> =>
   invoke('hubAdmin:claimDecide', id, action, extra ?? {})
 export const adminStyleSave = (st: StyleSave): Promise<DonationsAdmin> => invoke('hubAdmin:styleSave', st)
-export const adminStyleDelete = (nick: string): Promise<DonationsAdmin> => invoke('hubAdmin:styleDelete', nick)
+export const adminStyleDelete = (nick: string, person?: number): Promise<DonationsAdmin> => invoke('hubAdmin:styleDelete', nick, person)
 
 /** «Я отправил пожертвование»: заявка автору (один запрос, только по кнопке). */
 export const donClaim = (c: ClaimInput): Promise<ClaimResult> => invoke('hub:donClaim', c)
@@ -266,7 +321,7 @@ export function styleOf(styles: Record<string, DonStyle> | undefined, nick: stri
 /** Значок по ссылке (как в Hub): для подсказки в редакторе способов. */
 export function guessMethodIcon(url: string): DonMethodIcon {
   let host = ''
-  let p = ''
+  let p: string
   try {
     const u = new URL(url)
     host = u.hostname.toLowerCase().replace(/^www\./, '')
@@ -287,11 +342,10 @@ export function guessMethodIcon(url: string): DonMethodIcon {
   return 'link'
 }
 
-/** Эмодзи (как cleanEmoji в Hub): 1–8 символов, без латиницы, цифр и пробелов. */
+// Один эмодзи, включая флаги, клавиши и составные последовательности. Как в Hub.
 export function emojiOk(v: string): boolean {
   const t = v.trim()
-  const n = Array.from(t).length
-  return n >= 1 && n <= 8 && !/[A-Za-z0-9\s]/.test(t)
+  return t.length <= 32 && /^(?:[0-9#*]\uFE0F?\u20E3|\p{Regional_Indicator}{2}|\u{1F3F4}[\u{E0061}-\u{E007A}]{2,6}\u{E007F}|\p{Extended_Pictographic}\uFE0F?\p{Emoji_Modifier}?(?:\u200D\p{Extended_Pictographic}\uFE0F?\p{Emoji_Modifier}?)*)$/u.test(t)
 }
 
 // ---- Цвета и уровни ----------------------------------------------------------------------------
@@ -360,3 +414,63 @@ export function levelRange(levels: DonLevel[], i: number): string {
   const to = Math.round((next.from - (Number.isInteger(next.from) && Number.isInteger(l.from) ? 1 : 0.01)) * 100) / 100
   return `${l.from.toLocaleString('ru-RU')}–${to.toLocaleString('ru-RU')}`
 }
+
+export const adminSplitDonation = (item: DonItemAdmin): Promise<DonationsAdmin> =>
+  invoke('hubAdmin:donSplit', item.id, item.nick, item.wallOwner)
+export const adminMergeDonations = (camp: number, nick: string, rows: DonItemAdmin[]): Promise<DonationsAdmin> =>
+  invoke('hubAdmin:donMerge', camp, nick, rows.map(({ id, nick, amount, person, wallOwner }) => ({ id, nick, amount, person, wallOwner })))
+export const adminAchieve = (item:DonItemAdmin,key:string):Promise<DonationsAdmin> => invoke('hubAdmin:achieve',item.id,item.person,key)
+export const adminAward = (item:DonItemAdmin,title:string):Promise<DonationsAdmin> => invoke('hubAdmin:donAward',item.id,item.person,title)
+export const adminCardMinimum = (value:number): Promise<DonationsAdmin> => invoke('hubAdmin:cardMinimum', value)
+export const adminReward = (item: DonItemAdmin, prefix: string, thanks: string, grant: boolean, card = false): Promise<DonationsAdmin> =>
+  invoke('hubAdmin:donReward', item.id, item.nick, prefix, thanks, grant, card)
+export type GiftResult = { error: string } | { saved: true; personal?:boolean } | { personal?:boolean; unlimited?:boolean; nick: string; style: DonStyle; levels: DonLevel[]; level: number }
+export const giftStyle = (id: number, style?: StyleSave): Promise<GiftResult> => invoke('hub:giftStyle', id, style)
+
+export const activityGet = ():Promise<import('../../../shared/achievements').ClockData> => invoke('activity:snapshot')
+export type OpenGift = { id: number; nick: string }
+export const openGifts = (manual = false): Promise<OpenGift[] | null> => invoke('hub:openGifts', manual)
+
+export type WallPage={items:{nick:string;team?:boolean;look?:PublicLook;style?:DonStyle;count?:number;total?:number}[];more:boolean}
+export type WallSettings={canDecorate?:boolean;decorated?:boolean;choices:{id:number;nick:string}[];enabled:boolean;amounts:boolean;rounds:boolean;total:number;count:number}
+export const donorWall={
+  campaign:(camp:number,page:number,stamp:number):Promise<DonWallItem[]>=>invoke('hub:donorWall','campaign',{camp,page,stamp}),
+  patches:(look:PublicLook|null):Promise<WallPage|true>=>invoke('hub:donorWall','patches',look),
+  page:(page:number):Promise<WallPage>=>invoke('hub:donorWall','list',page),
+  mine:():Promise<WallSettings>=>invoke('hub:donorWall','mine'),
+  hide:():Promise<WallPage|true>=>invoke('hub:donorWall','hide'),
+  show:(entry:{id:number;nick:string},amounts:boolean,rounds:boolean):Promise<WallPage|true>=>
+    invoke('hub:donorWall','show',{...entry,amounts,rounds})
+}
+
+export const installationCode = (): Promise<string> => invoke('hub:installCode')
+export type EditionDraft=import('../../../main/core/hub-donations-logic').EditionDraft
+export const previewEdition=(draft:EditionDraft):Promise<{proof:string;eligible:number}>=>invoke('hubAdmin:edition',draft)
+export const issueEdition=(draft:EditionDraft,proof:string):Promise<DonationsAdmin>=>invoke('hubAdmin:edition',draft,proof)
+export type Honor = 3 | 4 | 5 | 6 | 7
+export interface RewardAccess {
+  honor?: Honor | 0
+  styleMode?: 0|1|2
+  styleVersion?:number
+  hasSignature?:boolean
+  admin?: boolean
+  pendingId?: string
+  all: boolean
+  person: number
+  enabled: boolean
+  version: number
+  prefix: string
+  independent: boolean
+}
+export interface RewardTarget {
+  number?: number
+  prefix: string
+  self?: boolean
+  access: RewardAccess | null
+}
+export const rewardAdmins=(): Promise<RewardTarget[]> => invoke('hubAdmin:rewardAccess','admins')
+export const findRewardTarget=(query:string): Promise<RewardTarget> => invoke('hubAdmin:rewardAccess','find',{query})
+export const setStyleGrant=(access:RewardAccess,mode:0|1|2):Promise<RewardAccess> =>
+  invoke('hubAdmin:rewardAccess','style',{person:access.person,...(access.pendingId?{pendingId:access.pendingId}:{}),mode,styleVersion:access.styleVersion})
+export const setRewardAccess=(access:RewardAccess,mode:'all'|'collection'|'off'|Honor):Promise<RewardAccess> =>
+  invoke('hubAdmin:rewardAccess','change',{person:access.person,...(access.pendingId?{pendingId:access.pendingId}:{}),enabled:mode!=='off',all:mode==='all',...(typeof mode==='number'?{honor:mode}:{}),version:access.version})

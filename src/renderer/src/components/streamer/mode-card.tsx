@@ -15,7 +15,7 @@ const MODES: { id: StreamerModeSetting; label: string; hint: string; short: stri
   {
     id: 'auto',
     label: 'Авто',
-    hint: 'Режим включается сам, пока запущена программа для стримов: OBS, Streamlabs, TikTok LIVE Studio, XSplit, Twitch Studio, vMix (на Mac: OBS, Streamlabs, Ecamm Live). Список запущенных программ проверяется раз в 15 секунд, и только в этом режиме.',
+    hint: 'Раз в 15 секунд LAZEYKA проверяет, запущена ли OBS. В Windows также распознаёт Streamlabs, TikTok LIVE Studio, XSplit, Twitch Studio и vMix, на Mac — Streamlabs и Ecamm Live. Проверка работает только в авторежиме.',
     short: 'Включается сам, пока запущен OBS или другая программа для стримов'
   }
 ]
@@ -54,7 +54,9 @@ export const StreamerHero: React.FC<{ active?: SensitiveCategory | null }> = ({ 
   const text = on
     ? `Работает, потому что ${state.reasonText}. Отмеченное размыто в окне программы, на работу сети режим не влияет.`
     : waiting
-      ? 'Включится сам, как только вы запустите OBS, Streamlabs или другую программу для стримов, и выключится после неё.'
+      ? state.platform === 'linux'
+        ? 'Включится при запуске OBS и выключится после её закрытия.'
+        : 'Включится сам, как только вы запустите OBS, Streamlabs или другую программу для стримов, и выключится после неё.'
       : 'Ничего не скрывается. Включите режим перед эфиром, чтобы зрители не увидели ваш IP, названия серверов и ссылки подписок.'
 
   const discord = state.discord

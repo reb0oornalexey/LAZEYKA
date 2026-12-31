@@ -16,7 +16,7 @@
  *  - **Minor and major releases only notify.** 1.13 → 1.14 may need the config
  *    generator updated first, so it waits for a human.
  *  - **Validate the release before the swap.** Check the binary's own version
- *    and validate the generated config when one already exists.
+ *    and test a baseline profile plus the last generated config, if present.
  *  - **Verify activation after the swap.** If INCY cannot select the installed
  *    release, restore the previous files.
  *
@@ -24,10 +24,14 @@
  * a visible notice instead of a broken VPN.
  */
 
+import { coreProbeConfig, prepareCoreConfig, coreRejection } from './incy-core-compat'
+import { createHash } from 'node:crypto'
+import { windowsCoreStore } from '../utils/incy-core-store'
+import { bundledNetworkDir } from '../utils/dirs'
 import { fetchWithMirror, normalizeSha256 } from '../utils/mirror'
 import { updateFetch } from './update-route'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync, statSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync, statSync } from 'node:fs'
 import path from 'node:path'
 import AdmZip from 'adm-zip'
 import {
@@ -58,13 +62,6 @@ interface CoreSpec {
   /** Config file this core is validated against. */
   configFile: () => string
   minBytes: number
-  /**
-   * Брать и релизы с пометкой «pre-release». Xray-core с 2026 года помечает
-   * так ВСЕ свои выпуски (последний «обычный» — 26.3.27), и апдейтер, который
-   * смотрел только /releases/latest, навсегда застревал на мартовской версии.
-   * У sing-box пометка честная (1.15.0-alpha) — там её соблюдаем.
-   */
-  allowPrerelease?: boolean
 }
 
 const CORES: CoreSpec[] = [
@@ -76,7 +73,6 @@ const CORES: CoreSpec[] = [
     // что у официального ядра; номер сборки — в суффиксе «-lx.N».
     repo: 'Leadaxe/sing-box-lx',
     matchAsset: (n) => /^sing-box-\d+\.\d+\.\d+-lx\.\d+-windows-amd64\.zip$/i.test(n),
-    allowPrerelease: true,
     currentPath: incyBinaryPath,
     validateArgs: (cfg) => ['check', '-c', cfg],
     versionArgs: ['version'],
@@ -88,7 +84,6 @@ const CORES: CoreSpec[] = [
     exeName: binName('xray'),
     repo: 'XTLS/Xray-core',
     matchAsset: (n) => /^Xray-windows-64\.zip$/i.test(n),
-    allowPrerelease: true,
     currentPath: xrayBinaryPath,
     validateArgs: (cfg) => ['-test', '-config', cfg],
     versionArgs: ['version'],
@@ -98,6 +93,7 @@ const CORES: CoreSpec[] = [
 ]
 
 export interface CoreUpdateState {
+  checkError?: string
   id: CoreId
   installed?: string
   latest?: string
@@ -138,10 +134,6 @@ export function classifyUpdate(installed?: string, latest?: string): UpdateKind 
   const a = parseSemver(installed)
   const b = parseSemver(latest)
   if (!a || !b) return 'unknown'
-  // Обычное ядро → sing-box-lx (с AmneziaWG) в пределах той же мажорной версии —
-  // ставится само: без lx не работают WARP и AmneziaWG-узлы, а «минорное»
-  // обновление ждало подтверждения, которого пользователь не видел.
-  if (b[0] === a[0] && lxBuild(installed) < 0 && lxBuild(latest) >= 0 && (b[1] > a[1] || (b[1] === a[1] && b[2] >= a[2]))) return 'patch'
   if (b[0] > a[0]) return 'major'
   if (b[0] < a[0]) return 'none'
   if (b[1] > a[1]) return 'minor'
@@ -158,7 +150,8 @@ function runCapture(
   bin: string,
   args: string[],
   timeoutMs = 8000,
-  env?: NodeJS.ProcessEnv
+  env?: NodeJS.ProcessEnv,
+  stdin?: string
 ): Promise<{ code: number; out: string }> {
   return new Promise((resolve) => {
     let out = ''
@@ -174,6 +167,8 @@ function runCapture(
       const p = spawn(bin, args, { windowsHide: true, ...(env ? { env } : {}) })
       p.stdout?.on('data', (b) => { out += b.toString() })
       p.stderr?.on('data', (b) => { out += b.toString() })
+      p.stdin.on('error', () => { /* An incompatible core may exit without reading stdin. */ })
+      p.stdin.end(stdin)
       p.on('close', (code) => finish(code ?? 1))
       p.on('error', () => finish(1))
       timer = setTimeout(() => {
@@ -191,18 +186,26 @@ async function probeCoreVersion(spec: CoreSpec, bin = spec.currentPath()): Promi
   if (!existsSync(bin)) return undefined
   const { code, out } = await runCapture(bin, spec.versionArgs)
   if (code !== 0) return undefined
-  const m = out.match(/(\d+\.\d+\.\d+(?:-lx\.\d+)?)/)
-  return m ? m[1] : undefined
+  // Read the complete token. Never treat a candidate like -lx.1-rc.15 as -lx.1.
+  return /(?:^|\n)(?:Xray|sing-box version)\s+v?(\d+\.\d+\.\d+[\w.-]*)(?=\s|$)/i.exec(out)?.[1]
 }
 
 export async function xrayVersion(): Promise<string | undefined> {
   return probeCoreVersion(CORES[1])
 }
 
+function stableAsset(spec: CoreSpec, tag: string, name: string): boolean {
+  if (!spec.matchAsset(name)) return false
+  if (spec.id === 'xray') return /^v?\d+\.\d+\.\d+$/.test(tag)
+  return /^v?\d+\.\d+\.\d+-lx\.\d+$/.test(tag) &&
+    name === 'sing-box-' + tag.replace(/^v/, '') + '-windows-amd64.zip'
+}
+
 export function coreReleaseAsset(id: CoreId, release: GhRelease) {
   const spec = CORES.find((core) => core.id === id)
-  if (!spec || release.draft || !/^v?\d+\.\d+\.\d+(?:-lx\.\d+)?$/i.test(release.tag_name ?? '')) return undefined
-  return release.assets?.find((entry) => spec.matchAsset(entry.name))
+  const tag = release.tag_name
+  if (!spec || !tag || release.draft || release.prerelease !== false) return undefined
+  return release.assets?.find((entry) => stableAsset(spec, tag, entry.name))
 }
 
 /** Версия используемого ядра sing-box («1.14.3-lx.23»), если удалось прочитать. */
@@ -222,28 +225,13 @@ export function isLxVersion(v: string | undefined): boolean {
 import { fetchLatestGithubRelease, fetchGithubReleases, type GhRelease } from '../utils/github-release'
 
 async function fetchLatestRelease(spec: CoreSpec): Promise<GhRelease | null> {
-  if (spec.allowPrerelease) {
-    // Свежий выпуск с Windows-архивом, включая помеченные «pre-release»
-    // (кроме черновиков и тегов с «-alpha/-beta/-rc»).
-    try {
-      const list = await fetchGithubReleases(spec.repo, 1, 15)
-      const pick = list.find(
-        (r) =>
-          !r.draft &&
-          r.tag_name &&
-          !/-(alpha|beta|rc)/i.test(r.tag_name) &&
-          (r.assets ?? []).some((a) => spec.matchAsset(a.name))
-      )
-      if (pick) return { ...pick, prerelease: false }
-    } catch {
-      /* ниже — обычный путь */
-    }
-  }
-  try {
-    return await fetchLatestGithubRelease(spec.repo)
-  } catch {
-    return null
-  }
+  // Both the tag and the GitHub release flag must identify a stable build.
+  const list = await fetchGithubReleases(spec.repo, 1, 15).catch(() => [])
+  const stable = list.find(r => coreReleaseAsset(spec.id, r))
+  if (stable) return stable
+  const latest = await fetchLatestGithubRelease(spec.repo)
+  if (coreReleaseAsset(spec.id, latest)) return latest
+  throw new Error('Не удалось подтвердить стабильный выпуск ядра на GitHub.')
 }
 
 export async function checkCoreUpdates(): Promise<CoreUpdateState[]> {
@@ -255,15 +243,20 @@ export async function checkCoreUpdates(): Promise<CoreUpdateState[]> {
   for (const spec of CORES) {
     const present = existsSync(spec.currentPath())
     const installed = await probeCoreVersion(spec)
-    const release = await fetchLatestRelease(spec)
+    let checkError: string | undefined
+    const release = await fetchLatestRelease(spec).catch((error: unknown) => {
+      checkError = error instanceof Error ? error.message : String(error)
+      return null
+    })
     const latest = release?.tag_name?.replace(/^v/i, '').trim()
-    const asset = (release?.assets ?? []).find((a) => spec.matchAsset(a.name))
+    const asset = release ? coreReleaseAsset(spec.id, release) : undefined
     const kind =
       release?.draft || release?.prerelease ? 'none' : classifyUpdate(installed, latest)
     const pinned = existsSync(incyCorePinPath(spec.id))
 
     out.push({
       id: spec.id,
+      checkError,
       installed,
       latest,
       kind,
@@ -302,31 +295,31 @@ function extractExe(zipBuf: Buffer, exeName: string): Buffer | null {
   return null
 }
 
-/**
- * Validate a candidate binary against the config this app actually generates.
- *
- * This is the check that would have caught the 1.11 → 1.13 break before it
- * reached the user. When no config has been generated yet (the user has never
- * connected) there is nothing to validate against, and the caller decides
- * whether to proceed — currently only patch updates do.
- */
+// Validate in memory. An upgrade must not overwrite the old core's runtime file
+// or create another on-disk copy of credentials. Neither check starts a tunnel.
 async function validateCandidate(
   spec: CoreSpec,
-  candidatePath: string
+  candidatePath: string,
+  version: string
 ): Promise<{ ok: boolean; reason?: string }> {
   const cfg = spec.configFile()
-  if (!existsSync(cfg)) {
-    return { ok: true, reason: 'конфиг ещё не создан — проверка пропущена' }
-  }
-  // Xray проверяем с теми же гео-базами, что и при настоящем запуске: без
-  // XRAY_LOCATION_ASSET конфиг с geosite: не проходил проверку, и каждое
-  // обновление Xray отклонялось.
   const env = spec.id === 'xray' ? { ...process.env, XRAY_LOCATION_ASSET: xrayAssetsDir() } : undefined
-  const { code, out } = await runCapture(candidatePath, spec.validateArgs(cfg), 15000, env)
-  if (code === 0) return { ok: true }
-  // eslint-disable-next-line no-control-regex
-  const clean = out.replace(/\[[0-9;]*[A-Za-z]/g, '').trim().split('\n').slice(-3).join(' | ')
-  return { ok: false, reason: clean || `код выхода ${code}` }
+  const args = spec.validateArgs(spec.id === 'xray' ? 'stdin:' : 'stdin')
+  const check = async (json: string) => {
+    const { code, out } = await runCapture(candidatePath, args, 15000, env, json)
+    return code === 0 ? { ok: true } : { ok: false, reason: coreRejection(out) }
+  }
+  const baseline = await check(JSON.stringify(prepareCoreConfig(spec.id, coreProbeConfig(spec.id), version)))
+  if (!baseline.ok || !existsSync(cfg)) return baseline
+  let json: string
+  try {
+    json = JSON.stringify(prepareCoreConfig(spec.id, JSON.parse(readFileSync(cfg, 'utf8')), version))
+  } catch (e) {
+    return { ok: false, reason: e instanceof SyntaxError
+      ? 'Файл конфигурации повреждён. Подключитесь с текущим ядром и повторите обновление.'
+      : 'Не удалось подготовить сохранённую конфигурацию. Проверьте узел и обновите подписку.' }
+  }
+  return check(json)
 }
 
 export interface CoreInstallResult {
@@ -383,7 +376,7 @@ export async function installCoreUpdate(
         if (parts.length === 2) [tag, archiveName] = parts
       }
     } catch { /* Invalid URLs are rejected below. */ }
-    if (!tag || !archiveName || !/^v?\d+\.\d+\.\d+(?:-lx\.\d+)?$/i.test(tag) || !spec.matchAsset(archiveName)) {
+    if (!tag || !archiveName || !stableAsset(spec, tag, archiveName)) {
       return failure('Ссылка на ZIP не из официальных релизов ядра')
     }
     const version = tag.replace(/^v/i, '')
@@ -398,11 +391,12 @@ export async function installCoreUpdate(
       })
       if (!info.ok) return failure(`Не удалось проверить релиз ${tag}: HTTP ${info.status}`)
       const release = (await info.json()) as GhRelease
-      const asset = release.assets?.find((item) => item.name === archiveName && item.browser_download_url === assetUrl)
-      if (release.draft || release.tag_name !== tag || !asset) return failure(`Не найден официальный архив релиза ${tag}`)
+      const asset = coreReleaseAsset(id, release)
+      if (release.tag_name !== tag || !asset || asset.name !== archiveName || asset.browser_download_url !== assetUrl) return failure(`Не найден официальный архив релиза ${tag}`)
       digest = asset.digest
       assetId = asset.id
     }
+    if (!normalizeSha256(digest)) return failure('Нет контрольной суммы SHA-256 официального архива. Текущее ядро сохранено.')
     let buf: Buffer
     try {
       options.onStep?.(`Скачиваю ${spec.id} ${version}…`)
@@ -431,12 +425,18 @@ export async function installCoreUpdate(
     options.onStep?.('Проверяю версию и совместимость…')
     const exe = extractExe(buf, spec.exeName)
     if (!exe || exe.length < spec.minBytes) return failure(`В архиве ${tag} нет пригодного ${spec.exeName}`)
-    const dir = incyRuntimeDir()
-    mkdirSync(dir, { recursive: true })
+    const dir = windowsCoreStore(true)
+    if (!dir) return failure('Не удалось проверить защищённую папку ядер в Program Files. Обновление отменено.')
     const work = mkdtempSync(path.join(dir, `.${id}-update-`))
     stage = work
     const files = [{ name: spec.exeName, contents: exe }]
     if (id === 'sing-box') {
+      const wintun = path.join(bundledNetworkDir(), 'incy', 'wintun.dll')
+      const driver = readFileSync(wintun)
+      if (createHash('sha256').update(driver).digest('hex') !== __WINTUN_SHA256__) {
+        return failure('Файл wintun.dll отличается от поставленного с приложением. Обновление отменено.')
+      }
+      files.unshift({ name: 'wintun.dll', contents: driver })
       const dll = extractExe(buf, 'libcronet.dll')
       if (dll && dll.length > 1024 * 1024) files.unshift({ name: 'libcronet.dll', contents: dll })
     }
@@ -447,7 +447,7 @@ export async function installCoreUpdate(
     if (reported !== version) {
       return failure(`${archiveName}: ядро сообщило ${reported ?? 'не удалось прочитать версию'}, ожидалась ${version}`)
     }
-    const verdict = await validateCandidate(spec, candidate)
+    const verdict = await validateCandidate(spec, candidate, version)
     if (!verdict.ok) return failure(`${version} не принимает конфиг: ${verdict.reason}`)
 
     const previous = await probeCoreVersion(spec)
@@ -524,7 +524,7 @@ export async function autoUpdateCores(): Promise<{
   const installed: CoreInstallResult[] = []
   const pending: CoreUpdateState[] = []
 
-  let states: CoreUpdateState[] = []
+  let states: CoreUpdateState[]
   try {
     states = await checkCoreUpdates()
   } catch {

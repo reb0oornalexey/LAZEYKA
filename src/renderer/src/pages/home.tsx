@@ -1,3 +1,12 @@
+import { SupporterSpot, useHomeAccents } from '@renderer/components/hub/supporter'
+import { requestTourFocus } from '@renderer/lib/tour-focus'
+import { incyPingNode } from '@renderer/utils/ipc'
+import type { Widget } from '../../../shared/widget-layout'
+import { downloadMessage } from '@renderer/utils/download-advice'
+import { AnnounceBanner } from '@renderer/components/hub/announce-banner'
+import { Dashboard, DnsWidget, EventWidget, ScenarioWidget, Shortcut, useDashboard } from '@renderer/components/home/dashboard'
+import { LayoutGrid } from 'lucide-react'
+import { useLiteMode, useWindowHidden } from '@renderer/store/lite-mode'
 import React, { useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { toast } from 'sonner'
@@ -100,6 +109,13 @@ const ActionHint: React.FC<{ icon: React.ReactNode; text: string; onClick: () =>
  * Логика служб, проверок и обновлений та же, что была в 1.x: меняется только вид.
  */
 const Home: React.FC = () => {
+  const features = useLiteMode(s=>s.features)
+  const lite = useLiteMode(s => s.enabled)
+  const layout = useDashboard()
+  const simple = useDashboard(features)
+  const [speedNode, setSpeedNode] = useState<string>()
+  const [pinging, setPinging] = useState(false)
+  const hidden = useWindowHidden()
   const navigate = useNavigate()
   const tgws = useTgwsStore((s) => s.status)
   const zapret = useZapretStore((s) => s.status)
@@ -126,9 +142,10 @@ const Home: React.FC = () => {
   const [zapretSessionDismissed, setZapretSessionDismissed] = useState(false)
   const [tgwsSessionDismissed, setTgwsSessionDismissed] = useState(false)
   useEffect(() => {
+    if (lite) return
     zapretCheckUpdate(false).then(setZapretUpdate).catch(() => setZapretUpdate(null))
     tgwsCheckUpdate(false).then(setTgwsUpdate).catch(() => setTgwsUpdate(null))
-  }, [])
+  }, [lite])
   const showZapretBanner =
     !!zapretUpdate && zapretUpdate.hasUpdate && !zapretUpdate.dismissed && !!zapretUpdate.assetUrl && !zapretSessionDismissed
   const showTgwsBanner =
@@ -215,16 +232,16 @@ const Home: React.FC = () => {
   // перерисовок главной нет.
   const [now, setNow] = useState(() => Date.now())
   useEffect(() => {
-    if (!since) return
+    if (!since || lite || hidden) return
     setNow(Date.now())
     const id = setInterval(() => setNow(Date.now()), 30_000)
     return () => clearInterval(id)
-  }, [since])
+  }, [since, lite, hidden])
 
   const incyMode = isLinux
     ? (incy.connectionMode === 'tun' ? 'TUN' : incy.connectionMode === 'system_proxy' ? 'Системный прокси' : 'Только прокси')
     : incy.exitLagActive
-      ? `ExitLag · ${incy.exitLagApps?.length ?? 0} прил.`
+      ? incy.scenarioRuleCount ? 'ExitLag · сценарии' : `ExitLag · ${incy.exitLagApps?.length ?? 0} прил.`
       : incy.routingMode === 'global'
         ? 'Весь трафик'
         : 'Обход РФ'
@@ -237,6 +254,7 @@ const Home: React.FC = () => {
   // Подписка на исходе (срок ≤ 3 дн. или трафика < 10 %) — заметно на главной.
   const [subWarn, setSubWarn] = useState<string | null>(null)
   useEffect(() => {
+    if (lite) return
     getAppVersion().then(setAppVersion).catch(() => setAppVersion(null))
     incyGetSubscription()
       .then((s) => {
@@ -254,7 +272,7 @@ const Home: React.FC = () => {
         if (parts.length) setSubWarn(`Подписка «${s.title}»: ${parts.join(', ')}`)
       })
       .catch(() => void 0)
-  }, [])
+  }, [lite])
 
   const handleCheckUpdate = async (): Promise<void> => {
     if (checkingUpdate) return
@@ -271,7 +289,10 @@ const Home: React.FC = () => {
         toast.success(`Установлена последняя версия — ${info.installed}`)
       }
     } catch (e: unknown) {
-      toast.error('Не удалось проверить обновления', { description: e instanceof Error ? e.message : String(e) })
+      toast.error('Не удалось проверить обновления', {
+        description: downloadMessage(e), duration: 10000,
+        action: { label: 'Повторить', onClick: () => void handleCheckUpdate() }
+      })
     } finally {
       setCheckingUpdate(false)
     }
@@ -365,7 +386,8 @@ const Home: React.FC = () => {
   // Наведение на плитку подсвечивает её дугу в кольце.
   const [hot, setHot] = useState<string | null>(null)
   const [sites, setSites] = useState<SiteSummary | null>(null)
-  const traffic = useLiveTraffic(tgwsOn || zapretOn || incyOn)
+  const accents=useHomeAccents()
+  const traffic = useLiveTraffic(!hidden && (lite ? features.traffic : layout.has('status') || layout.has('traffic')) && (tgwsOn || zapretOn || incyOn))
 
   const [stoppingAll, setStoppingAll] = useState(false)
   const handleStopAll = async (): Promise<void> => {
@@ -411,11 +433,11 @@ const Home: React.FC = () => {
   // Баллы последней проверки выбранной стратегии — один запрос при открытии и после теста, без опросов.
   const [strategyReport, setStrategyReport] = useState<StrategyTestReport | null>(null)
   useEffect(() => {
-    if (isZapretTesting) return
+    if (isZapretTesting || lite) return
     zapretGetStrategyTestResults()
       .then(setStrategyReport)
       .catch(() => setStrategyReport(null))
-  }, [isZapretTesting])
+  }, [isZapretTesting, lite])
   const strategyScore = (zapretStrategy && strategyReport?.results?.[zapretStrategy]) || null
 
   const ping = incyOn && incyNode && typeof incyNode.latencyMs === 'number' && incyNode.latencyMs > 0 ? incyNode.latencyMs : null
@@ -437,6 +459,7 @@ const Home: React.FC = () => {
     ) : (
       <Button
         size="lg"
+        data-connect-accent={accents?.connect||undefined}
         onClick={() => void handleStartAll()}
         disabled={startingAll}
         title={runningCount > 0 ? `Включить и остальное: ${offNames.join(', ')}` : 'Включить доступные службы'}
@@ -447,28 +470,113 @@ const Home: React.FC = () => {
       </Button>
     )
 
+  const openTab = (route: string, tab: string) => {
+    requestTourFocus({route,tab})
+    navigate(route)
+  }
+  const checkPing = async () => {
+    if (!incyNode || pinging) return
+    setPinging(true)
+    try {
+      const ms = await incyPingNode(incyNode)
+      if (ms == null || ms < 0) throw new Error()
+      setNodes(list => list.map(n => n.id === incyNode.id ? {...n, latencyMs: ms} : n))
+      toast.success('Задержка узла · ' + ms + ' мс')
+    } catch { toast.error('Не удалось измерить задержку узла') }
+    finally { setPinging(false) }
+  }
+  const throughNode = () => {
+    if (!incyNode) return openTab('/incy','servers')
+    setSpeedNode(incyNode.id)
+    setSpeedOpen(true)
+  }
   const tools = [
     {
       icon: <Gauge />,
       title: 'Скорость интернета',
       sub: incyOn ? 'Через подключённый VPN' : 'Напрямую, без VPN',
-      onClick: () => setSpeedOpen(true)
+      onClick: () => { setSpeedNode(undefined); setSpeedOpen(true) }
     },
-    ...(!isLinux ? [{ icon: <Target />, title: 'Пинг до Faceit', sub: 'Лучший узел для матча', onClick: () => navigate('/optimizer') }] : []),
+    ...(!isLinux ? [{ icon: <Target />, title: 'Пинг до FACEIT', sub: 'Лучший узел для матча', onClick: () => navigate('/optimizer') }] : []),
     {
       icon: <Zap />,
       title: 'Сменить узел',
       sub: nodes.length ? `Серверов в подписке: ${nodes.length}` : 'Добавить подписку',
-      onClick: () => navigate('/incy')
+      onClick: () => openTab('/incy','servers')
     },
     { icon: <ScrollText />, title: 'Логи и отчёт', sub: 'Если что-то не работает', onClick: () => navigate('/logs') }
   ]
+
+  const speedDialog = <NetSpeedDialog open={speedOpen} onClose={() => setSpeedOpen(false)}
+    vpnOn={incyOn} nodes={speedNode ? nodes : undefined} initialNodeId={speedNode} />
+  const shortcuts = {
+    speed: <Shortcut secondary={{title: incyNode ? 'Через узел' : 'Выбрать узел', run: throughNode}} action="Измерить" detail={'Проверить скорость приёма и отдачи'} {...tools[0]} />,
+    faceit: isLinux ? null : <Shortcut secondary={{title: 'Регионы Valve', run: () => openTab('/optimizer','valve')}} action="К замерам" detail={'Сравнить задержку до игровых серверов'} {...tools[1]} />,
+    nodes: <Shortcut secondary={{title: 'Маршруты', run: () => openTab('/incy','routing')}} action="Выбрать" detail={incyNode ? <span data-sensitive="node">{incyNode.name}</span> : "Управление подписками"} {...tools[tools.length-2]} />,
+    logs: <Shortcut secondary={{title: 'В поддержку', run: () => openTab('/support','report')}} action="К журналу" detail={'Открыть журнал и сохранить отчёт'} {...tools[tools.length-1]} />,
+    dns: <DnsWidget />,
+    events: <EventWidget />,
+    scenarios: <ScenarioWidget />,
+    traffic: <TrafficChip className="min-h-20 flex-wrap !rounded-2xl !border-border !bg-card/85 !p-3 [&>div:last-child]:min-w-16 @[390px]:[&>div:last-child]:h-14" t={traffic} active={tgwsOn || zapretOn || incyOn} />,
+    route: <Shortcut secondary={{title: 'Статистика', run: () => openTab('/incy','stats')}} action="Настроить" detail={incyOn ? "VPN работает · "+incyMode : "Проверить настройки маршрутизации"} icon={<Route />} title="Режим VPN" sub={incyOn ? incyMode : 'Нет подключения'} onClick={()=>openTab('/incy','routing')} />,
+    strategy: <Shortcut secondary={{title: 'Настройки', run: () => openTab('/zapret','settings')}} action="К стратегиям" detail={zapretStrategy?.replace(/\.bat$/i,"")} icon={<ZapretIcon />} title="Последняя проверка Zapret" sub={strategyScore ? strategyScore.okCount+' из '+strategyScore.totalCount : 'Нет результата'} onClick={()=>openTab('/zapret','strategies')} />,
+    network: <Shortcut secondary={{title: 'Под нагрузкой', run: () => openTab('/diagnostics','bufferbloat')}} action="Проверить" detail={"Проверка сайта, DNS и стабильности связи"} icon={<Gauge />} title="Диагностика сети" sub="Сайты и соединение" onClick={()=>navigate('/diagnostics')} />,
+    rescue: <Shortcut secondary={{title: 'Настроить DNS', run: () => navigate('/dns')}} action="Открыть" detail={"Проверить подключение и доступные исправления"} icon={<Stethoscope />} title="Восстановление" sub="Ничего не открывается?" onClick={()=>setDiagOpen(true)} />,
+    ping: <Shortcut secondary={{title: pinging ? 'Проверяю…' : incyNode ? 'Измерить' : 'Выбрать узел', run: incyNode ? () => void checkPing() : () => openTab('/incy','servers')}} action="К узлам" detail={incyNode ? <span data-sensitive="node">{incyNode.name}</span> : "Выберите сервер для проверки"} icon={<Target />} title="Пинг узла" sub={nodePing !== null && nodePing >= 0 ? 'Последний замер · '+nodePing+' мс' : 'Нет замера'} onClick={()=>openTab('/incy','servers')} />,
+    support: <Shortcut secondary={{title: 'Есть идея', run: () => openTab('/support','idea')}} action="Написать" detail={"Сообщить о проблеме или предложить идею"} icon={<Headset />} title="Поддержка" sub="Сообщения и отчёты" onClick={()=>openTab('/support','report')} />
+  }
+  if (lite) {
+    const controls = [
+      { name: 'Zapret', path: '/zapret', on: zapretOn, busy: zapretBusy, cancel: zapretWaiting, locked: isZapretTesting,
+        error: zapret.state === 'error', change: toggleZapret },
+      { name: 'Telegram', path: '/telegram', on: tgwsOn, busy: tgwsBusy, error: tgws.state === 'error', change: toggleTgws },
+      { name: 'INCY Proxy', path: '/incy', on: incyOn, busy: incyBusy, error: incy.state === 'error', change: toggleIncy }
+    ]
+    const quick: Partial<Record<Widget, React.ReactNode>> = {...shortcuts,
+      sites: <SiteStrip />,
+      traffic: <div data-lite-traffic>{shortcuts.traffic}</div>,
+      rescue: <div data-tour="home-rescue" className="flex flex-col [&>*]:grow">{shortcuts.rescue}</div>
+    }
+    for (const item of controls) {
+      const key = item.path.slice(1) as Widget
+      quick[key] = <LzPanel className="flex min-h-20 flex-wrap items-center gap-2 p-3 @[360px]:gap-3 @[360px]:px-5">
+        <button type="button" className="flex flex-1 items-center gap-2 text-left font-semibold hover:text-primary" onClick={() => navigate(item.path)}>
+          <span className={cn('size-2.5 rounded-full shrink-0', item.error ? 'bg-st-err' : item.busy ? 'bg-st-warn' : item.on ? 'bg-st-ok' : 'bg-muted-foreground/30')} />
+          <span className="wrap-anywhere">{item.name}</span>
+          <ChevronRight className="size-4 shrink-0 text-muted-foreground" />
+        </button>
+        <span className="text-xs text-muted-foreground">{item.locked ? 'Идёт проверка' : item.cancel ? 'Ожидание сети' : item.busy ? 'Подождите…' : item.error ? 'Ошибка' : item.on ? 'Работает' : 'Выключен'}</span>
+        <Button data-widget-action data-connect-accent={!item.on&&!item.cancel&&accents?.connect||undefined} className="w-full @[330px]:w-28" variant={item.on ? 'outline' : 'default'} disabled={item.locked || (item.busy && !item.cancel)}
+          onClick={() => void item.change(!(item.on || item.cancel))}>
+          {item.cancel ? 'Отменить' : item.on ? 'Выключить' : 'Включить'}
+        </Button>
+      </LzPanel>
+    }
+    return <BasePage title="Главная" header={<Button size="sm" variant="outline" aria-pressed={simple.editing}
+      data-edit-widgets onClick={() => simple.setDraft(simple.editing ? null : simple.rows)}>
+      <LayoutGrid className="size-4" />{simple.editing ? 'Отмена' : 'Виджеты'}
+    </Button>}>
+      <div className="mx-auto flex w-full max-w-[820px] flex-col lz-page-gap lz-page-x pb-5" data-lite-home data-home-accents style={accents?.style}>
+        {!simple.editing && <SupporterSpot place="home" />}
+        <AnnounceBanner />
+        <div data-tour="lite-controls">
+          <Dashboard layout={simple}>{quick}</Dashboard>
+        </div>
+        <Button variant="ghost" className="self-start" onClick={() => navigate('/settings?open=lite&focus=lite-mode')}>Настроить режим</Button>
+        {speedDialog}
+        <RescueDialog open={diagOpen} onClose={() => setDiagOpen(false)} />
+      </div>
+    </BasePage>
+  }
 
   return (
     <BasePage
       title="Главная"
       header={
         <>
+          <Button size="sm" variant="outline" aria-pressed={layout.editing} data-edit-widgets data-tour="home-widgets"
+            onClick={() => layout.setDraft(layout.editing ? null : layout.rows)}
+            className="h-8 rounded-lg px-2 text-xs"><LayoutGrid className="size-4"/>{layout.editing ? 'Отмена' : 'Виджеты'}</Button>
           {!isLinux && <UpdatesButton items={updates} checking={checkingUpdate} onCheckApp={() => void handleCheckUpdate()} />}
           <Button
             variant="outline"
@@ -484,9 +592,12 @@ const Home: React.FC = () => {
         </>
       }
     >
-      <div className="mx-auto flex w-full max-w-[1080px] flex-col lz-page-gap lz-page-x pb-5">
-        {/* Пульт: кольцо служб, состояние словами, одно главное действие, живые показатели */}
-        <LzHero
+      <div data-home-accents style={accents?.style} className="mx-auto flex w-full max-w-[1080px] flex-col lz-page-gap lz-page-x pb-5">
+        {!layout.editing && <SupporterSpot place="home" />}
+        {!layout.editing && <AnnounceBanner />}
+        <Dashboard layout={layout}>
+          {{
+          status: (<LzHero
           data-tour="home-status"
           tone={heroTone}
           visual={
@@ -563,10 +674,10 @@ const Home: React.FC = () => {
               )}
               <StatChip
                 icon={<Stethoscope />}
-                tone={!sites || sites.checked === 0 ? 'off' : sites.bad > 0 ? 'warn' : 'on'}
+                tone={!layout.has('sites') || !sites || sites.checked === 0 ? 'off' : sites.bad > 0 ? 'off' : 'on'}
                 label="Сайты"
                 value={
-                  !sites || sites.checked === 0 ? (
+                  !layout.has('sites') || !sites || sites.checked === 0 ? (
                     'не проверялись'
                   ) : (
                     <>
@@ -575,14 +686,11 @@ const Home: React.FC = () => {
                   )
                 }
               />
-              <TrafficChip t={traffic} active={tgwsOn || zapretOn || incyOn} className="min-w-[280px] flex-1" />
+              {!layout.has('traffic') && <TrafficChip t={traffic} active={tgwsOn || zapretOn || incyOn} className="min-w-[280px] flex-1" />}
             </div>
           }
-        />
-
-        {/* Службы — модули в том же порядке, что дуги кольца */}
-        <div className="grid grid-cols-1 gap-3 @min-[610px]:grid-cols-2 @min-[850px]:grid-cols-3">
-          <ServiceTile
+        />),
+          zapret: (<ServiceTile
             icon={<ZapretIcon />}
             title="Zapret"
             tone={zapretTone}
@@ -631,8 +739,8 @@ const Home: React.FC = () => {
             }
             onOpen={() => navigate('/zapret')}
             onHoverChange={(h) => setHot(h ? 'zapret' : null)}
-          />
-          <ServiceTile
+          />),
+          telegram: (<ServiceTile
             icon={<TelegramIcon />}
             title="Telegram"
             tone={tgwsTone}
@@ -661,8 +769,8 @@ const Home: React.FC = () => {
             note={tgws.state === 'error' ? tgws.lastError : undefined}
             onOpen={() => navigate('/telegram')}
             onHoverChange={(h) => setHot(h ? 'tgws' : null)}
-          />
-          <ServiceTile
+          />),
+          incy: (<ServiceTile
             icon={<Globe />}
             title="INCY VPN"
             tone={incyTone}
@@ -704,37 +812,14 @@ const Home: React.FC = () => {
             }
             onOpen={() => navigate('/incy')}
             onHoverChange={(h) => setHot(h ? 'incy' : null)}
-          />
-        </div>
-
-        <SiteStrip onSummary={setSites} />
-
-        {/* Инструменты — одна полоса, а не четыре отдельные карточки */}
-        <LzPanel className="grid grid-cols-2 lg:grid-cols-4">
-          {tools.map((a, i) => (
-            <button
-              key={a.title}
-              type="button"
-              onClick={a.onClick}
-              className={cn(
-                'group flex min-w-0 cursor-pointer items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-foreground/[0.04]',
-                i > 0 && 'lg:border-l lg:border-foreground/[0.07]',
-                i % 2 === 1 && 'border-l border-foreground/[0.07]',
-                i > 1 && 'border-t border-foreground/[0.07] lg:border-t-0'
-              )}
-            >
-              <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary [&_svg]:size-4">{a.icon}</span>
-              <span className="min-w-0 flex-1">
-                <span className="block truncate text-[13px] font-semibold text-foreground">{a.title}</span>
-                <span className="block truncate text-[11px] text-muted-foreground">{a.sub}</span>
-              </span>
-              <ChevronRight className="size-4 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5" />
-            </button>
-          ))}
-        </LzPanel>
+          />),
+          sites: <SiteStrip onSummary={setSites} />,
+          ...shortcuts
+          }}
+        </Dashboard>
 
         <RescueDialog open={diagOpen} onClose={() => setDiagOpen(false)} />
-        <NetSpeedDialog open={speedOpen} onClose={() => setSpeedOpen(false)} vpnOn={incyOn} />
+        {speedDialog}
 
         {/* Версия, обновления, поддержка */}
         <div className="ml-auto flex w-fit items-center justify-end gap-1 rounded-xl border border-border/50 bg-card/75 p-0.5 text-[11.5px] font-medium text-foreground/85 backdrop-blur-md">

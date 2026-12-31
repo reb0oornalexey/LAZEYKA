@@ -24,6 +24,9 @@ import { getIncyStatus, loadIncyNodes, loadIncySettings, appendLog } from './inc
 import { chainEligibility, getChainSession, planTopology } from './incy-topology'
 import { isXrayAvailable, zapretBundleDir } from '../utils/dirs'
 import { getZapretStatus } from './zapret'
+import { clashApiActive, clashRequest } from './incy-stats'
+import { matchCustomRule, routeOfChains } from './incy-connections'
+import { summarizeResources, observeSite, noRouteEvidence, routeLabels, httpFinding, type ResourceRequest } from './site-evidence'
 import { describeSystemDns } from './dns-doh'
 
 export type StepVerdict =
@@ -48,6 +51,7 @@ export interface HostProbe {
   dnsMs: number | null
   tcpMs: number | null
   tlsMs: number | null
+  httpStatus?:number
   ttfbMs: number | null
   error?: string
   verdict: StepVerdict
@@ -83,6 +87,9 @@ export interface SiteCheckResult {
   pageStatusCode: number | null
   pageTimedOut: boolean
   pageError?: string
+  resources:string[]
+  expectedRoute:string
+  observedRoute:string
   pageHosts: PageHost[]
   probes: HostProbe[]
   zapretRunning: boolean
@@ -247,7 +254,7 @@ function dnsBlockedText(host: string, info: SysDnsInfo, pub: string | null): { s
   if (info.providerId && FILTERING_PROVIDERS.has(info.providerId)) {
     return {
       source: 'filter',
-      text: `DNS ${info.providerName} не отдаёт ${host}${control} — это его фильтр рекламы и трекеров`
+      text: `DNS ${info.providerName} не отдаёт ${host}${control} — у этого сервера предусмотрена фильтрация, но её срабатывание не подтверждено`
     }
   }
   if (info.providerName) {
@@ -256,7 +263,7 @@ function dnsBlockedText(host: string, info: SysDnsInfo, pub: string | null): { s
   const who = info.servers.length ? ` (${info.servers.slice(0, 2).join(', ')})` : ''
   return {
     source: 'isp',
-    text: `DNS провайдера или роутера${who} не отдаёт ${host}${control} — провайдер блокирует сайт через DNS`
+    text: `DNS провайдера или роутера${who} не отдаёт ${host}${control} — причина ответа DNS неизвестна`
   }
 }
 
@@ -398,7 +405,7 @@ async function httpProbe(ts: tls.TLSSocket, host: string): Promise<HttpProbe> {
     status === 451 ||
     STUB_REDIRECT.test(location) ||
     (head.length < 12_000 && STUB_MARKERS.some((m) => lower.includes(m)))
-  if (stub) return { ttfbMs, stub, status, tcp16: false }
+  if (stub || status>=400) return { ttfbMs, stub, status, tcp16: false }
   // Сервер закрывает соединение после ответа — замер 16 КБ невозможен.
   if (/\r\nconnection:\s*close/i.test(head) || ts.destroyed) return { ttfbMs, stub, status, tcp16: false }
 
@@ -466,7 +473,7 @@ async function probeDirect(host: string, src: string | undefined, sysDns: SysDns
       base.error = `DNS не ответил вовремя (${sys.err?.message ?? 'нет ответа'}); у публичного DNS адрес есть: ${pub}`
     } else {
       base.verdict = 'dns-failed'
-      base.error = notFound ? 'такого домена нет ни у одного DNS' : sys.err?.message ?? 'нет ответа'
+      base.error = notFound ? 'проверенные DNS не вернули адрес' : sys.err?.message ?? 'нет ответа'
     }
     return base
   }
@@ -495,7 +502,7 @@ async function probeDirect(host: string, src: string | undefined, sysDns: SysDns
       const alt = await tlsAttempt(pub, host, src, false)
       if (alt.ok) {
         base.verdict = 'dns-spoofed'
-        base.error = `DNS отдаёт ${base.ip}, а настоящий адрес ${pub} — DNS подменяет адрес сайта`
+        base.error = `DNS отдаёт ${base.ip}, а по адресу ${pub} от публичного DNS соединение удалось. Причина различия адресов не установлена`
         return base
       }
     }
@@ -523,7 +530,7 @@ async function probeDirect(host: string, src: string | undefined, sysDns: SysDns
         const alt = await tlsAttempt(pub, host, src, false)
         if (alt.ok) {
           base.verdict = 'dns-spoofed'
-          base.error = `DNS отдаёт ${base.ip}, а настоящий адрес ${pub} — DNS подменяет адрес сайта`
+          base.error = `DNS отдаёт ${base.ip}, а по адресу ${pub} от публичного DNS соединение удалось. Причина различия адресов не установлена`
           return base
         }
       }
@@ -544,9 +551,15 @@ async function probeDirect(host: string, src: string | undefined, sysDns: SysDns
   try {
     const h = await httpProbe(ts, host)
     base.ttfbMs = h.ttfbMs
+    base.httpStatus=h.status
     if (h.stub) {
       base.verdict = 'isp-stub'
-      base.error = `вместо сайта пришла страница блокировки провайдера${h.status ? ` (HTTP ${h.status})` : ''}`
+      base.error = `ответ содержит признаки ограничения доступа${h.status ? ` (HTTP ${h.status})` : ''}`
+      return base
+    }
+    if (h.status&&h.status>=400){
+      base.verdict='server-error'
+      base.error='HTTP '+h.status+'. '+httpFinding(h.status)
       return base
     }
     if (h.ttfbMs == null) {
@@ -557,7 +570,7 @@ async function probeDirect(host: string, src: string | undefined, sysDns: SysDns
     if (h.tcp16) {
       base.verdict = 'tcp16-blocked'
       base.confidence = 'medium'
-      base.error = 'соединение замирает после ~16 КБ данных — провайдер режет этот хостинг/CDN по адресу (блокировка «16–20 КБ»)'
+      base.error = 'соединение замирает после ~16 КБ данных — причина остановки не подтверждена'
       return base
     }
     const total = (base.dnsMs ?? 0) + (base.tcpMs ?? 0) + (base.tlsMs ?? 0) + h.ttfbMs
@@ -601,19 +614,20 @@ async function probeViaVpn(tc: TempCore, host: string): Promise<{ ms: number | n
 
 // ---- загрузка страницы в скрытом окне ---------------------------------------
 
-async function loadPage(url: string): Promise<{
+async function loadPage(url: string, onStart?: () => void): Promise<{
   loadMs: number | null
   documentMs: number | null
   pageStatusCode: number | null
   timedOut: boolean
   error?: string
   hosts: PageHost[]
+  resources:string[]
 }> {
   const partition = `site-check-${Date.now()}`
   const ses = electronSession.fromPartition(partition, { cache: false })
   // UA без «Electron/LAZEYKA» — иначе Cloudflare часто показывает проверку.
   ses.setUserAgent(app.userAgentFallback.replace(/\s?(Electron|lazeyka|LAZEYKA)\/\S+/gi, ''))
-  const reqs = new Map<number, { host: string; standardHttps: boolean; start: number; end?: number; failed?: boolean }>()
+  const reqs = new Map<number, ResourceRequest & {standardHttps:boolean}>()
   const t0 = Date.now()
   let docReadyAt: number | null = null
   let pageStatusCode: number | null = null
@@ -621,7 +635,8 @@ async function loadPage(url: string): Promise<{
     try {
       const url = new URL(d.url)
       if (url.protocol === 'http:' || url.protocol === 'https:') {
-        reqs.set(d.id, { host: url.hostname, standardHttps: url.protocol === 'https:' && !url.port, start: Date.now() })
+        if (d.resourceType === 'mainFrame') onStart?.()
+        reqs.set(d.id, { kind:d.resourceType,host: url.hostname, standardHttps: url.protocol === 'https:' && !url.port, start: Date.now() })
       }
     } catch {
       /* data:, blob: */
@@ -631,13 +646,18 @@ async function loadPage(url: string): Promise<{
   ses.webRequest.onCompleted((d) => {
     if (d.resourceType === 'mainFrame') pageStatusCode = d.statusCode
     const r = reqs.get(d.id)
-    if (r) r.end = Date.now()
+    if(r){
+      r.end=Date.now()
+      r.status=d.statusCode
+      r.failed=d.statusCode>=400
+    }
   })
   ses.webRequest.onErrorOccurred((d) => {
     const r = reqs.get(d.id)
     if (r) {
       r.end = Date.now()
-      r.failed = !/ERR_ABORTED/.test(d.error)
+      r.cancelled=/ERR_ABORTED/.test(d.error)
+      r.failed=!r.cancelled
     }
   })
 
@@ -715,6 +735,7 @@ async function loadPage(url: string): Promise<{
     pageStatusCode,
     timedOut,
     error: typeof pageStatusCode === 'number' && pageStatusCode >= 400 ? undefined : error,
+    resources:summarizeResources(reqs.values(),now),
     hosts: [...by.values()].sort((a, b) => b.hanging - a.hanging || b.maxMs - a.maxMs)
   }
 }
@@ -743,7 +764,33 @@ export async function checkSite(input: string): Promise<SiteCheckResult> {
     ? 'Не удалось определить физический адаптер для прямого сравнения. Показан результат загрузки страницы.'
     : 'Пошаговое сравнение DNS, TCP и TLS доступно для HTTPS на порту 443. Загрузка проверена по введённому адресу.'
 
-  const page = await loadPage(url)
+  const rules = loadIncySettings().customRoutingRules ?? []
+  const address = host.replace(/^\[|\]$/g, '')
+  const rule = (Object.keys(routeLabels) as (keyof typeof routeLabels)[]).find(route =>
+    matchCustomRule(address, '', route, rules)
+  )
+  const running = incy.state === 'running'
+  const expectedRoute = !running ? 'INCY выключен'
+    : incy.connectionMode === 'only_proxy' ? 'Прокси только для настроенных приложений'
+    : rule ? (net.isIP(address) ? 'Правило IP · ' : 'Правило домена · ') + routeLabels[rule]
+    : incy.exitLagActive ? 'Зависит от списка приложений ExitLag'
+    : incy.routingMode === 'direct' ? 'Режим «Напрямую»'
+    : incy.routingMode === 'global' ? 'Общий режим VPN' : 'Зависит от правил маршрутизации'
+  const observer = running && clashApiActive() ? observeSite(
+    target,
+    async () => (await clashRequest('/connections', 'GET', 800))?.connections,
+    routeOfChains
+  ) : undefined
+  let observedRoute = noRouteEvidence + (running ? ' · список соединений ядра недоступен' : ' · INCY выключен')
+  const page = await loadPage(url, observer?.start).finally(async () => {
+    if (observer) observedRoute = await observer.finish()
+  })
+  const after = getIncyStatus()
+  if (incy.connectedAt !== after.connectedAt || incy.state !== after.state ||
+    incy.activeNodeId !== after.activeNodeId || incy.connectionMode !== after.connectionMode ||
+    incy.routingMode !== after.routingMode || incy.exitLagActive !== after.exitLagActive) {
+    observedRoute = 'Подключение изменилось во время проверки'
+  }
   const problemHosts = page.hosts
     .filter((h) => h.standardHttps && h.host !== host && (h.hanging > 0 || h.failed > 0 || h.maxMs > SLOW_MS))
     .slice(0, 6)
@@ -803,26 +850,26 @@ export async function checkSite(input: string): Promise<SiteCheckResult> {
         if (p.dnsSource === 'hosts')
           return `${p.host}: ${p.error}. Это запись в вашем файле hosts (её добавила какая-то программа или блокировщик рекламы). Уберите её, если сайт нужен.`
         if (p.dnsSource === 'filter')
-          return `${p.host}: ${p.error}. Обычно это реклама или аналитика, и сайт работает без неё. Zapret тут не поможет; если без домена что-то ломается — смените DNS в настройках.`
+          return `${p.host}: ${p.error}. Сравните с другим DNS, если этот домен необходим сайту.`
         return `${p.host}: ${p.error}. Zapret тут не поможет — включите шифрованный DNS (DoH) в настройках, например Cloudflare или DNS-AI.${vpn}`
       case 'dns-spoofed':
         return `${p.host}: ${p.error}. Включите шифрованный DNS (DoH) в настройках.${vpn}`
       case 'dns-failed':
         return `${p.host}: ${p.error}.`
       case 'tcp-blocked':
-        return `${p.host}: не устанавливается даже соединение с ${p.ip} — заблокирован IP-адрес или сервер недоступен. Zapret тут обычно не помогает, нужен VPN.${vpn}`
+        return `${p.host}: не удалось установить TCP-соединение с ${p.ip}. Причина по одному замеру неизвестна.${vpn}`
       case 'dpi-blocked':
         return `${p.host}: ${p.error} — результат указывает на возможную фильтрацию по имени (DPI).${z}${vpn}`
       case 'tls-failed':
         return `${p.host}: ${p.error}.${vpn}`
       case 'tcp16-blocked':
-        return `${p.host}: ${p.error}. Zapret это обычно не лечит — нужен VPN.${vpn}`
+        return `${p.host}: ${p.error}. Сравните с повторным замером.${vpn}`
       case 'isp-stub':
         return `${p.host}: ${p.error}.${z}${vpn}`
       case 'slow':
-        return `${p.host}: открывается, но медленно (${(p.dnsMs ?? 0) + (p.tcpMs ?? 0) + (p.tlsMs ?? 0) + (p.ttfbMs ?? 0)} мс) — похоже на замедление у провайдера или медленный сервер/CDN.${vpn}`
+        return `${p.host}: открывается, но медленно (${(p.dnsMs ?? 0) + (p.tcpMs ?? 0) + (p.tlsMs ?? 0) + (p.ttfbMs ?? 0)} мс). Сравните время каждого этапа ниже.${vpn}`
       case 'server-error':
-        return `${p.host}: ${p.error ?? 'сервер не ответил'} — путь до сервера живой, проблема на стороне сайта.${vpn}`
+        return `${p.host}: ${p.error ?? 'сервер не ответил'}.${vpn}`
       default:
         return null
     }
@@ -836,16 +883,19 @@ export async function checkSite(input: string): Promise<SiteCheckResult> {
     verdict.unshift(
       `Страница загружалась ${page.timedOut ? 'дольше 35 с' : `${Math.round((page.loadMs ?? 0) / 1000)} с`}.` +
         (blockers.length
-          ? ` Она ждёт ответа от: ${blockers.map((b) => b.host).join(', ')} — эти запросы ещё не ответили.`
+          ? ` Ещё не завершились запросы к доменам ${blockers.map((b) => b.host).join(', ')}. Их влияние на загрузку страницы не установлено.`
           : '')
     )
   } else if (page.pageStatusCode !== null && page.pageStatusCode >= 400) {
     verdict.unshift(`Сайт ответил HTTP ${page.pageStatusCode} на запрос страницы.`)
   } else if (page.loadMs != null) {
-    const onlyDnsFilter = probes.every((p) => p.verdict === 'ok' || (p.verdict === 'dns-blocked' && p.dnsSource !== 'isp'))
+    const failures=page.hosts.reduce((sum,h)=>sum+h.failed,0)
+    const pending=page.hosts.reduce((sum,h)=>sum+h.hanging,0)
+    if(failures||pending)verdict.push('Ошибок загрузки — '+failures+'. Незавершённых запросов — '+pending+'.')
+    const onlyDnsFilter = !failures&&!pending&&probes.length>0&&probes.every((p) => p.verdict === 'ok' || (p.verdict === 'dns-blocked' && p.dnsSource !== 'isp'))
     verdict.unshift(
       `Страница загрузилась за ${(page.loadMs / 1000).toFixed(1)} с` +
-        (verdict.length === 0 ? ', проблем не найдено.' : onlyDnsFilter ? ' — нормально; ниже только то, что режет DNS-фильтр или файл hosts.' : '.')
+        (verdict.length === 0 ? '. Загрузка страницы не проверяет вход в аккаунт или воспроизведение видео.' : onlyDnsFilter ? ' — нормально; ниже только то, что режет DNS-фильтр или файл hosts.' : '.')
     )
   }
   if (page.error) verdict.unshift(`Страница не открылась: ${page.error}.`)
@@ -865,6 +915,7 @@ export async function checkSite(input: string): Promise<SiteCheckResult> {
     pageStatusCode: page.pageStatusCode,
     pageTimedOut: page.timedOut,
     pageError: page.error,
+    resources:page.resources,expectedRoute,observedRoute,
     pageHosts: page.hosts.slice(0, 25),
     probes,
     zapretRunning,

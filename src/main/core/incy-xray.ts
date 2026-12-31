@@ -31,6 +31,7 @@ import {
   type FragmentShape,
   type NoiseShape
 } from './incy-finalmask'
+import { flatXrayOutbound } from './incy-xray-settings'
 import { muxSkipReason, xrayOutboundSubject } from './incy-mux'
 
 export interface XrayBuildOptions {
@@ -371,6 +372,7 @@ function reuseProviderXrayOutbound(
   }
   if (!clone || typeof clone !== 'object' || typeof clone.protocol !== 'string') return null
 
+  clone = flatXrayOutbound(clone)
   clone.tag = 'proxy'
   // Hysteria работает поверх QUIC: mux и TCP-фрагментация к нему неприменимы.
   const isQuic = clone.protocol === 'hysteria'
@@ -415,19 +417,11 @@ function buildProxyOutbound(
       tag: 'proxy',
       protocol: 'vless',
       settings: {
-        vnext: [
-          {
-            address: node.server,
-            port: node.port,
-            users: [
-              {
-                id: node.uuid || '',
-                encryption: 'none',
-                ...(node.flow ? { flow: node.flow } : {})
-              }
-            ]
-          }
-        ]
+        address: node.server,
+        port: node.port,
+        id: node.uuid || '',
+        encryption: 'none',
+        ...(node.flow ? { flow: node.flow } : {})
       },
       streamSettings
     }
@@ -444,13 +438,11 @@ function buildProxyOutbound(
       tag: 'proxy',
       protocol: 'vmess',
       settings: {
-        vnext: [
-          {
-            address: node.server,
-            port: node.port,
-            users: [{ id: node.uuid || '', security: node.vmessCipher || 'auto', alterId: node.alterId || 0 }]
-          }
-        ]
+        address: node.server,
+        port: node.port,
+        id: node.uuid || '',
+        security: node.vmessCipher || 'auto',
+        alterId: node.alterId || 0
       },
       streamSettings
     }
@@ -464,7 +456,9 @@ function buildProxyOutbound(
       tag: 'proxy',
       protocol: 'trojan',
       settings: {
-        servers: [{ address: node.server, port: node.port, password: node.password || '' }]
+        address: node.server,
+        port: node.port,
+        password: node.password || ''
       },
       // У старых сохранённых trojan-узлов нет поля security: считаем TLS, но
       // строим блок целиком (с serverName), а не одну пометку «tls».
@@ -480,15 +474,11 @@ function buildProxyOutbound(
       tag: 'proxy',
       protocol: 'shadowsocks',
       settings: {
-        servers: [
-          {
-            address: node.server,
-            port: node.port,
-            method: node.method || 'aes-128-gcm',
-            password: node.password || '',
-            uot: true
-          }
-        ]
+        address: node.server,
+        port: node.port,
+        method: node.method || 'aes-128-gcm',
+        password: node.password || '',
+        uot: true
       }
     }
     applyXrayMux(outbound, settings)

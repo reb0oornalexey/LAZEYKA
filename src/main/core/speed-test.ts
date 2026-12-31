@@ -12,6 +12,9 @@
  *  - Яндекс Интернетометр — CDN Яндекса (зонды yandex.ru/internet).
  */
 import net from 'node:net'
+import { nodeStability } from './node-stability'
+import { speedRequest } from './speed-http'
+import { trackLoad } from './load-quality'
 import tls from 'node:tls'
 import { randomBytes } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -35,6 +38,7 @@ export interface NetSpeedProgress {
 }
 
 export interface NetSpeedResult {
+  stability?: import('../../shared/node-stability').NodeStability
   service: SpeedService
   server: string
   viaVpn: boolean
@@ -154,86 +158,6 @@ async function openTls(ep: Endpoint, socksPort: number | null, signal = run?.sig
   })
 }
 
-/**
- * Один HTTP/1.1-запрос по уже открытому соединению (keep-alive). Считает байты
- * тела через onBytes. Понимает Content-Length и chunked.
- */
-function httpRequest(
-  sock: tls.TLSSocket,
-  host: string,
-  method: 'GET' | 'POST',
-  path: string,
-  body: Buffer | null,
-  onBytes: (n: number) => void,
-  shouldStop: () => boolean,
-  signal?: AbortSignal
-): Promise<number> {
-  return new Promise((resolve, reject) => {
-    let head = Buffer.alloc(0)
-    let headerDone = false
-    let remaining = -1
-    let chunked = false
-    let status = 0
-    let done = false
-    const finish = (err?: Error): void => {
-      if (done) return
-      done = true
-      sock.off('data', onData)
-      sock.off('error', onErr)
-      sock.off('close', onClose)
-      signal?.removeEventListener('abort', onAbort)
-      if (err) reject(err)
-      else resolve(status)
-    }
-    const onErr = (e: Error): void => finish(e)
-    const onClose = (): void => finish(headerDone ? undefined : new Error('соединение закрыто'))
-    const onAbort = (): void => {
-      sock.destroy()
-      finish(signal?.reason ?? new Error('Замер остановлен'))
-    }
-    const onData = (d: Buffer): void => {
-      if (!headerDone) {
-        head = Buffer.concat([head, d])
-        const idx = head.indexOf('\r\n\r\n')
-        if (idx < 0) return
-        const text = head.subarray(0, idx).toString('latin1')
-        status = Number(/^HTTP\/1\.\d (\d{3})/.exec(text)?.[1] ?? 0)
-        const cl = /\r\ncontent-length:\s*(\d+)/i.exec(text)
-        chunked = /\r\ntransfer-encoding:\s*chunked/i.test(text)
-        remaining = cl ? Number(cl[1]) : -1
-        headerDone = true
-        d = head.subarray(idx + 4)
-        if (d.length === 0) {
-          if (remaining === 0) finish()
-          return
-        }
-      }
-      if (status >= 200 && status < 300) onBytes(d.length)
-      if (remaining >= 0) {
-        remaining -= d.length
-        if (remaining <= 0) return finish()
-      } else if (chunked && d.subarray(-5).toString('latin1') === '0\r\n\r\n') {
-        return finish()
-      }
-      if (shouldStop()) {
-        sock.destroy()
-        finish()
-      }
-    }
-    sock.on('data', onData)
-    sock.once('error', onErr)
-    sock.once('close', onClose)
-    if (signal?.aborted) return onAbort()
-    signal?.addEventListener('abort', onAbort, { once: true })
-    const headers =
-      `${method} ${path} HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: Mozilla/5.0 LAZEYKA\r\nAccept: */*\r\nConnection: keep-alive\r\n` +
-      (body ? `Content-Type: application/octet-stream\r\nContent-Length: ${body.length}\r\n` : '') +
-      '\r\n'
-    sock.write(headers)
-    if (body) sock.write(body)
-  })
-}
-
 // ---- планы сервисов ----------------------------------------------------------
 
 async function fetchJson<T>(url: string, socksPort: number | null): Promise<T> {
@@ -241,36 +165,14 @@ async function fetchJson<T>(url: string, socksPort: number | null): Promise<T> {
   const sock = await openTls({ host: u.hostname, port: Number(u.port) || 443 }, socksPort)
   try {
     const chunks: Buffer[] = []
-    await new Promise<void>((resolve, reject) => {
-      let head = true
-      sock.write(`GET ${u.pathname}${u.search} HTTP/1.1\r\nHost: ${u.hostname}\r\nUser-Agent: Mozilla/5.0 LAZEYKA\r\nAccept: application/json\r\nConnection: close\r\n\r\n`)
-      sock.on('data', (d: Buffer) => chunks.push(d))
-      sock.once('end', () => resolve())
-      sock.once('close', () => resolve())
-      sock.once('error', reject)
-      setTimeout(() => {
-        if (head) {
-          head = false
-          sock.destroy()
-        }
-      }, 12_000)
+    let bytes = 0
+    const signal = AbortSignal.any([run!.signal, AbortSignal.timeout(12_000)])
+    await speedRequest(sock, u.hostname, u.pathname + u.search, null, signal, (chunk) => {
+      bytes += chunk.length
+      if (bytes > 4 * 1024 * 1024) throw new Error('Список серверов слишком большой')
+      chunks.push(chunk)
     })
-    const raw = Buffer.concat(chunks).toString('utf8')
-    let body = raw.slice(raw.indexOf('\r\n\r\n') + 4)
-    if (/\r\ntransfer-encoding:\s*chunked/i.test(raw.slice(0, raw.indexOf('\r\n\r\n')))) {
-      // склеиваем куски chunked
-      let out = ''
-      let rest = body
-      for (;;) {
-        const nl = rest.indexOf('\r\n')
-        const size = parseInt(rest.slice(0, nl), 16)
-        if (!size) break
-        out += rest.slice(nl + 2, nl + 2 + size)
-        rest = rest.slice(nl + 2 + size + 2)
-      }
-      body = out
-    }
-    return JSON.parse(body) as T
+    return JSON.parse(Buffer.concat(chunks).toString('utf8')) as T
   } finally {
     sock.destroy()
   }
@@ -348,13 +250,15 @@ interface LoadMeasurement {
   onTraffic: () => void
 }
 
-async function measurePing(plan: Plan, socksPort: number | null): Promise<{ ping: number | null; jitter: number | null }> {
+async function measurePing(plan: Plan, socksPort: number | null): Promise<{ ping: number | null; jitter: number | null; attempts: number; replies: number }> {
   const sock = await openTls(plan.ping, socksPort)
   const samples: number[] = []
+  let attempts = 0
   try {
     for (let i = 0; i < 8 && !run?.signal.aborted; i++) {
       const t0 = performance.now()
-      await httpRequest(sock, plan.ping.host, 'GET', plan.ping.path, null, () => void 0, () => false)
+      attempts++
+      await speedRequest(sock, plan.ping.host, plan.ping.path, null, run?.signal)
       samples.push(performance.now() - t0)
       send({ phase: 'ping', progress: (i + 1) / 8 })
     }
@@ -363,12 +267,12 @@ async function measurePing(plan: Plan, socksPort: number | null): Promise<{ ping
   } finally {
     sock.destroy()
   }
-  if (samples.length < 2) return { ping: null, jitter: null }
+  if (samples.length < 2) return { ping: null, jitter: null, attempts, replies: samples.length }
   const rest = samples.slice(1).sort((a, b) => a - b) // первый — с прогревом
   const ping = rest[Math.floor(rest.length / 2)]
   const diffs = samples.slice(2).map((v, i) => Math.abs(v - samples[i + 1]))
   const jitter = diffs.length ? diffs.reduce((a, b) => a + b, 0) / diffs.length : null
-  return { ping: Math.round(ping), jitter: jitter == null ? null : Math.round(jitter) }
+  return { attempts, replies: samples.length, ping: Math.round(ping), jitter: jitter == null ? null : Math.round(jitter) }
 }
 
 /**
@@ -409,11 +313,11 @@ async function measureDownload(plan: Plan, socksPort: number | null, economy: bo
       try {
         sock = await openTls(ep, socksPort, load?.signal)
         while (!stop()) {
-          await httpRequest(sock, ep.host, 'GET', ep.path, null, (n) => {
+          await speedRequest(sock, ep.host, ep.path, null, load?.signal ?? run?.signal, ({ length: n }) => {
             total += n
             load?.onTraffic()
             if (performance.now() > warm) afterWarm += n
-          }, stop, load?.signal)
+          }, stop)
           if (sock.destroyed) break
         }
       } catch {
@@ -460,12 +364,9 @@ async function measureUpload(plan: Plan, socksPort: number | null, economy: bool
           // Кусок засчитывается, только когда сервер подтвердил приём кодом 2xx.
           // Раньше считался любой ответ: сервер, сразу отвечавший ошибкой, давал
           // «отдано 54 МБ» за секунду, а скорость отдачи выходила пустой.
-          if (load) {
-            queued += body.length
-            load.onTraffic()
-          }
-          const status = await httpRequest(s, ep.host, 'POST', ep.path(body.length), body, () => void 0, () => false, load?.signal)
-          if (status < 200 || status >= 300) throw new Error(`HTTP ${status}`)
+          if (load) queued += body.length
+          await speedRequest(s, ep.host, ep.path(body.length), body, load?.signal ?? run?.signal)
+          load?.onTraffic()
           total += body.length
           if (performance.now() > warm) afterWarm += body.length
           if (s.destroyed) break
@@ -537,9 +438,8 @@ async function sampleLatency(
         const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(4_000)])
         const record = warmed && ready()
         const started = performance.now()
-        const status = await httpRequest(sock, plan.ping.host, 'GET', plan.ping.path, null, () => {}, () => false, requestSignal)
-        if (status < 200 || status >= 300) throw new Error(`HTTP ${status}`)
-        if (record && !signal.aborted) samples.push(performance.now() - started)
+        await speedRequest(sock, plan.ping.host, plan.ping.path, null, requestSignal)
+        if (record && ready() && !signal.aborted) samples.push(performance.now() - started)
         warmed = true
       } catch {
         sock?.destroy()
@@ -567,13 +467,13 @@ async function bufferbloatDirection(
   const controller = new AbortController()
   const seconds = phase === 'download' ? DOWNLOAD_SECONDS : UPLOAD_SECONDS
   const phaseSignal = AbortSignal.any([signal, controller.signal, AbortSignal.timeout(seconds * 1000)])
-  let flowStart = Infinity
+  const flow = trackLoad()
   const options = {
     signal: phaseSignal,
     cap: (phase === 'download' ? 512 : 256) * 1024 ** 2,
-    onTraffic: () => { if (flowStart === Infinity) flowStart = performance.now() }
+    onTraffic: flow.record
   }
-  const latency = sampleLatency(plan, socksPort, phaseSignal, () => performance.now() - flowStart >= 500, Infinity)
+  const latency = sampleLatency(plan, socksPort, phaseSignal, flow.ready, Infinity)
   let mbps: number | null
   try {
     const r = phase === 'download'
@@ -585,8 +485,11 @@ async function bufferbloatDirection(
   }
   const samples = await latency
   signal.throwIfAborted()
-  const latencyMs = mbps !== null && samples.length >= 3 ? mean(samples) : null
+  const issue = flow.issue(mbps, samples.length)
+  const latencyMs = issue === null ? mean(samples) : null
   return {
+    samples: samples.length,
+    issue,
     latencyMs: latencyMs === null ? null : tenth(latencyMs),
     addedMs: latencyMs === null ? null : tenth(Math.max(0, latencyMs - idleMs)),
     mbps: mbps === null ? null : tenth(mbps)
@@ -617,6 +520,8 @@ export function runBufferbloatTest(): Promise<BufferbloatResult> {
           : null,
         server: plan.server,
         viaVpn,
+        idleSamples:idle.length,
+        at:Date.now(),
         idleMs: tenth(idleMs),
         download,
         upload
@@ -651,7 +556,14 @@ async function measureSpeed(
     const plan = await planFor(service, socksPort)
     signal.throwIfAborted()
     base.server = plan.server
-    const { ping, jitter } = await measurePing(plan, socksPort)
+    if (via) {
+      send({ phase: 'prepare', message: 'Проверяю ответы UDP через выбранный узел…' })
+      const udp = await nodeStability(via.socksPort, signal).catch(() => null)
+      signal.throwIfAborted()
+      base.stability = { udp, httpsAttempts: 0, httpsReplies: 0 }
+    }
+    const { ping, jitter, attempts, replies } = await measurePing(plan, socksPort)
+    if (base.stability) Object.assign(base.stability, { httpsAttempts: attempts, httpsReplies: replies })
     signal.throwIfAborted()
     base.pingMs = ping
     base.jitterMs = jitter

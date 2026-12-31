@@ -1,3 +1,5 @@
+import { Gift, Merge, MessageSquareReply } from 'lucide-react'
+import { DonationActions, type DonationAction } from './donation-actions'
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import { toast } from 'sonner'
 import {
@@ -30,6 +32,9 @@ import {
   adminDonDelete,
   adminDonSave,
   adminLevelsSave,
+  adminCardMinimum,
+  adminAward,
+  adminAchieve,
   DON_DEFAULT_LEVELS,
   DON_PALETTE,
   DON_METHOD_NAMES,
@@ -45,11 +50,16 @@ import {
 import { DonorChip, DonProgress, LevelLegend } from './donation-ui'
 import { MethodsEditor, methodsFromRows, rowsFromMethods, rowsValid, type MethodRow } from './admin-methods'
 import { MethodIcon } from './pay-icons'
+import { EditionEditor } from './edition-editor'
+import { RewardAccessPanel } from './reward-access-panel'
+import { LevelAppearance } from './level-look'
 import { ColorPick } from './admin-pickers'
 import { ClaimsPanel } from './admin-claims'
 import { StylesPanel } from './admin-styles'
 
-export type DonTab = 'list' | 'claims' | 'styles' | 'levels'
+import { Medal } from './achievement-gallery'
+import { achievements,tracks } from '../../../../shared/achievements'
+export type DonTab = 'rewards' | 'list' | 'claims' | 'styles' | 'levels'
 type Tab = DonTab
 
 import { AdminTabs, Field, Segmented, inputClass, insetClass } from './admin-section'
@@ -91,7 +101,6 @@ interface CampForm {
   descr: string
   methods: MethodRow[]
   starts: string
-  ends: string
   active: boolean
 }
 
@@ -102,7 +111,7 @@ const CampaignDialog: React.FC<{
   onClose: () => void
   onSaved: (d: DonationsAdmin) => void
 }> = ({ open, camp, defaultLink, onClose, onSaved }) => {
-  const blank = (): CampForm => ({ title: '', goal: '', cur: '₽', descr: '', methods: defaultLink ? rowsFromMethods([{ name: DON_METHOD_NAMES[guessMethodIcon(defaultLink)], url: defaultLink, icon: guessMethodIcon(defaultLink) }]) : [], starts: '', ends: '', active: true })
+  const blank = (): CampForm => ({ title: '', goal: '', cur: '₽', descr: '', methods: defaultLink ? rowsFromMethods([{ name: DON_METHOD_NAMES[guessMethodIcon(defaultLink)], url: defaultLink, icon: guessMethodIcon(defaultLink) }]) : [], starts: '', active: true })
   const [f, setF] = useState<CampForm>(blank)
   const [busy, setBusy] = useState(false)
   useEffect(() => {
@@ -116,7 +125,6 @@ const CampaignDialog: React.FC<{
             descr: camp.descr,
             methods: rowsFromMethods(camp.methods),
             starts: camp.starts ? toLocal(camp.starts, false) : '',
-            ends: camp.ends ? toLocal(camp.ends, false) : '',
             active: camp.active
           }
         : blank()
@@ -126,10 +134,8 @@ const CampaignDialog: React.FC<{
   const set = <K extends keyof CampForm>(k: K, v: CampForm[K]): void => setF((x) => ({ ...x, [k]: v }))
   const goal = parseAmount(f.goal)
   const linkOk = rowsValid(f.methods)
-  const ends = fromLocal(f.ends)
   const starts = fromLocal(f.starts)
-  const datesOk = !(starts && ends && ends <= starts)
-  const ok = f.title.trim().length > 0 && goal !== null && f.cur.trim().length > 0 && linkOk && datesOk
+  const ok = f.title.trim().length > 0 && goal !== null && f.cur.trim().length > 0 && linkOk
 
   const save = async (): Promise<void> => {
     if (!ok || goal === null) return
@@ -145,8 +151,7 @@ const CampaignDialog: React.FC<{
         link: methodsFromRows(f.methods)[0]?.url ?? '',
         methods: methodsFromRows(f.methods),
         starts,
-        // «до 30 ноября» — включительно, до конца дня.
-        ends: ends ? ends + 24 * 60 * 60 * 1000 - 1 : null,
+        ends: null,
         active: f.active
       })
       toast.success(camp ? 'Сбор сохранён' : 'Сбор создан', { description: 'В программах обновится при следующем открытии «Поддержки» (до 10 минут).' })
@@ -201,9 +206,9 @@ const CampaignDialog: React.FC<{
         <Field label="Начало" optional help="До этого дня сбор не виден.">
           <input type="date" className={inputClass} value={f.starts} onChange={(e) => set('starts', e.target.value)} />
         </Field>
-        <Field label="Окончание" optional error={datesOk ? null : 'Позже начала'} help="Включительно. После — сбор скрывается.">
-          <input type="date" className={inputClass} value={f.ends} onChange={(e) => set('ends', e.target.value)} />
-        </Field>
+        <p className="self-center text-xs leading-relaxed text-muted-foreground">
+          Сбор открыт, пока вы сами его не завершите. Цель можно поднять в любой момент. Сумма и список участников сохранятся.
+        </p>
       </div>
       <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-foreground/[0.08] bg-foreground/[0.025] px-3 py-2.5">
         <span className="text-xs">
@@ -312,18 +317,138 @@ const DonationDialog: React.FC<{
 
 // ---- Уровни цвета --------------------------------------------------------------------------------
 
-const LevelsEditor: React.FC<{ data: DonationsAdmin; onSaved: (d: DonationsAdmin) => void }> = ({ data, onSaved }) => {
-  const [rows, setRows] = useState<{ from: string; name: string; color: string }[]>([])
+function CardMinimum({value, saved}:{value:number; saved:(d:DonationsAdmin)=>void}) {
+  const [amount, setAmount] = useState(String(value))
   const [busy, setBusy] = useState(false)
-  const reset = useCallback(() => setRows(data.levels.map((l) => ({ from: String(l.from), name: l.name, color: l.color }))), [data.levels])
+  const n = Number(amount)
+  return <div className={cn(insetClass,'flex flex-wrap items-center gap-3 p-3')}>
+    <label htmlFor="don-min" className="min-w-48 flex-1 text-xs"><b>Карточка и достижения от суммы, ₽</b>
+      <span className="mt-1 block leading-relaxed text-muted-foreground">Суммируются подтверждённые рублёвые переводы одной установки за всё время. При повышении порога доступ ниже него исчезнет. Ручная выдача сохранится.</span>
+    </label>
+    <input id="don-min" className={cn(inputClass,'w-24')} inputMode="numeric" value={amount} onChange={e=>setAmount(e.target.value.replace(/\D/g,'').slice(0,8))}/>
+    <Button size="sm" disabled={busy || n===value || n<1 || n>10000000} onClick={async()=>{
+      setBusy(true)
+      try {saved(await adminCardMinimum(n));toast.success('Порог сохранён')} catch(e){toast.error(msg(e))} finally {setBusy(false)}
+    }}>Сохранить порог</Button>
+  </div>
+}
+
+const donorLabel = (d:DonItemAdmin) => d.owner ? 'Код ' + d.owner : 'Без привязки · перевод №' + d.id
+
+function RewardsConsole({data,saved,reward}:{data: DonationsAdmin; saved:(d:DonationsAdmin)=>void; reward:(row:DonItemAdmin)=>void}) {
+  const [query,setQuery]=useState('')
+  const [filter,setFilter]=useState('all')
+  const [grant,setGrant]=useState<DonItemAdmin>()
+  const [choice,setChoice]=useState('')
+  const [category,setCategory]=useState('app')
+  const [edit,setEdit]=useState<DonItemAdmin>()
+  const [title,setTitle]=useState('')
+  const [limit,setLimit]=useState(24)
+  const [busy,setBusy]=useState(false)
+  const groups = useMemo(()=>{
+    const result = new Map<number,{key:number;name:string; rows:DonItemAdmin[]; total:number; card:boolean}>()
+    const currencies = new Map(data.campaigns.map(c=>[c.id,c.cur]))
+    for(const d of data.donations){
+      // A short code is only a label. Two owners can share the same six characters.
+      const key=d.person || -d.id
+      const group=result.get(key) || {key,name:donorLabel(d),rows:[],total:0,card:false}
+      group.rows.push(d)
+      if(/^(₽|rub|руб[.]?)$/iu.test(currencies.get(d.camp)?.trim() || '')) group.total=Math.round((group.total+d.amount)*100)/100
+      if(d.card || d.award || (d.person && data.granted?.[d.person]?.length)) group.card=true
+      result.set(key,group)
+    }
+    const needle=query.trim().toLowerCase()
+    return [...result.values()].filter(g=>g.rows.some(d=>(filter==='all'||d.gift===filter) &&
+      [d.nick,d.original,d.owner,g.name].some(v=>v?.toLowerCase().includes(needle))))
+  },[data,query,filter])
+  const submit=async()=>{
+    if(!edit || busy) return
+    setBusy(true)
+    try { saved(await adminAward(edit,title.trim())); setEdit(undefined); toast.success('Значок обновлён') }
+    catch(e){toast.error(msg(e))}
+    finally{setBusy(false)}
+  }
+  return <div data-rewards-console className="space-y-3">
+    <RewardAccessPanel enabled={!!data.accessControl} />
+    <CardMinimum key={data.cardMinimum} value={data.cardMinimum!} saved={saved}/>
+    <p className="text-xs leading-relaxed text-muted-foreground">За 1 000 ₽ суммарно открывается одна смена стиля, за 3 000 ₽ — постоянная. Ручные подарки учитываются отдельно. Код установки виден в «Наградах» и в уведомлениях Telegram.</p>
+    <div className="flex flex-wrap items-center gap-2">
+      <input className={cn(inputClass,'min-w-48 flex-1')} value={query} onChange={e=>setQuery(e.target.value)} placeholder="Ник или код установки"/>
+      <Segmented label="Подарок автора" size="xs" value={filter} onChange={setFilter} items={[['all','Все'],['none','Не выдавался'],['sent','Ждёт выбора'],['used','Использован']]}/>
+    </div>
+    {groups.slice(0,limit).map(g=>{
+      const first=g.rows[0]
+      return <details key={g.key} className={cn(insetClass,'p-3 text-xs')}>
+        <summary className="cursor-pointer">
+          {first.person && data.ranks?.[first.person] ? <b className="mr-2 text-primary">№{data.ranks[first.person]} в проекте</b>:null}<strong>{first.original || first.nick}</strong> · <span className="font-mono text-primary">{g.name}</span> · {money(g.total,'₽')} · переводов {g.rows.length}
+          <span className="ml-2 text-muted-foreground">{!first.person?'Сверьте получателя':g.total>=3000?'Без ограничений':g.total>=1000&&!first.bonusUsed?'Есть смена стиля':g.card||g.total>=data.cardMinimum!?'Карточка открыта':'До карточки '+money(data.cardMinimum!-g.total,'₽')}</span>
+        </summary>
+        {first.person ? <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+          <span className="text-muted-foreground">Выдано вручную · {data.granted?.[first.person]?.length||0}</span>
+          <Button size="xs" variant="outline" onClick={()=>{setGrant(first);setChoice('');setCategory('app')}}>Выдать достижения</Button>
+        </div>:null}
+        {g.rows.filter(d=>filter==='all'||d.gift===filter).map(d=><div key={d.id} className="mt-3 flex flex-wrap items-center gap-2 border-t border-foreground/10 pt-2">
+          <span className="min-w-40 flex-1">№{d.id} · {d.original||d.nick} · {money(d.amount,data.campaigns.find(c=>c.id===d.camp)?.cur)}<br/>
+            <span className="text-muted-foreground">{d.award ? 'Значок «'+d.award+'» · ' : ''}{d.gift==='sent'?'Ждёт выбора':d.gift==='used'?'Стиль выбран':'Стиль не выдавался'}</span>
+          </span>
+          {d.person ? <Button size="xs" variant="outline" onClick={()=>{setEdit(d);setTitle(d.award||'')}}><Sparkles/>Значок</Button>:null}
+          <Button size="xs" onClick={()=>reward(d)}><Gift/>{d.person?'Ответ и подарки':'Привязать и выдать'}</Button>
+        </div>)}
+      </details>
+    })}
+    {!groups.length && <p className="text-xs text-muted-foreground">Нет подходящих переводов</p>}
+    {limit<groups.length && <Button variant="outline" size="sm" onClick={()=>setLimit(n=>n+24)}>Показать ещё</Button>}
+    {grant && <HubModal open onClose={()=>setGrant(undefined)} locked={busy} title="Выдать достижения" icon={Gift}
+      subtitle={(grant.original||grant.nick)+' · '+donorLabel(grant)}
+      footer={<Button data-admin-grant disabled={!choice||busy} onClick={async()=>{
+        setBusy(true)
+        try{saved(await adminAchieve(grant,choice));setGrant(undefined);toast.success('Награды выданы')}
+        catch(e){toast.error(msg(e))}finally{setBusy(false)}
+      }}>{choice==='all'?'Выдать все обычные':'Выдать'}</Button>}>
+      <div className="space-y-3">
+        <p className="text-xs leading-relaxed text-muted-foreground">Выдача откроет карточку. Время работы хранится у получателя. Здесь отмечены только выданные вручную награды.</p>
+        <div className="flex flex-wrap gap-1.5">
+          {Object.entries({...tracks,collection:'Коллекционер',support:'Поддержка',all:'Выдать все'}).map(([id,title])=>
+            <button type="button" className="lz-collection-tab" key={id} aria-pressed={category===id}
+              onClick={()=>{setCategory(id);setChoice(id==='all'?'all':'')}}>{title}</button>)}
+        </div>
+        {category==='all'?<div className="rounded-xl border border-primary/30 bg-primary/10 p-4 text-sm">
+          Выдать все {achievements.filter(a=>a.group!=='early').length} обычных достижений для «{grant.original||grant.nick}» ({donorLabel(grant)})? Отменить выдачу нельзя. Места в первой тройке и десятке останутся за первыми участниками.
+        </div>:<div className="grid max-h-[38vh] grid-cols-2 gap-2 overflow-y-auto p-1">
+          {achievements.filter(a=>a.group===category).map(a=>{
+            const done=data.granted?.[grant.person!]?.includes(a.id)
+            return <button type="button" data-grant={a.id} className="lz-achievement" aria-pressed={choice===a.id} key={a.id} disabled={done} onClick={()=>setChoice(a.id)}>
+              <Medal {...a} size={36}/>
+              <div className="min-w-0 text-left text-xs"><b>{a.title}</b><p className="text-[11px] text-muted-foreground">{done?'Уже выдано':a.hint}</p></div>
+            </button>
+          })}
+        </div>}
+      </div>
+    </HubModal>}
+    {edit && <HubModal open onClose={()=>setEdit(undefined)} locked={busy} title="Именной значок"  icon={Sparkles}
+      subtitle={(edit.original||edit.nick)+' · '+donorLabel(edit)} footer={<Button disabled={busy || title.trim()===(edit.award||'')} onClick={()=>void submit()}>{title.trim()?'Сохранить значок':'Убрать значок'}</Button>}>
+      <Field label="Название значка" help="Значок появится только у получателя и откроет карточку даже ниже порога. Очистите название для удаления.">
+        <input className={inputClass} value={title} onChange={e=>setTitle(e.target.value)} maxLength={40} placeholder="Помог выпустить 2.1"/>
+      </Field>
+    </HubModal>}
+  </div>
+}
+
+type LevelRow = Omit<DonLevel, 'from'> & { from:string }
+const levelRows = (levels:DonLevel[]):LevelRow[] => levels.map(l=>({...l, from:String(l.from)}))
+
+const LevelsEditor: React.FC<{ data: DonationsAdmin; onSaved: (d: DonationsAdmin) => void }> = ({ data, onSaved }) => {
+  const [rows, setRows] = useState<LevelRow[]>([])
+  const [busy, setBusy] = useState(false)
+  const reset = useCallback(() => setRows(levelRows(data.levels)), [data.levels])
   useEffect(reset, [reset])
   const palette = Object.keys(data.palette).length ? data.palette : DON_PALETTE
-  const parsed: DonLevel[] = rows.map((r) => ({ from: parseAmount(r.from) ?? NaN, name: r.name.trim(), color: r.color }))
+  const parsed: DonLevel[] = rows.map(r => ({...r, from:parseAmount(r.from) ?? NaN, name:r.name.trim()}))
   const sorted = [...parsed].sort((a, b) => a.from - b.from)
   const froms = parsed.map((l) => l.from)
   const dup = froms.some((v, i) => froms.indexOf(v) !== i)
   const valid = rows.length > 0 && parsed.every((l) => Number.isFinite(l.from) && l.name) && !dup
-  const dirty = JSON.stringify(rows) !== JSON.stringify(data.levels.map((l) => ({ from: String(l.from), name: l.name, color: l.color })))
+  const dirty = JSON.stringify(rows) !== JSON.stringify(levelRows(data.levels))
 
   const save = async (levels: DonLevel[] | null): Promise<void> => {
     setBusy(true)
@@ -336,7 +461,7 @@ const LevelsEditor: React.FC<{ data: DonationsAdmin; onSaved: (d: DonationsAdmin
       setBusy(false)
     }
   }
-  const setRow = (i: number, patch: Partial<{ from: string; name: string; color: string }>): void => setRows((rs) => rs.map((r, j) => (j === i ? { ...r, ...patch } : r)))
+  const setRow = (i: number, patch: Partial<LevelRow>): void => setRows((rs) => rs.map((r, j) => (j === i ? { ...r, ...patch } : r)))
 
   return (
     <div className="space-y-2.5">
@@ -345,7 +470,7 @@ const LevelsEditor: React.FC<{ data: DonationsAdmin; onSaved: (d: DonationsAdmin
         return (
           <div key={i} className={cn(insetClass, 'grid gap-2 p-2.5 sm:grid-cols-[8.5rem_minmax(0,1fr)_6.5rem_auto] sm:items-center')}>
             <div className="flex items-center">
-              <DonorChip nick={r.name.trim() || 'Ник'} levels={[{ from: 1, name: r.name, color: r.color }]} level={0} glow={isTop} size="sm" title="Так выглядит ник этого уровня" />
+              <DonorChip nick={r.name.trim() || 'Ник'} levels={[parsed[i]]} level={0} glow={r.halo ? r.halo !== 'off' : isTop} size="sm" title="Так выглядит ник этого уровня" />
             </div>
             <input className={cn(inputClass, 'h-8')} value={r.name} onChange={(e) => setRow(i, { name: e.target.value.slice(0, 24) })} placeholder="Название" aria-label="Название уровня" />
             <div className="relative">
@@ -362,7 +487,18 @@ const LevelsEditor: React.FC<{ data: DonationsAdmin; onSaved: (d: DonationsAdmin
               <Trash2 />
             </Button>
             <div className="sm:col-span-4">
+              <div className="mb-2 flex flex-wrap items-center gap-1">
+                <span className="mr-2 text-xs text-muted-foreground">Свечение рамки</span>
+                {(['auto','off','soft','bright'] as const).map((v,k)=>
+                  <Button key={v} size="xs" disabled={busy || !data.rewards} aria-pressed={(r.halo ?? 'auto')===v}
+                    variant={(r.halo ?? 'auto')===v?'default':'outline'} onClick={()=>setRow(i,{halo:v==='auto'?undefined:v})}>
+                    {['Авто','Нет','Мягкое','Яркое'][k]}
+                  </Button>)}
+              </div>
               <ColorPick value={r.color} onChange={(v) => v && setRow(i, { color: v })} palette={palette} />
+              {data.levelLooks && <fieldset disabled={busy}>
+                <LevelAppearance level={parsed[i]} glow={r.halo ? r.halo !== 'off' : isTop} change={look=>setRow(i,{look})}/>
+              </fieldset>}
             </div>
           </div>
         )
@@ -454,11 +590,10 @@ export const CampaignCard: React.FC<{ camp: DonCampaignAdmin; levels: DonLevel[]
               <CheckCircle2 className="size-3.5" /> цель собрана
             </span>
           )}
-          {(camp.starts || camp.ends) && (
+          {camp.starts && (
             <span className="inline-flex items-center gap-1">
               <CalendarClock className="size-3.5" />
               {camp.starts ? `с ${dayRu(camp.starts)} ` : ''}
-              {camp.ends ? `по ${dayRu(camp.ends)}` : ''}
             </span>
           )}
           {camp.methods.length ? (
@@ -500,6 +635,7 @@ export const AdminDonationsSection: React.FC<{
 }> = ({ data, loading, onData, tab: tabProp, onTab }) => {
   const [sel, setSel] = useState<number | null>(null)
   const [campDlg, setCampDlg] = useState<{ camp: DonCampaignAdmin | null } | null>(null)
+  const [donAction, setDonAction] = useState<DonationAction | null>(null)
   const [edit, setEdit] = useState<DonItemAdmin | null>(null)
   const [confirmDel, setConfirmDel] = useState<number | null>(null)
   const [confirmCamp, setConfirmCamp] = useState(false)
@@ -542,11 +678,12 @@ export const AdminDonationsSection: React.FC<{
 
   const camp = data?.campaigns.find((c) => c.id === sel) ?? null
   /** Личные стили ников — те же, что увидят все на «стене». */
+  const styleKey = (name:string, person?:number) => (person || 0) + ':' + name.trim().normalize('NFC').replace(/\s+/g,' ').toLowerCase()
   const styleMap = useMemo(() => {
     const m = new Map<string, DonStyle>()
     for (const x of data?.styles ?? []) {
-      const st: DonStyle = { ...(x.color ? { color: x.color } : {}), ...(x.emoji ? { emoji: x.emoji } : {}), ...(x.badge ? { badge: x.badge } : {}), ...(x.glow ? { glow: true as const } : {}) }
-      m.set(x.nick.toLowerCase(), st)
+      const st: DonStyle = { font: x.font, effect: x.effect, tint: x.tint, decor: x.decor, ...(x.color ? { color: x.color } : {}), ...(x.emoji ? { emoji: x.emoji } : {}), ...(x.badge ? { badge: x.badge } : {}), ...(x.glow ? { glow: true as const } : {}) }
+      m.set(styleKey(x.nick,x.person), st)
     }
     return m
   }, [data?.styles])
@@ -557,14 +694,24 @@ export const AdminDonationsSection: React.FC<{
   const list = useMemo(() => {
     if (!data || !camp) return []
     const needle = q.trim().toLowerCase()
-    const l = data.donations.filter((d) => d.camp === camp.id && (!needle || d.nick.toLowerCase().includes(needle) || d.note.toLowerCase().includes(needle)))
+    const l = data.donations.filter((d) => d.camp === camp.id)
     const by: Record<Sort, (x: DonItemAdmin, y: DonItemAdmin) => number> = {
       new: (x, y) => y.at - x.at || y.id - x.id,
       old: (x, y) => x.at - y.at || x.id - y.id,
       big: (x, y) => y.amount - x.amount || y.at - x.at,
       small: (x, y) => x.amount - y.amount || y.at - x.at
     }
-    return l.sort(by[sort])
+    const groups = new Map<string,{key:string; rows:DonItemAdmin[]; total:number}>()
+    for (const d of l.sort(by[sort])) {
+      const key = styleKey(d.nick,d.wallOwner)
+      const group = groups.get(key) ?? {key,rows:[],total:0}
+      group.rows.push(d)
+      group.total = Math.round((group.total + d.amount)*100)/100
+      groups.set(key,group)
+    }
+    const result = [...groups.values()].filter(g=>!needle || g.key.includes(needle) || g.rows.some(d=>d.note.toLowerCase().includes(needle)))
+    if(sort==='big'||sort==='small') result.sort((a,b)=>(a.total-b.total)*(sort==='big'?-1:1))
+    return result
   }, [data, camp, q, sort])
 
   const add = async (): Promise<void> => {
@@ -639,6 +786,13 @@ export const AdminDonationsSection: React.FC<{
           </Button>
         }
       />
+      {data && data.campaigns.length > 0 && <div className="mt-3 flex flex-wrap items-center gap-3">
+        <Button data-open-access size="sm" onClick={()=>{
+          setTab('rewards')
+          requestAnimationFrame(()=>document.querySelector('[data-reward-access]')?.scrollIntoView({block:'center'}))
+        }}><Gift/>Выдать доступ к наградам</Button>
+        <span className="text-xs text-muted-foreground">Администраторам и другим пользователям по коду установки</span>
+      </div>}
       {data && data.campaigns.length > 1 && (
         <div className="mt-3 flex flex-wrap gap-1.5" role="tablist" aria-label="Сборы">
           {data.campaigns.map((c) => (
@@ -673,6 +827,7 @@ export const AdminDonationsSection: React.FC<{
         <LzPanel className="flex h-28 items-center justify-center text-[12px] text-muted-foreground">{loading ? <Loader2 className="size-4 animate-spin" /> : 'Нет данных'}</LzPanel>
       ) : !data.campaigns.length ? (
         <LzPanel className="p-4">
+          <RewardAccessPanel enabled={!!data.accessControl} />
           <EmptyState
             icon={<HandHeart />}
             title="Сборов пока нет"
@@ -721,15 +876,30 @@ export const AdminDonationsSection: React.FC<{
               { id: 'list', label: 'Пожертвования', icon: HandHeart },
               ...(data.hasClaims ? [{ id: 'claims' as const, label: 'Заявки', icon: Inbox, badge: waitN }] : []),
               { id: 'styles', label: 'Стили ников', icon: Sparkles },
-              { id: 'levels', label: 'Уровни цвета', icon: Palette }
+              { id: 'levels', label: 'Уровни цвета', icon: Palette },
+              {id:'rewards' as const,label:'Награды',icon:Gift}
             ]}
           />
 
+          {!data.rewards && tab !== 'levels' && (
+            <div className="flex items-start gap-2.5 rounded-xl border border-primary/20 bg-primary/5 p-3 text-xs leading-relaxed">
+              <Sparkles className="mt-0.5 size-4 shrink-0 text-primary" />
+              <div>
+                <p className="font-semibold">Предпросмотр новых возможностей</p>
+                <p className="mt-0.5 text-muted-foreground">Ответы, подарки, объединение переводов и новые эффекты можно попробовать. Для их сохранения и отправки нужно обновить сервер LAZEYKA Hub. Прежние функции доступны.</p>
+              </div>
+            </div>
+          )}
           {tab === 'claims' && <ClaimsPanel data={data} onSaved={apply} />}
           {tab === 'styles' && <StylesPanel data={data} onSaved={apply} />}
+          {tab === 'rewards' && !data.cardMinimum && <RewardAccessPanel enabled={false}/>}
+          {tab === 'rewards' && data.cardMinimum && <RewardsConsole data={data} saved={apply} reward={item=>setDonAction({item,mode:'reward'})}/>}
+          {tab === 'rewards' && camp && data.editions && <EditionEditor key={camp.id} data={data} camp={camp} saved={apply}/>}
           {tab === 'levels' && (
             <div className="space-y-2" data-tour="admin-donations-levels">
-              <p className="text-[12px] text-muted-foreground">Цвет ника на «стене» зависит от суммы вклада. Свой цвет — кнопкой с кружком или кодом #rrggbb.</p>
+              <p className="text-[12px] text-muted-foreground">Уровень зависит от общей суммы переводов участника в этом сборе. Выберите основной цвет или введите код #rrggbb.</p>
+              {!data.levelLooks && <p className="text-xs text-st-warn-text">Значки, рамки и второй цвет станут доступны после обновления Hub.</p>}
+
               <LevelsEditor data={data} onSaved={apply} />
             </div>
           )}
@@ -758,7 +928,7 @@ export const AdminDonationsSection: React.FC<{
                 <div className="flex items-center gap-2 border-t border-foreground/[0.07] pt-3">
                   <div className="min-w-0 flex-1">
                     <div className="mb-1 text-[11px] text-muted-foreground">Так будет на «стене»</div>
-                    <DonorChip nick={nick.trim() || 'Ник'} levels={levels} level={levelOf(levels, a ?? 0)} title="Предпросмотр" st={styleMap.get(nick.trim().toLowerCase())} />
+                    <DonorChip nick={nick.trim() || 'Ник'} levels={levels} level={levelOf(levels, a ?? 0)} title="Предпросмотр" st={styleMap.get(styleKey(nick))} />
                   </div>
                   <Button onClick={() => void add()} disabled={!canAdd}>
                     {busy ? <Loader2 className="animate-spin" /> : <Plus />} Добавить
@@ -791,15 +961,17 @@ export const AdminDonationsSection: React.FC<{
                 </div>
                 {list.length ? (
                   <div className="divide-y divide-foreground/[0.06] overflow-hidden rounded-xl border border-foreground/[0.08]">
-                    {list.slice(0, shown).map((d) => (
-                      <div key={d.id} className="group flex items-center gap-2 px-3 py-2 hover:bg-foreground/[0.03]">
-                        <div className="min-w-0 flex-1">
+                    {list.slice(0, shown).map(({key,rows,total}) => { const entries = rows.map((d) => (
+                      <div key={d.id} className="group flex flex-wrap items-center gap-2 px-3 py-2 hover:bg-foreground/[0.03]">
+                        <div className="min-w-[155px] flex-1">
                           <div className="flex min-w-0 items-center gap-2">
-                            <DonorChip nick={d.nick} levels={levels} level={d.level} size="sm" className="max-w-[60%]" st={styleMap.get(d.nick.toLowerCase())} />
+                            <DonorChip nick={d.nick} levels={levels} level={d.level} size="sm" className="max-w-[60%]" st={styleMap.get(styleKey(d.nick,d.wallOwner)) ?? styleMap.get(styleKey(d.nick))} />
                             <span className="shrink-0 text-[13px] font-bold tabular-nums">{money(d.amount, camp.cur)}</span>
                           </div>
                           <div className="mt-0.5 flex min-w-0 gap-2 text-[11px] text-muted-foreground">
                             <span className="shrink-0">{fmtDate(d.at)}</span>
+                            {d.person ? <span className="font-mono">{donorLabel(d)}</span>:null}
+                            {d.original && <span className="truncate">Раньше · {d.original}</span>}
                             {d.note && <span className="truncate italic">{d.note}</span>}
                           </div>
                         </div>
@@ -813,7 +985,12 @@ export const AdminDonationsSection: React.FC<{
                             </Button>
                           </div>
                         ) : (
-                          <div className="flex shrink-0 items-center gap-0.5 opacity-70 transition-opacity group-hover:opacity-100">
+                          <div className="ml-auto flex shrink-0 items-center gap-1">
+                              <Button size="icon-xs" variant="ghost" title="Объединить переводы" aria-label="Объединить переводы" onClick={() => setDonAction({ item: d, mode: 'merge' })} disabled={busy}><Merge /></Button>
+                              <Button size="icon-xs" variant="ghost" title={d.thanks ? 'Показать ответ' : 'Ответить'} aria-label="Ответить" onClick={() => setDonAction({ item: d, mode: 'reward' })} disabled={busy}><MessageSquareReply /></Button>
+                              <Button size="icon-xs" variant="ghost" className={!d.gift || d.gift === 'none' ? 'bg-primary/10 text-primary' : 'text-st-ok-text'} aria-label="Оформление ника"
+                                title={d.gift === 'used' ? 'Стиль уже выбран' : d.gift === 'sent' ? 'Приглашение отправлено' : 'Подарить одну смену стиля ника'}
+                                onClick={() => setDonAction({ item: d, mode: 'reward' })} disabled={busy}><Gift /></Button>
                             <Button size="icon-xs" variant="ghost" onClick={() => setEdit(d)} disabled={busy} aria-label="Изменить" title="Изменить">
                               <Pencil />
                             </Button>
@@ -823,7 +1000,17 @@ export const AdminDonationsSection: React.FC<{
                           </div>
                         )}
                       </div>
-                    ))}
+                    ))
+                      if (rows.length === 1) return entries
+                      return <details key={key} className="open:bg-foreground/[.025]">
+                        <summary className="flex cursor-pointer flex-wrap items-center gap-2 px-3 py-3 hover:bg-primary/5">
+                          <DonorChip nick={rows[0].nick} levels={levels} level={levelOf(levels,total)} st={styleMap.get(key) ?? styleMap.get(styleKey(rows[0].nick))} />
+                          <b className="text-sm">{money(total,camp.cur)}</b>
+                          <span className="ml-auto text-xs text-primary">Переводы · {rows.length} ⌄</span>
+                        </summary>
+                        {entries}
+                      </details>
+                    })}
                   </div>
                 ) : (
                   <div className="flex h-24 items-center justify-center rounded-xl border border-dashed border-foreground/15 text-[12px] text-muted-foreground">
@@ -844,6 +1031,7 @@ export const AdminDonationsSection: React.FC<{
       )}
 
       <CampaignDialog open={Boolean(campDlg)} camp={campDlg?.camp ?? null} defaultLink={data?.defaultLink ?? ''} onClose={() => setCampDlg(null)} onSaved={apply} />
+      {data && donAction && <DonationActions action={donAction} data={data} close={() => setDonAction(null)} saved={apply} />}
       {data && <DonationDialog item={edit} data={data} onClose={() => setEdit(null)} onSaved={apply} />}
       <HubModal
         open={confirmCamp && Boolean(camp)}

@@ -51,12 +51,12 @@ export interface SiteSummary {
 }
 
 const CHIP: Record<TileState, { label: string; box: string; text: string; dot: string; muted: boolean }> = {
-  ok: { label: 'открывается', box: 'border-foreground/[0.08] bg-foreground/[0.03]', text: 'text-st-ok-text', dot: 'bg-st-ok', muted: false },
-  slow: { label: 'медленно', box: 'border-st-warn/45 bg-st-warn/[0.07]', text: 'text-st-warn-text', dot: 'bg-st-warn', muted: false },
-  partial: { label: 'частично', box: 'border-st-warn/45 bg-st-warn/[0.07]', text: 'text-st-warn-text', dot: 'bg-st-warn', muted: false },
-  down: { label: 'не открывается', box: 'border-st-err/45 bg-st-err/[0.07]', text: 'text-st-err-text', dot: 'bg-st-err', muted: true },
-  region: { label: 'закрыт в регионе', box: 'border-st-err/45 bg-st-err/[0.07]', text: 'text-st-err-text', dot: 'bg-st-err', muted: true },
-  unchecked: { label: 'не проверялось', box: 'border-dashed border-foreground/[0.12]', text: 'text-muted-foreground', dot: 'bg-muted-foreground/50', muted: false }
+  ok: { label: 'открывается', box: 'border-foreground/[0.07] bg-foreground/[0.02]', text: 'text-muted-foreground', dot: 'bg-st-ok', muted: false },
+  slow: { label: 'медленно', box: 'border-foreground/[0.07] bg-foreground/[0.02]', text: 'text-muted-foreground', dot: 'bg-st-warn', muted: false },
+  partial: { label: 'частично', box: 'border-foreground/[0.07] bg-foreground/[0.02]', text: 'text-muted-foreground', dot: 'bg-st-warn', muted: false },
+  down: { label: 'не открывается', box: 'border-foreground/[0.07] bg-foreground/[0.02]', text: 'text-muted-foreground', dot: 'bg-st-err', muted: true },
+  region: { label: 'закрыт в регионе', box: 'border-foreground/[0.07] bg-foreground/[0.02]', text: 'text-muted-foreground', dot: 'bg-st-err', muted: true },
+  unchecked: { label: 'не проверялось', box: 'border-foreground/[0.07] bg-foreground/[0.02]', text: 'text-muted-foreground', dot: 'bg-muted-foreground/50', muted: false }
 }
 
 const MARK: Record<PointReport['state'], { sign: string; cls: string }> = {
@@ -68,10 +68,10 @@ const MARK: Record<PointReport['state'], { sign: string; cls: string }> = {
 }
 
 /** Подсказка при наведении: итог и каждая проверенная точка. */
-const SiteTip: React.FC<{ name: string; r: TileResult | undefined; clickable: boolean }> = ({ name, r, clickable }) => (
+const SiteTip: React.FC<{ name: string; r: TileResult | undefined; clickable: boolean; missing?:boolean }> = ({ name, r, clickable, missing }) => (
   <div className="max-w-80 space-y-1 text-left">
     <div className="text-[12px] font-semibold">{name}</div>
-    <div className="text-[11.5px] leading-snug opacity-90">{r ? r.detail : 'Ещё не проверялось'}</div>
+    <div className="text-[11.5px] leading-snug opacity-90">{r ? r.detail : missing ? 'В последней проверке нет результата. Нажмите «Проверить».' : 'Ещё не проверялось'}</div>
     {r?.note && <div className="text-[11px] leading-snug opacity-80">{r.note}</div>}
     {r?.points && r.points.length > 0 && (
       <ul className="space-y-0.5 pt-0.5">
@@ -90,7 +90,7 @@ const SiteTip: React.FC<{ name: string; r: TileResult | undefined; clickable: bo
 )
 
 /**
- * Лента «Что открывается» на главной: восемь сервисов в одну строку.
+ * Лента «Что открывается» на главной: проверки сервисов и игровых серверов.
  * Проверка — при открытии (если прошло больше 10 минут — решает main), по
  * кнопке «Проверить» и из мастера «Ничего не открывается?» (его результат
  * приходит сюда же событием diag:servicesUpdated). Сама по себе — никогда.
@@ -170,23 +170,23 @@ export const SiteStrip: React.FC<{ onSummary?: (s: SiteSummary) => void }> = ({ 
     <LzPanel data-tour="home-services" className="@container p-4">
       <LzSectionHead
         title="Что открывается"
-        hint="Показывает, что сейчас работает с вашего компьютера. У каждого сервиса проверяется то, без чего им не пользоваться: у Discord — сервер чата, у YouTube — видео, у Telegram — ответ его серверов. Наведите на значок, чтобы увидеть подробности. Нажмите на красный или жёлтый — программа найдёт причину."
+        hint="Показывает, что сейчас работает с вашего компьютера. У каждого сервиса проверяется то, без чего им не пользоваться: у Discord — сервер чата, у YouTube — видео, у Telegram — ответ его серверов. Наведите на значок, чтобы увидеть подробности. Наведите на GitHub, чтобы увидеть проверку загрузок, API и Git. Наведите на Supercell, чтобы увидеть результаты по играм. Для сайтов с ошибкой доступна диагностика."
         right={
           <>
-            <span className="text-[11px] text-muted-foreground">{busy ? 'проверяю…' : agoText(at)}</span>
-            <Button size="sm" variant="outline" className="h-8 gap-1.5 text-xs" onClick={() => void load(true)} disabled={busy}>
+            <span className="hidden @min-[360px]:inline text-[11px] text-muted-foreground">{busy ? 'проверяю…' : agoText(at)}</span>
+            <Button aria-label="Проверить сервисы" size="sm" variant="outline" className="h-8 gap-1.5 text-xs" onClick={() => void load(true)} disabled={busy}>
               {busy ? <Loader2 className="size-3.5 animate-spin" /> : <RefreshCw className="size-3.5" />}
-              Проверить
+              <span className="hidden @min-[300px]:inline">Проверить</span>
             </Button>
           </>
         }
       />
-      <div className="mt-3 flex flex-wrap gap-2">
+      <div className="mt-3 grid grid-cols-2 gap-1 @min-[160px]:grid-cols-3 @min-[250px]:grid-cols-5 @min-[350px]:grid-cols-2 @min-[350px]:gap-2 @min-[745px]:grid-cols-5 @min-[1550px]:grid-cols-10">
         {SERVICE_META.map((m) => {
           const r = results[m.id]
           const state: TileState = r?.state ?? 'unchecked'
           const t = CHIP[state]
-          const clickable = state === 'down' || state === 'region' || state === 'slow' || state === 'partial'
+          const clickable = m.id!=='supercell' && !r?.note?.includes('лимит запросов') && (state === 'down' || state === 'region' || state === 'slow' || state === 'partial')
           const domain = r?.checkDomain || m.siteDomain
           return (
             <Tooltip key={m.id}>
@@ -194,9 +194,10 @@ export const SiteStrip: React.FC<{ onSummary?: (s: SiteSummary) => void }> = ({ 
                 <button
                   type="button"
                   aria-label={`${m.name}: ${t.label}`}
+                  data-service={m.id}
                   onClick={clickable ? () => navigate(`/diagnostics?site=${encodeURIComponent(domain)}`) : undefined}
                   className={cn(
-                    'flex min-h-[46px] min-w-0 flex-auto items-center gap-2.5 rounded-xl border px-3 py-1.5 text-left transition-[filter,border-color,opacity]',
+                    'flex min-h-[39px] @min-[350px]:min-h-[46px] min-w-0 flex-auto items-center justify-center @min-[350px]:justify-start gap-2.5 rounded-xl border @min-[350px]:px-3 py-1.5 text-left transition-[filter,border-color,opacity]',
                     t.box,
                     clickable ? 'cursor-pointer hover:brightness-110' : 'cursor-default',
                     busy && 'opacity-60'
@@ -209,26 +210,26 @@ export const SiteStrip: React.FC<{ onSummary?: (s: SiteSummary) => void }> = ({ 
                       className={cn('absolute -right-1 -bottom-1 size-2.5 rounded-full border-2 border-[color:var(--background)]', t.dot)}
                     />
                   </span>
-                  <span className="min-w-0">
+                  <span className="hidden @min-[350px]:block min-w-0">
                     <span className={cn('block truncate text-[12.5px] font-semibold leading-tight', t.muted ? 'text-muted-foreground' : 'text-foreground')}>
                       {m.name}
                     </span>
-                    {(state !== 'ok' || r?.note) && (
-                      <span className={cn('block truncate text-[10.5px] leading-tight', t.text)}>{r?.note || t.label}</span>
+                    {(
+                      <span className={cn(m.id==='github'?'block text-[10.5px] leading-tight':'block truncate text-[10.5px] leading-tight', t.text)}>{!r && at ? 'Нет данных' : r?.note || t.label}</span>
                     )}
                   </span>
                 </button>
               </TooltipTrigger>
               <TooltipContent side="bottom">
-                <SiteTip name={m.name} r={r} clickable={clickable} />
+                <SiteTip name={m.name} r={r} missing={!!at && !r} clickable={clickable} />
               </TooltipContent>
             </Tooltip>
           )
         })}
       </div>
       {(anyRegion || anyPartial) && (
-        <div className="mt-2.5 space-y-0.5 text-[11px] leading-snug text-muted-foreground">
-          {anyRegion && <p>Закрыт в регионе — поможет DNS или VPN: проверьте вкладку «DNS», там есть проверка нейросетей.</p>}
+        <div className="hidden @min-[350px]:block mt-2.5 space-y-0.5 text-[11px] leading-snug text-muted-foreground">
+          {anyRegion && <p>Сервис сообщил об ограничении доступа. Подробности — при наведении.</p>}
           {anyPartial && <p>«Частично» — ответили не все точки или доступ нужно подтвердить в браузере. Подробности — при наведении.</p>}
         </div>
       )}

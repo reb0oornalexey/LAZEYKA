@@ -6,14 +6,17 @@ import { exec, execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { zapretBundleDir, tgwsCliPaths } from '../utils/dirs'
 import { isRunningAsAdmin } from '../utils/elevation'
+import { updateFetch } from './update-route'
+import { hostsSource, readFlowseal, records } from './flowseal-download'
 import { mergeLazeykaIpset } from './zapret-iplist'
 import { getAppConfig, patchAppConfig } from '../config'
+import { commitProfileConfig } from '../config/app'
 import { parseScQuery } from './zapret-logic'
-import { detectZapretEngine, strategyEngine } from './zapret-engine-kind'
-import { listStrategyFiles, validateStrategyName } from './zapret-strategy'
+import { detectZapretEngine } from './zapret-engine-kind'
+import { legacyStatus, retireLegacy } from './zapret-legacy'
 import { decodeConsole } from '../utils/console-decode'
 import { writeFileAtomic } from '../utils/atomic-write'
-import { macGetIpsetMode, macIpsetSnapshot, macMarkIpsetLoaded, macSetIpsetMode } from './zapret-mac'
+import { macGetIpsetMode, macIpsetSnapshot, macMarkIpsetLoaded, macSetIpsetMode, writeMacIpsetMode } from './zapret-mac'
 
 const execAsync = promisify(exec)
 
@@ -112,8 +115,11 @@ export function getGameFilterSettings(): GameFilterSettings {
   const res: GameFilterSettings = { mode: 'off', tcp: DEFAULT_GAME_PORTS, udp: DEFAULT_GAME_PORTS, rangesSupported, bundleVersion }
   const file = gameFilterFlagFile()
   if (!existsSync(file)) return res
-  let text = ''
-  try { text = readFileSync(file, 'utf-8') } catch { return res }
+  let text: string
+  try { text = readFileSync(file, 'utf-8') } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return res
+    throw new Error('Не удалось прочитать настройки Game Filter.', { cause: error })
+  }
   const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
   if (!rangesSupported) {
     // Старый service.bat берёт первую строку; всё, что не all/tcp — это UDP.
@@ -156,9 +162,31 @@ export function getGameFilterVars(): { GameFilter: string; GameFilterTCP: string
   }
 }
 
-export async function setGameFilterSettings(next: { mode?: GameFilterMode; tcp?: string; udp?: string }): Promise<GameFilterSettings> {
+export async function setGameFilterSettings(
+  next: { mode?: GameFilterMode; tcp?: string; udp?: string },
+  watcherBase?: GameFilterMode | null
+): Promise<GameFilterSettings> {
+  const mode = next.mode ?? getGameFilterMode()
+  const watcher = watcherBase === undefined ? {} : {
+    smartGameModeEnabled: watcherBase !== null,
+    smartGameFilterBase: watcherBase
+  }
+  await commitProfileConfig({ zapret: { gameFilterMode: mode } as ZapretConfig, ...watcher }, () => {
+    const file = gameFilterFlagFile()
+    const previous = existsSync(file) ? readFileSync(file) : null
+    writeGameFilterSettings({ ...next, mode })
+    return () => {
+      if (previous !== null) writeFileAtomic(file, previous)
+      else if (existsSync(file)) unlinkSync(file)
+    }
+  })
+  return getGameFilterSettings()
+}
+
+export function writeGameFilterSettings(next: { mode?: GameFilterMode; tcp?: string; udp?: string }): GameFilterMode {
   const cur = getGameFilterSettings()
   const mode = next.mode ?? cur.mode
+  if (!['off','all','tcp','udp'].includes(mode)) throw new Error('Неизвестный режим Game Filter')
   let tcp = cur.tcp
   let udp = cur.udp
   if (next.tcp !== undefined) {
@@ -183,18 +211,16 @@ export async function setGameFilterSettings(next: { mode?: GameFilterMode; tcp?:
       // пишем, чтобы свои порты не терялись при выключении.
       const content = `mode=${mode === 'off' ? 'disabled' : mode}\r\ntcp=${tcp}\r\nudp=${udp}\r\n`
       if (mode === 'off' && !custom) { if (existsSync(file)) unlinkSync(file) }
-      else writeFileSync(file, content, 'utf-8')
+      else writeFileAtomic(file, content)
     } else if (mode === 'off') {
       if (existsSync(file)) unlinkSync(file)
     } else {
-      writeFileSync(file, `${mode}\r\n`, 'utf-8')
+      writeFileAtomic(file, `${mode}\r\n`, 'utf-8')
     }
   } catch (e) {
-    throw new Error(`Не удалось изменить Game Filter: ${e instanceof Error ? e.message : String(e)}`)
+    throw new Error(`Не удалось изменить Game Filter: ${e instanceof Error ? e.message : String(e)}`, { cause: e })
   }
-  const cfg = await getAppConfig()
-  await patchAppConfig({ zapret: { ...(cfg.zapret as ZapretConfig), gameFilterMode: mode } })
-  return getGameFilterSettings()
+  return mode
 }
 
 export async function setGameFilterMode(mode: GameFilterMode): Promise<GameFilterMode> {
@@ -254,6 +280,15 @@ export function getIpsetFilterSnapshot(): IpsetFilterSnapshot {
 
 export async function setIpsetFilterMode(mode: IpsetFilterMode): Promise<IpsetFilterSnapshot> {
   if (process.platform === 'darwin') return macSetIpsetMode(mode)
+  writeIpsetFilterMode(mode)
+  const cfg = await getAppConfig()
+  await patchAppConfig({ zapret: { ...(cfg.zapret as ZapretConfig), ipsetMode: mode } })
+  return getIpsetFilterSnapshot()
+}
+
+export function writeIpsetFilterMode(mode: IpsetFilterMode): void {
+  if (!['none','loaded','any'].includes(mode)) throw new Error('Неизвестный режим IPset')
+  if (process.platform === 'darwin') return writeMacIpsetMode(mode)
   const file = ipsetListFile()
   const backup = ipsetBackupFile()
   const current = getIpsetFilterMode()
@@ -281,32 +316,17 @@ export async function setIpsetFilterMode(mode: IpsetFilterMode): Promise<IpsetFi
     }
   } catch (e) {
     if (e instanceof Error && e.message.startsWith('Нет сохранённого списка')) throw e
-    throw new Error(`Не удалось переключить IPset Filter: ${e instanceof Error ? e.message : String(e)}`)
+    throw new Error(`Не удалось переключить IPset Filter: ${e instanceof Error ? e.message : String(e)}`, { cause: e })
   }
 
-  const cfg = await getAppConfig()
-  await patchAppConfig({ zapret: { ...(cfg.zapret as ZapretConfig), ipsetMode: mode } })
-  return getIpsetFilterSnapshot()
 }
 
-const IPSET_URL =
-  'https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/refs/heads/main/.service/ipset-service.txt'
-
 export async function updateIpsetList(): Promise<IpsetFilterSnapshot> {
-  let text: string
-  try {
-    const res = await fetch(IPSET_URL, { headers: { 'User-Agent': 'LAZEYKA-Updater' } })
-    if (!res.ok) throw new Error(`HTTP ${res.status}`)
-    text = await res.text()
-  } catch (e) {
-    throw new Error(`Не удалось скачать ipset-список: ${e instanceof Error ? e.message : String(e)}`)
-  }
-  if (!text.trim()) throw new Error('Скачанный ipset-список пуст')
-
+  const text = await readFlowseal('ipset', updateFetch)
   const file = ipsetListFile()
   const backup = ipsetBackupFile()
   mkdirSync(path.dirname(file), { recursive: true })
-  writeFileSync(file, text, 'utf-8')
+  writeFileAtomic(file, text)
   if (existsSync(backup)) {
     try { unlinkSync(backup) } catch { /* best-effort */ }
   }
@@ -395,6 +415,10 @@ export function setActiveFake(target: 'discord' | 'game', fakeName: string): Act
     throw new Error('Папка bin Zapret не найдена')
   }
 
+  if (typeof fakeName !== 'string' || /[\\/:\0]/.test(fakeName) ||
+    !getActiveFakesState().available.some(item => item.name === fakeName)) {
+    throw new Error('Выберите файл из списка доступных вариантов Zapret')
+  }
   const sourceFile = path.join(binDir, `${fakeName}.bin`)
   if (!existsSync(sourceFile)) {
     throw new Error(`Файл фейка ${fakeName}.bin не найден`)
@@ -404,7 +428,7 @@ export function setActiveFake(target: 'discord' | 'game', fakeName: string): Act
   try {
     copyFileSync(sourceFile, destFile)
   } catch (e) {
-    throw new Error(`Не удалось скопировать фейк: ${e instanceof Error ? e.message : String(e)}`)
+    throw new Error(`Не удалось скопировать фейк: ${e instanceof Error ? e.message : String(e)}`, { cause: e })
   }
 
   return getActiveFakesState()
@@ -414,6 +438,7 @@ export function setActiveFake(target: 'discord' | 'game', fakeName: string): Act
 
 export interface ZapretServiceStatus {
   installed: boolean
+  owned?: boolean
   running: boolean
   strategyName: string | null
   windivertRunning: boolean
@@ -450,7 +475,7 @@ async function executeScriptWithAdmin(scriptContent: string): Promise<void> {
     const escaped = tmpScript.replace(/'/g, "''")
     try {
       await execAsync(
-        `powershell.exe -NoProfile -Command "Start-Process cmd.exe -ArgumentList '/c','\"\"${escaped}\"\"' -Verb RunAs -Wait"`,
+        `powershell.exe -NoProfile -Command "Start-Process cmd.exe -ArgumentList '/c','""${escaped}""' -Verb RunAs -Wait"`,
         { windowsHide: true, timeout: 60_000 }
       )
     } catch {
@@ -495,74 +520,6 @@ export function setYoutubeWsMode(mode: unknown) {
   return { ...settings, mode }
 }
 
-async function parseStrategyArgsForService(batPath: string, bundleDir: string): Promise<string> {
-  const content = readFileSync(batPath, 'utf-8')
-  const lines = content.split(/\r?\n/)
-  const binDir = path.join(bundleDir, 'bin')
-  const listsDir = path.join(bundleDir, 'lists')
-
-  let capture = false
-  let rawArgs = ''
-
-  for (let line of lines) {
-    line = line.trim()
-    if (!capture) {
-      if (strategyEngine(line)) {
-        capture = true
-        // Strip everything up to and including winws.exe" (with optional trailing quote)
-        rawArgs += line.replace(/^.*winws2?\.exe["'\s]*/i, '') + ' '
-      }
-    } else {
-      if (line.endsWith('^')) {
-        // Continuation line — strip trailing ^
-        rawArgs += line.replace(/\^+$/, '').trim() + ' '
-      } else if (!line.startsWith('::') && !line.startsWith('REM') && line) {
-        // Last argument line
-        rawArgs += line.trim() + ' '
-        break
-      }
-    }
-  }
-
-  // Expand GameFilter variables based on current settings
-  const gameVars = getGameFilterVars()
-  if (/%YoutubeWS(?:Options|Profile)%/i.test(rawArgs)) {
-    const ws = await runTool('cmd.exe', ['/d', '/c', 'call service.bat load_youtube_ws >nul & set YoutubeWS'], 5000, bundleDir)
-    if (ws.failed || !/^YoutubeWSMode=/im.test(ws.out)) {
-      throw new Error('Не удалось прочитать параметры YouTube WS из service.bat')
-    }
-    const luaDir = path.join(bundleDir, 'lua')
-    rawArgs = rawArgs.replace(/%YoutubeWS(Options|Profile)%/gi, (_all, kind: string) => {
-      const value = ws.out.match(new RegExp(`^YoutubeWS${kind}=(.*)$`, 'im'))?.[1] ?? ''
-      return value.replace(/\.\.\\lua\\/gi, () => `${luaDir}\\`)
-    })
-  }
-
-  let args = rawArgs
-    // Expand all known bat variables to absolute paths
-    .replace(/%BIN%/gi, binDir + '\\')
-    .replace(/%LISTS%/gi, listsDir + '\\')
-    .replace(/%LUA%/gi, path.join(bundleDir, 'lua') + '\\')
-    .replace(/%BIN_PATH%/gi, binDir + '\\')
-    .replace(/%LISTS_PATH%/gi, listsDir + '\\')
-    .replace(/%~dp0bin\\/gi, binDir + '\\')
-    .replace(/%~dp0lists\\/gi, `${listsDir}\\`)
-    .replace(/@%~dp0/gi, `@${bundleDir}\\`)
-    .replace(/@lists\\/gi, `@${listsDir}\\`)
-    .replace(/@bin\\/gi, `@${binDir}\\`)
-    .replace(/%GameFilterTCP%/gi, gameVars.GameFilterTCP)
-    .replace(/%GameFilterUDP%/gi, gameVars.GameFilterUDP)
-    .replace(/%GameFilter%/gi, gameVars.GameFilter)
-
-  // Normalize backslashes (no doubles) and remove stray carets
-  args = args.replace(/\\{2,}/g, '\\')
-  args = args.replace(/\^/g, '').replace(/\s{2,}/g, ' ').trim()
-  // Remove stray leading quote left from "%BIN%winws.exe" pattern
-  if (args.startsWith('"')) args = args.substring(1).trim()
-
-  return args
-}
-
 /** execFile с windowsHide и таймаутом: код выхода, текст (OEM/UTF-8 → строка), признак таймаута. */
 function runTool(
   file: string,
@@ -587,121 +544,35 @@ function runTool(
 }
 
 export async function getZapretWindowsServiceStatus(): Promise<ZapretServiceStatus> {
-  let installed = false
-  let running = false
-  let strategyName: string | null = null
-
-  // Разбор по структуре вывода (русская Windows: заголовки переведены, код/имя состояния — нет).
-  // Служба «не установлена» = код 1060; таймаут или сбой запуска sc.exe не считаем за «не установлена».
-  const q = await runTool('sc.exe', ['query', 'zapret'], 5000)
-  if (!q.failed) {
-    const parsed = parseScQuery(q.out, q.code)
-    installed = parsed.found
-    running = parsed.state === 'running'
-  }
-
-  if (installed) {
-    const reg = await runTool(
-      'reg.exe',
-      ['query', 'HKLM\\System\\CurrentControlSet\\Services\\zapret', '/v', 'zapret-discord-youtube'],
-      5000
-    )
-    const match = reg.out.match(/zapret-discord-youtube\s+REG_SZ\s+(.+)/i)
-    if (match) strategyName = match[1].trim()
-  }
-
+  if (process.platform !== 'win32') return { installed: false, running: false, owned: false, strategyName: null, windivertRunning: false }
+  const service = await legacyStatus(runTool, zapretBundleDir())
   let windivertRunning = false
   const wd = await runTool('sc.exe', ['query', 'WinDivert'], 5000)
   if (!wd.failed) windivertRunning = parseScQuery(wd.out, wd.code).state === 'running'
 
-  return { installed, running, strategyName, windivertRunning }
+  return { ...service, windivertRunning }
 }
 
-export async function installZapretWindowsService(strategyFile?: string): Promise<ZapretServiceStatus> {
-  const { getZapretStatus, isWinwsRunning } = await import('./zapret')
-  const state = getZapretStatus().state
-  const current = await getZapretWindowsServiceStatus()
-  if (state === 'running' || state === 'starting' || (!current.running && await isWinwsRunning())) {
-    throw new Error('Перед установкой службы остановите запущенный Zapret.')
-  }
-  const bundle = zapretBundleDir()
-  const cfg = await getAppConfig()
-  const activeStrategy = validateStrategyName(strategyFile || cfg.zapret?.activeStrategy || 'general.bat', listStrategyFiles(bundle))
-  const batPath = path.join(bundle, activeStrategy)
-
-  if (!existsSync(batPath)) {
-    throw new Error(`Файл стратегии ${activeStrategy} не найден в бандле Zapret`)
-  }
-
-  const engine = detectZapretEngine(bundle)
-  if (!engine) throw new Error('Ядро Zapret не найдено')
-  if (engine === 'winws2.exe') {
-    const lists = path.join(bundle, 'lists')
-    mkdirSync(lists, { recursive: true })
-    for (const [file, contents] of [
-      ['list-general-user.txt', 'domain.example.abc\r\n'],
-      ['list-exclude-user.txt', 'domain.example.abc\r\n'],
-      ['ipset-exclude-user.txt', '203.0.113.113/32\r\n']
-    ]) {
-      const target = path.join(lists, file)
-      if (!existsSync(target)) writeFileSync(target, contents, { flag: 'wx' })
-    }
-  }
-  const binPath = path.join(bundle, 'bin', engine)
-  const args = await parseStrategyArgsForService(batPath, bundle)
-  const stratName = activeStrategy.replace(/\.bat$/i, '')
-
-  // Build the ImagePath — the full command line SCM will use to start the service
-  const imagePath = `"${binPath}" ${args}`
-
-  const installScript = [
-    '@echo off',
-    'chcp 65001 > nul',
-    'netsh interface tcp set global timestamps=enabled > nul 2>&1',
-    'net stop zapret > nul 2>&1',
-    'sc delete zapret > nul 2>&1',
-    'timeout /t 1 /nobreak > nul 2>&1',
-    `sc create zapret binPath= "${binPath}" DisplayName= "zapret" start= auto > nul 2>&1`,
-    'sc description zapret "Zapret DPI bypass software" > nul 2>&1',
-    `reg add "HKLM\\System\\CurrentControlSet\\Services\\zapret" /v ImagePath /t REG_EXPAND_SZ /d "${imagePath.replace(/"/g, '\\"')}" /f > nul 2>&1`,
-    `reg add "HKLM\\System\\CurrentControlSet\\Services\\zapret" /v zapret-discord-youtube /t REG_SZ /d "${stratName}" /f > nul 2>&1`,
-    'net start zapret > nul 2>&1',
-    'sc start zapret > nul 2>&1',
-  ].join('\r\n')
-
-  await executeScriptWithAdmin(installScript)
-  await new Promise((r) => setTimeout(r, 1000))
-
-  const status = await getZapretWindowsServiceStatus()
-  if (!status.installed) {
-    throw new Error('Не удалось установить службу Zapret. Проверьте права администратора.')
-  }
-
-  return status
+export async function stopLegacyService(): Promise<void> {
+  if (process.platform === 'win32') await retireLegacy(runTool, zapretBundleDir(), false)
 }
 
 export async function removeZapretWindowsService(): Promise<ZapretServiceStatus> {
-  const uninstallScript = [
-    '@echo off',
-    'chcp 65001 > nul',
-    'net stop zapret > nul 2>&1',
-    'sc delete zapret > nul 2>&1',
-    'reg delete "HKLM\\System\\CurrentControlSet\\Services\\zapret" /f > nul 2>&1',
-    'timeout /t 1 /nobreak > nul 2>&1',
-  ].join('\r\n')
-
-  await executeScriptWithAdmin(uninstallScript)
-  await new Promise((r) => setTimeout(r, 1000))
-
+  if (process.platform !== 'win32') throw new Error('Только для Windows')
+  await retireLegacy(runTool, zapretBundleDir(), true)
   return getZapretWindowsServiceStatus()
 }
 
 // ---- Hosts file check & update ----------------------------------------------
 
-const HOSTS_URL =
-  'https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/refs/heads/main/.service/hosts'
+let fetchHosts: ReturnType<typeof hostsSource> | undefined
+function remoteHosts(force = false): Promise<string> {
+  fetchHosts ??= hostsSource(updateFetch)
+  return fetchHosts(force)
+}
 
 export interface HostsCheckResult {
+  checkError?: string
   needsUpdate: boolean
   firstLineFound: boolean
   lastLineFound: boolean
@@ -711,39 +582,23 @@ export interface HostsCheckResult {
 
 export async function checkZapretHostsFile(): Promise<HostsCheckResult> {
   const hostsPath = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'drivers', 'etc', 'hosts')
-  let needsUpdate = false
-  let firstLineFound = true
-  let lastLineFound = true
   let hasYoutubeEntries = false
-
-  if (existsSync(hostsPath)) {
+  try {
     const localContent = readFileSync(hostsPath, 'utf-8')
-    hasYoutubeEntries = /youtube\.com|youtu\.be/i.test(localContent)
-
-    try {
-      const res = await fetch(`${HOSTS_URL}?t=${Date.now()}`, { headers: { 'User-Agent': 'LAZEYKA-Updater' } })
-      if (res.ok) {
-        const remoteText = await res.text()
-        const lines = remoteText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
-        if (lines.length > 0) {
-          const firstLine = lines[0]
-          const lastLine = lines[lines.length - 1]
-          firstLineFound = localContent.includes(firstLine)
-          lastLineFound = localContent.includes(lastLine)
-          if (!firstLineFound || !lastLineFound) {
-            needsUpdate = true
-          }
-        }
-      }
-    } catch { /* offline */ }
-  }
-
-  return {
-    needsUpdate,
-    firstLineFound,
-    lastLineFound,
-    hasYoutubeEntries,
-    hostsPath
+    const local = new Set(records(localContent))
+    hasYoutubeEntries = [...local].some(line => /(?:^|[\s.])(?:youtube\.com|youtu\.be)(?:\s|$)/i.test(line))
+    const lines = records(await remoteHosts())
+    return {
+      hostsPath, hasYoutubeEntries,
+      firstLineFound: local.has(lines[0]),
+      lastLineFound: local.has(lines[lines.length - 1]),
+      needsUpdate: lines.some(line => !local.has(line))
+    }
+  } catch (error) {
+    return {
+      hostsPath, hasYoutubeEntries, needsUpdate: false, firstLineFound: false, lastLineFound: false,
+      checkError: error instanceof Error ? error.message : String(error)
+    }
   }
 }
 
@@ -751,42 +606,43 @@ export async function runDiagnosticFix(action: DiagnosticItem['fixAction']): Pro
   if (action === 'enable_tcp_timestamps') {
     await executeScriptWithAdmin('netsh interface tcp set global timestamps=enabled')
   } else if (action === 'remove_conflicts') {
-    await removeZapretWindowsService()
-    await executeScriptWithAdmin(
-      ['sc stop WinDivert', 'sc delete WinDivert', 'sc stop WinDivert14', 'sc delete WinDivert14'].join('\r\n')
-    )
+    await stopLegacyService()
   } else if (action === 'update_hosts') {
     await updateZapretHostsFile()
   }
 }
 
 export async function updateZapretHostsFile(): Promise<{ success: boolean; message: string }> {
-  const res = await fetch(`${HOSTS_URL}?t=${Date.now()}`, { headers: { 'User-Agent': 'LAZEYKA-Updater' } })
-  if (!res.ok) throw new Error(`HTTP ${res.status}`)
-  const remoteText = await res.text()
-  if (!remoteText.trim()) throw new Error('Скачанный файл hosts пуст')
-
+  const remoteText = await remoteHosts(true)
   const hostsPath = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'drivers', 'etc', 'hosts')
   if (!existsSync(hostsPath)) throw new Error(`Файл ${hostsPath} не найден`)
 
   const currentContent = readFileSync(hostsPath, 'utf-8')
   const marker = '# --- Zapret Discord / YouTube hosts ---'
   // Копия на случай отката — рядом с hosts.
-  try { writeFileSync(`${hostsPath}.lazeyka-backup`, currentContent, 'utf-8') } catch { /* не критично */ }
+  writeFileAtomic(hostsPath + '.lazeyka-backup', currentContent)
   // Старые записи Flowseal вне нашего блока (их добавлял service.bat без метки)
   // убираем — иначе устаревшие адреса продолжали действовать поверх новых.
   // Чужие строки пользователя не трогаем.
-  const head = (currentContent.includes(marker) ? currentContent.split(marker)[0] : currentContent)
+  const endMarker = '# --- End Zapret Discord / YouTube hosts ---'
+  const start = currentContent.indexOf(marker)
+  const end = start < 0 ? -1 : currentContent.indexOf(endMarker, start + marker.length)
+  // У прежнего блока нет конца. Сохраняем строки пользователя, добавленные после него.
+  const source = end >= 0
+    ? currentContent.slice(0, start) + currentContent.slice(end + endMarker.length)
+    : currentContent.replace(marker, '')
+  const incoming = new Set(records(remoteText))
+  const head = source
     .split(/\r?\n/)
     .filter((raw) => {
       const line = raw.replace(/#.*/, '').trim()
       if (!line) return true
       const [ip, ...names] = line.split(/\s+/)
       if (!ip || ['0.0.0.0', '127.0.0.1', '::1'].includes(ip) || names.length === 0) return true
-      return !names.every((n) => isFlowsealHostName(n))
+      return !incoming.has([ip, ...names].join(' ')) && !names.every((n) => isFlowsealHostName(n))
     })
     .join('\r\n')
-  const newContent = head.trimEnd() + `\r\n\r\n${marker}\r\n` + remoteText.replace(/\r?\n/g, '\r\n')
+  const newContent = head.trimEnd() + `\r\n\r\n${marker}\r\n` + remoteText.trimEnd().replace(/\r?\n/g, '\r\n') + '\r\n' + endMarker + '\r\n'
 
   writeFileSync(hostsPath, newContent, 'utf-8')
   return { success: true, message: 'Файл hosts успешно синхронизирован с Flowseal' }
@@ -1145,12 +1001,9 @@ async function checkHostsRedirects(): Promise<DiagnosticItem> {
   // Строки из hosts Flowseal не считаем подменой (без сети — только встроенные исключения).
   const known = new Set<string>()
   try {
-    const res = await fetch(HOSTS_URL, { headers: { 'User-Agent': 'LAZEYKA-Updater' }, signal: AbortSignal.timeout(5000) })
-    if (res.ok) {
-      for (const l of (await res.text()).split(/\r?\n/)) {
-        const [ip, ...names] = l.replace(/#.*/, '').trim().split(/\s+/)
-        if (ip) for (const n of names) known.add(`${ip} ${n.toLowerCase()}`)
-      }
+    for (const line of records(await remoteHosts())) {
+      const [ip, ...names] = line.split(' ')
+      for (const name of names) known.add(ip + ' ' + name.toLowerCase())
     }
   } catch {
     /* офлайн */
@@ -1323,9 +1176,7 @@ export async function runZapretDiagnostics(): Promise<DiagnosticReport> {
       category: 'conflicts',
       title: 'Конфликтующие bypass-службы',
       status: 'error',
-      message: `Обнаружены конкурирующие службы/драйверы: ${foundServices.join(', ')}. Они блокируют сетевой стек.`,
-      fixAction: 'remove_conflicts',
-      fixLabel: 'Очистить службы и драйверы'
+      message: `Обнаружены службы или драйверы, которые могут влиять на Zapret: ${foundServices.join(', ')}. Остановите конфликтующую программу и повторите проверку.`
     })
   } else {
     items.push({
@@ -1352,7 +1203,12 @@ export async function runZapretDiagnostics(): Promise<DiagnosticReport> {
 
   // 6. Hosts file check
   const hostsCheck = await checkZapretHostsFile()
-  if (hostsCheck.hasYoutubeEntries) {
+  if (hostsCheck.checkError) {
+    items.push({
+      id: 'hosts', category: 'network', title: 'Сверка hosts с Flowseal', status: 'warn',
+      message: 'Сверка не завершена. ' + hostsCheck.checkError
+    })
+  } else if (hostsCheck.hasYoutubeEntries) {
     items.push({
       id: 'hosts',
       category: 'network',
@@ -1432,7 +1288,7 @@ export async function fixDiagnosticIssue(action: string): Promise<{ success: boo
       } catch { /* best effort */ }
       return { success: true, message: 'TCP Timestamps успешно включены' }
     } catch (e: any) {
-      throw new Error(`Ошибка при включении TCP Timestamps: ${e?.message || String(e)}`)
+      throw new Error(`Ошибка при включении TCP Timestamps: ${e?.message || String(e)}`, { cause: e })
     }
   }
 
@@ -1441,7 +1297,7 @@ export async function fixDiagnosticIssue(action: string): Promise<{ success: boo
       await execAsync('net start BFE', { windowsHide: true })
       return { success: true, message: 'Служба BFE успешно запущена' }
     } catch (e: any) {
-      throw new Error(`Ошибка запуска службы BFE: ${e?.message || String(e)}`)
+      throw new Error(`Ошибка запуска службы BFE: ${e?.message || String(e)}`, { cause: e })
     }
   }
 
@@ -1456,7 +1312,7 @@ export async function fixDiagnosticIssue(action: string): Promise<{ success: boo
       }
       return { success: true, message: 'Служба WMI включена и запущена' }
     } catch (e: any) {
-      throw new Error(`Ошибка запуска службы WMI (нужны права администратора): ${e?.message || String(e)}`)
+      throw new Error(`Ошибка запуска службы WMI (нужны права администратора): ${e?.message || String(e)}`, { cause: e })
     }
   }
 
@@ -1465,17 +1321,12 @@ export async function fixDiagnosticIssue(action: string): Promise<{ success: boo
       await execAsync('reg add "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings" /v ProxyEnable /t REG_DWORD /d 0 /f', { windowsHide: true })
       return { success: true, message: 'Системный прокси успешно отключен' }
     } catch (e: any) {
-      throw new Error(`Ошибка при отключении прокси: ${e?.message || String(e)}`)
+      throw new Error(`Ошибка при отключении прокси: ${e?.message || String(e)}`, { cause: e })
     }
   }
 
   if (action === 'remove_conflicts') {
-    const services = ['GoodbyeDPI', 'discordfix_zapret', 'winws1', 'winws2', 'WinDivert', 'WinDivert14']
-    for (const srv of services) {
-      try { await execAsync(`net stop "${srv}"`, { windowsHide: true }) } catch { /* ignore */ }
-      try { await execAsync(`sc delete "${srv}"`, { windowsHide: true }) } catch { /* ignore */ }
-    }
-    return { success: true, message: 'Службы и драйверы успешно остановлены и удалены' }
+    return { success: false, message: 'Остановите сторонние службы в их программах. Прежняя служба LAZEYKA удаляется в настройках Zapret.' }
   }
 
   if (action === 'update_hosts') {

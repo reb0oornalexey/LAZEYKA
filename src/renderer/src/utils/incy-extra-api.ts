@@ -21,6 +21,7 @@ async function invoke<T>(channel: string, ...args: unknown[]): Promise<T> {
 export type ConnRoute = 'vpn' | 'direct' | 'block' | 'other'
 
 export interface ConnRow {
+  scenarioRoute?: boolean
   id: string
   process: string
   /** macOS: путь бандла — для сравнения со списком ExitLag. */

@@ -127,7 +127,7 @@ export function readStrategyDir(dir: string): StrategyDescriptor[] {
   const out: StrategyDescriptor[] = []
   for (const f of names) {
     if (!isSafeStrategyFileName(f)) continue
-    let text = ''
+    let text: string
     try {
       text = readFileSync(path.join(dir, f), 'utf-8')
     } catch { continue }

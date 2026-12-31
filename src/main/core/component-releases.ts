@@ -121,7 +121,7 @@ export async function getComponentReleaseHistory(
       cache.set(key, { at: Date.now(), data: list })
     } catch (e) {
       if (hit) list = hit.data
-      else throw new Error(`Не удалось загрузить список изменений: ${e instanceof Error ? e.message : String(e)}`)
+      else throw new Error(`Не удалось загрузить список изменений: ${e instanceof Error ? e.message : String(e)}`, { cause: e })
     }
   }
   return list.map((n) => ({ ...n, installed: n.version === installed?.replace(/^v/i, '') }))

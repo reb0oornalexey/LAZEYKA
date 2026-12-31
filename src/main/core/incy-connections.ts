@@ -1,3 +1,4 @@
+import { matchesVpnScenario } from './scenario-watch'
 /**
  * INCY: окно «Соединения», быстрые правила для домена, память маршрутов и
  * цепочка узлов. Всё выключено, пока пользователь сам не включил:
@@ -26,6 +27,7 @@ import {
   loadIncyNodes,
   loadIncySettings,
   patchIncySettings,
+  customDomainSuffix,
   type IncyRoutingRule
 } from './incy-engine'
 import { clashApiActive, clashRequest } from './incy-stats'
@@ -72,6 +74,7 @@ export interface RawConn {
 export type ConnRoute = 'vpn' | 'direct' | 'block' | 'other'
 
 export interface ConnRow {
+  scenarioRoute?: boolean
   id: string
   process: string
   /**
@@ -145,7 +148,13 @@ function ipv4ToInt(ip: string): number | null {
 export function ipMatchesRule(ip: string, value: string): boolean {
   const [base, prefix] = value.trim().split('/')
   if (!net.isIP(base) || !net.isIP(ip)) return false
-  if (prefix === undefined) return base.toLowerCase() === ip.toLowerCase()
+  if (net.isIPv6(base) && net.isIPv6(ip)) {
+    if (prefix !== undefined && (!/^\d{1,3}$/.test(prefix) || Number(prefix) > 128)) return false
+    const network = new net.BlockList()
+    network.addSubnet(base, Number(prefix ?? 128), 'ipv6')
+    return network.check(ip, 'ipv6')
+  }
+  if (prefix === undefined) return base === ip
   if (net.isIPv4(base) && net.isIPv4(ip)) {
     const bits = Number(prefix)
     if (!Number.isInteger(bits) || bits < 0 || bits > 32) return false
@@ -157,6 +166,16 @@ export function ipMatchesRule(ip: string, value: string): boolean {
     return Math.floor(a / size) === Math.floor(b / size)
   }
   return false
+}
+
+// A single refresh can check the same rule against hundreds of connections.
+const suffixes = new WeakMap<IncyRoutingRule, { value: string; domain?: string }>()
+function cachedSuffix(rule: IncyRoutingRule, value: string): string | undefined {
+  const cached = suffixes.get(rule)
+  if (cached?.value === value) return cached.domain
+  const domain = customDomainSuffix(value)
+  suffixes.set(rule, { value, domain })
+  return domain
 }
 
 const ACTION_ROUTE: Record<IncyRoutingRule['action'], ConnRoute> = {
@@ -186,7 +205,8 @@ export function matchCustomRule(
     if (net.isIP(v.split('/')[0]) !== 0) {
       hit = ipMatchesRule(ip || h, v)
     } else if (h) {
-      const domain = v.replace(/^\*\./, '')
+      const domain = cachedSuffix(r, v)
+      if (!domain) continue
       hit = h === domain || h.endsWith(`.${domain}`)
     }
     if (hit) return ACTION_ROUTE[r.action] === route ? r : null
@@ -267,13 +287,18 @@ export function computeRows(
     rows.push({
       id: c.id,
       process: processName(m.processPath),
+      scenarioRoute: matchesVpnScenario(m.processPath),
       ...(processAppRule(m.processPath) ? { appRule: processAppRule(m.processPath) } : {}),
       host,
       hostIsIp: !named,
       port: Number(m.destinationPort) || 0,
       network: String(m.network ?? '').toLowerCase(),
       route,
-      rule: custom ? `своё правило: ${custom.value}` : describeEngineRule(c.rule, c.rulePayload),
+      rule: custom
+        ? 'своё правило: ' + (net.isIP(custom.value.trim().split('/')[0])
+            ? custom.value
+            : cachedSuffix(custom, custom.value.trim().toLowerCase()) ?? host)
+        : describeEngineRule(c.rule, c.rulePayload),
       customRule: Boolean(custom),
       downSpeed,
       upSpeed,

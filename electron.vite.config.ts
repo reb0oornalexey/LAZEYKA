@@ -1,5 +1,7 @@
+import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { resolve } from 'path'
-import { defineConfig, externalizeDepsPlugin } from 'electron-vite'
+import { defineConfig } from 'electron-vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import { weatherBuild } from './scripts/build-weather.mjs'
@@ -17,13 +19,15 @@ const BUILD_ID = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
 
 export default defineConfig({
   main: {
-    plugins: [externalizeDepsPlugin(), weatherBuild()],
+    plugins: [weatherBuild()],
     define: {
-      __BUILD_ID__: JSON.stringify(BUILD_ID)
+      __BUILD_ID__: JSON.stringify(BUILD_ID),
+      __WINTUN_SHA256__: JSON.stringify(process.platform === 'win32'
+        ? createHash('sha256').update(readFileSync(resolve('resources/incy/wintun.dll'))).digest('hex') : '')
     }
   },
   preload: {
-    plugins: [externalizeDepsPlugin()]
+    build: { externalizeDeps: true }
   },
   renderer: {
     // Dev server строго на IPv4-loopback: при включённом VPN/kill switch
@@ -35,10 +39,10 @@ export default defineConfig({
       // Сборка для пользователей: минифицированный код без source map (раньше
       // renderer шёл без минификации — 4,3 МБ). Main и preload не сжимаем:
       // выигрыш там мал, а читаемые стеки ошибок в логах важнее.
-      minify: 'esbuild',
+      minify: 'oxc',
       sourcemap: false,
-      target: 'chrome138',
-      rollupOptions: {
+      target: 'chrome156',
+      rolldownOptions: {
         input: {
           index: resolve('src/renderer/index.html')
         }

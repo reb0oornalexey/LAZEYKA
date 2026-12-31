@@ -179,7 +179,7 @@ function buildNetwork(){
 function proxyState(){return (S.state&&S.state.proxy)||{}}
 function netRoute(){
   var z=svc('zapret'),v=svc('vpn');
-  return [proxyState().on,z.on,z.since,z.strategy,v.on,v.since,v.mode,v.server&&v.server.name].join('|');
+  return [proxyState().on,proxyState().diagnosticEpoch,z.on,z.since,z.strategy,v.on,v.since,v.mode,v.server&&v.server.name].join('|');
 }
 function resetPhoneCheck(){
   if(S.net.phoneRequest)S.net.phoneRequest.abort();

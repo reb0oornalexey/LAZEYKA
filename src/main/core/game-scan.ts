@@ -132,7 +132,7 @@ async function scanSteam(): Promise<InstalledGame[]> {
   const games: InstalledGame[] = []
   for (const lib of libs) {
     const apps = path.join(lib, 'steamapps')
-    let files: string[] = []
+    let files: string[]
     try {
       files = readdirSync(apps).filter((f) => /^appmanifest_\d+\.acf$/i.test(f))
     } catch {
@@ -162,7 +162,7 @@ async function scanSteam(): Promise<InstalledGame[]> {
 
 function scanEpic(): InstalledGame[] {
   const dir = path.join(process.env.ProgramData || 'C:\\ProgramData', 'Epic', 'EpicGamesLauncher', 'Data', 'Manifests')
-  let files: string[] = []
+  let files: string[]
   try {
     files = readdirSync(dir).filter((f) => /\.item$/i.test(f))
   } catch {

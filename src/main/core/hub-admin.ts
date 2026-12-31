@@ -32,7 +32,7 @@ import { validateCatalog, type Catalog, type CatalogPreset } from './dns-catalog
 import { builtinsWithoutOverrides, loadCustomProviders, type DohProvider } from './dns-doh'
 import { applyFetchedCatalog, broadcastChanged, refreshCatalog, removedList, type CatalogStatus, type RemovedInfo } from './dns-catalog'
 import { invalidateDonations, registerHubDonationsIpc } from './hub-donations'
-import { cleanEmoji, DON_BADGES, DON_METHOD_ICONS, parseDonationsAdmin, safeLink, type DonationsAdmin } from './hub-donations-logic'
+import { cleanEmoji, DON_BADGES, DON_METHOD_ICONS, parseStyle, parseLevelLook, parseEditionDraft, parseDonationsAdmin, safeLink, type DonationsAdmin } from './hub-donations-logic'
 import { ACCENT_KEYS } from './hub-notes'
 
 const TIMEOUT_MS = 12_000
@@ -56,40 +56,60 @@ let cached: Stored | null | undefined
  * нет хранилища ключей ОС, поэтому ключ живёт только в памяти до закрытия программы и на диск не пишется.
  */
 const devKeyInMemory = !app.isPackaged && devHubUrl(process.env.LAZEYKA_DEV_HUB_URL) !== null
-const canStore = (): boolean => devKeyInMemory || safeStorage.isEncryptionAvailable()
+let available = false
+let opening: Promise<void> | undefined
 
-function readStored(): Stored | null {
-  if (cached !== undefined) return cached
-  if (devKeyInMemory) return (cached = null)
-  cached = null
-  try {
-    if (!existsSync(keyFile()) || !safeStorage.isEncryptionAvailable()) return null
-    const v = JSON.parse(safeStorage.decryptString(readFileSync(keyFile()))) as Partial<Stored>
-    if (typeof v.k === 'string' && /^[A-Za-z0-9_-]{43}$/.test(v.k) && Number(v.until) > Date.now()) {
-      cached = { k: v.k, until: Number(v.until), at: Number(v.at) || 0 }
-    }
-  } catch {
-    cached = null
-  }
-  return cached
-}
-
-function writeStored(v: Stored): void {
+async function loadStorage(): Promise<void> {
   if (devKeyInMemory) {
-    cached = v
-    broadcast()
+    available = true
+    cached = null
     return
   }
-  mkdirSync(path.dirname(keyFile()), { recursive: true })
-  writeFileAtomic(keyFile(), safeStorage.encryptString(JSON.stringify(v)))
+  available = false
+  try {
+    if (!(await safeStorage.isAsyncEncryptionAvailable())) return
+    if (process.platform === 'linux' &&
+        ['basic_text', 'unknown'].includes(safeStorage.getSelectedStorageBackend())) return
+    if (existsSync(keyFile())) {
+      const { result } = await safeStorage.decryptStringAsync(readFileSync(keyFile()))
+      const v = JSON.parse(result) as Partial<Stored>
+      if (typeof v.k !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(v.k) || !Number.isFinite(v.until)) return
+      cached = { k: v.k, until: Number(v.until), at: Number(v.at) || 0 }
+    } else cached = null
+    available = true
+  } catch {
+    // A locked vault or an unreadable old key must never trigger deletion or replacement.
+    available = false
+  }
+}
+
+async function ensureStorage(): Promise<void> {
+  if (cached !== undefined) return
+  opening ??= loadStorage().finally(() => { opening = undefined })
+  await opening
+}
+
+function readStored(): Stored | null {
+  return cached && cached.until > Date.now() ? cached : null
+}
+
+async function writeStored(v: Stored): Promise<void> {
+  if (!available) throw new AdminError('Защищённое хранилище недоступно.')
+  if (!devKeyInMemory) {
+    const encrypted = await safeStorage.encryptStringAsync(JSON.stringify(v))
+    if (pairing?.cancelled) throw new AdminError('Привязка отменена.')
+    mkdirSync(path.dirname(keyFile()), { recursive: true })
+    writeFileAtomic(keyFile(), encrypted)
+  }
   cached = v
   broadcast()
 }
 
-function wipe(): void {
+function wipe(expected: Stored): void {
+  if (cached !== expected) return
   cached = null
   try {
-    if (existsSync(keyFile())) unlinkSync(keyFile())
+    if (!devKeyInMemory && existsSync(keyFile())) unlinkSync(keyFile())
   } catch {
     /* файл занят — при следующем запуске ключ всё равно не пройдёт проверку срока/сервера */
   }
@@ -112,12 +132,6 @@ export interface AdminState {
 /** Только локально: без сети. */
 function state(): AdminState {
   const s = readStored()
-  let available = false
-  try {
-    available = canStore()
-  } catch {
-    available = false
-  }
   return { available, paired: Boolean(s), until: s?.until ?? null }
 }
 
@@ -192,7 +206,7 @@ async function adminCall(route: string, method: 'POST' | 'PUT' | 'DELETE', body:
   if (!s) throw new AdminError('Режим автора не включён на этом устройстве.')
   const r = await postJson(route, method, body, s.k)
   if (r.status === 401) {
-    wipe()
+    wipe(s)
     throw new AdminError('Привязка больше не действует (её отозвали или истёк срок). Привяжите программу заново.')
   }
   if (r.status === 429) throw new AdminError('Слишком много запросов. Подождите минуту.')
@@ -213,7 +227,7 @@ let pairing: { cancelled: boolean } | null = null
 export type PairResult = { ok: true; until: number } | { ok: false; message: string }
 
 async function pair(codeRaw: unknown): Promise<PairResult> {
-  if (!canStore()) {
+  if (!available) {
     return { ok: false, message: 'Защищённое хранилище системы недоступно, поэтому ключ негде безопасно сохранить. Привязка не выполнена.' }
   }
   const code = String(codeRaw ?? '').replace(/\D/g, '')
@@ -250,7 +264,8 @@ async function pair(codeRaw: unknown): Promise<PairResult> {
       if (status === 'wait') continue
       if (status === 'ok' && typeof st.data.key === 'string' && /^[A-Za-z0-9_-]{43}$/.test(st.data.key)) {
         const until = Number(st.data.until) || Date.now() + 90 * 24 * 60 * 60 * 1000
-        writeStored({ k: st.data.key, until, at: Date.now() })
+        if (run.cancelled) return { ok:false, message: 'Привязка отменена.' }
+        await writeStored({ k: st.data.key, until, at: Date.now() })
         return { ok: true, until }
       }
       if (status === 'denied') return { ok: false, message: 'Запрос отклонён в Telegram.' }
@@ -268,14 +283,14 @@ async function pair(codeRaw: unknown): Promise<PairResult> {
 async function unpair(): Promise<{ serverOk: boolean }> {
   const s = readStored()
   if (!s) return { serverOk: true }
-  let serverOk = false
+  let serverOk: boolean
   try {
     const r = await postJson('/admin/pair', 'DELETE', {}, s.k)
     serverOk = r.status === 200 || r.status === 401
   } catch {
     serverOk = false
   }
-  wipe()
+  wipe(s)
   return { serverOk }
 }
 
@@ -686,6 +701,7 @@ function cleanWarns(v: unknown): AdminWarn[] {
 function h<T>(fn: (...args: unknown[]) => Promise<T> | T) {
   return async (_event: Electron.IpcMainInvokeEvent, ...args: unknown[]) => {
     try {
+      await ensureStorage()
       return { ok: true, value: await fn(...args) }
     } catch (e: unknown) {
       // Сообщения ошибок здесь свои и ключа не содержат.
@@ -699,7 +715,26 @@ function handle<T>(channel: string, fn: (...args: unknown[]) => Promise<T> | T):
   ipcMain.handle(channel, h(fn))
 }
 
+// Old pairings had only a short label on the server. Verify the existing key
+// the first time this installation requests its rewards, without opening Admin.
+let linkedKey:Stored|null=null
+let linking:Promise<void>|undefined
+export async function linkAdminRewards():Promise<boolean> {
+  await ensureStorage()
+  const key=readStored()
+  if(!key || linkedKey===key)return false
+  linking ??= postJson('/admin/donations/access','POST',{action:'link'},key.k)
+    .then(({data})=>{if(data.linked===true && key===readStored())linkedKey=key})
+    .finally(()=>{linking=undefined})
+  await linking
+  return linkedKey===key
+}
+
 export function registerHubAdminIpc(): void {
+  let polls = false
+  let donorTarget = false
+  let announceLimit = 300
+  handle('hubAdmin:poll', (id,offset) => adminCall('/admin/poll','POST',{id,offset}))
   handle('hubAdmin:state', () => state())
   handle('hubAdmin:pair', (code) => pair(code))
   handle('hubAdmin:pairCancel', () => {
@@ -708,6 +743,9 @@ export function registerHubAdminIpc(): void {
   handle('hubAdmin:unpair', () => unpair())
   handle('hubAdmin:whoami', async () => {
     const d = await adminCall('/admin/whoami', 'POST')
+    polls = d.polls === true
+    donorTarget = d.donorTarget === true
+    announceLimit = d.announceLimit === 1200 ? 1200 : 300
     return {
       install: d.install,
       until: d.until,
@@ -715,23 +753,32 @@ export function registerHubAdminIpc(): void {
       // Старый Hub этих полей не присылает: тогда одно объявление без условий.
       announces: Array.isArray(d.announces) ? d.announces : [],
       maxActive: Number(d.maxActive) || 1,
+      announceLimit, polls, donorTarget,
       latest: typeof d.latest === 'string' ? d.latest : null,
       dns: d.dns ?? null
     }
   })
-  /** cond: { os: 'all'|'win'|'mac', ver: ''|'<X'|'>=X', re?: id объявления, которое дополняем }. */
+  /** cond: { os: 'all'|'win'|'mac'|'linux', ver: ''|'<X'|'>=X', re?: id объявления, которое дополняем }. */
   handle('hubAdmin:announce', async (text, days, cond) => {
-    const c = (cond && typeof cond === 'object' ? cond : {}) as { os?: unknown; ver?: unknown; re?: unknown; emoji?: unknown; accent?: unknown }
-    const body: Record<string, unknown> = { text: String(text ?? '').slice(0, 300), days: Number(days) }
+    const c = (cond && typeof cond === 'object' ? cond : {}) as { donors?:boolean; poll?: unknown; os?: unknown; ver?: unknown; re?: unknown; emoji?: unknown; accent?: unknown }
+    const message = String(text ?? '').trim()
+    if (message.length > 1200) throw new AdminError('В объявлении допускается до 1200 знаков.')
+    if (message.length > announceLimit)
+      throw new AdminError('Сервер принимает до 300 знаков. Текст сохранён в редакторе.')
+    const body: Record<string, unknown> = { text: message, days: Number(days) }
     // Оформление (Б12): старый Hub лишние поля пропускает.
+    if (c.donors && !donorTarget) throw new AdminError('Для отправки только донатерам обновите Hub.')
+    if (c.donors) body.donors = true
+    if (c.poll && !polls) throw new AdminError('Обновите Hub для публикации опросов.')
+    if (c.poll) body.poll = c.poll
     const emoji = cleanEmoji(c.emoji)
     if (emoji) body.emoji = emoji
     if (typeof c.accent === 'string' && (ACCENT_KEYS as readonly string[]).includes(c.accent)) body.accent = c.accent
-    if (c.os === 'win' || c.os === 'mac') body.os = c.os
+    if (c.os === 'win' || c.os === 'mac' || c.os === 'linux') body.os = c.os
     if (typeof c.ver === 'string' && c.ver) body.ver = c.ver.slice(0, 24)
     if (c.re !== undefined && c.re !== null && c.re !== '') body.re = String(c.re).slice(0, 20)
     try {
-      return (await adminCall('/admin/announce', 'POST', body)).announce
+      return (await adminCall(c.donors ? '/admin/announce/donors' : '/admin/announce', 'POST', body)).announce
     } catch (e) {
       if (e instanceof AdminError && /\(full\)/.test(e.message)) throw new AdminError('Уже 3 активных объявления. Снимите одно и опубликуйте снова.')
       throw e
@@ -745,7 +792,7 @@ export function registerHubAdminIpc(): void {
   /** Сколько программ подходит условию (сейчас и за сутки) — для предпросмотра, без публикации. */
   handle('hubAdmin:audience', async (cond) => {
     const c = (cond && typeof cond === 'object' ? cond : {}) as { os?: unknown; ver?: unknown }
-    const d = await adminCall('/admin/audience', 'POST', { os: c.os === 'win' || c.os === 'mac' ? c.os : 'all', ver: typeof c.ver === 'string' ? c.ver.slice(0, 24) : '' })
+    const d = await adminCall('/admin/audience', 'POST', { os: c.os === 'win' || c.os === 'mac' || c.os === 'linux' ? c.os : 'all', ver: typeof c.ver === 'string' ? c.ver.slice(0, 24) : '' })
     return { now: Number(d.now) || 0, day: Number(d.day) || 0, label: typeof d.label === 'string' ? d.label : '' }
   })
   handle('hubAdmin:stats', async () => (await adminCall('/admin/stats', 'POST')).stats)
@@ -765,6 +812,57 @@ export function registerHubAdminIpc(): void {
   handle('hubAdmin:dnsMarkRestore', (id) => markRestore(id))
   handle('hubAdmin:dnsUnmark', (id) => unmark(id))
   // Сбор пожертвований: всё, правка/добавление записи, удаление, сборы и уровни цвета.
+  handle('hubAdmin:edition', async (input,proof) => {
+    const draft=parseEditionDraft(input)
+    if(!draft) throw new AdminError('Проверьте поля выпуска.')
+    const endpoint='/admin/donations/edition'
+    if(proof===undefined) {
+      const result=await adminCall(endpoint,'POST',{draft})
+      if(typeof result.proof==='string' && /^[a-f0-9]{64}$/.test(result.proof) && Number.isSafeInteger(result.eligible))return {proof:result.proof,eligible:Number(result.eligible)}
+    } else if (typeof proof==='string' && /^[a-f0-9]{64}$/.test(proof)) return donMutate(endpoint,'PUT',{draft,proof})
+    throw new AdminError('Проверьте состав участников ещё раз.')
+  })
+  handle('hubAdmin:rewardAccess', async (action, input) => {
+    const row=(v:unknown):Record<string,unknown>=>v && typeof v==='object' ? v as Record<string,unknown> : {}
+    const prefix=(v:unknown)=>typeof v==='string' && /^[a-f0-9]{6}$/.test(v) ? v : ''
+    const access=(v:unknown)=>{
+      const x=row(v)
+      const pendingId=typeof x.pendingId==='string' && /^[a-f0-9]{12}$/.test(x.pendingId)?x.pendingId:undefined
+      if(!Number.isSafeInteger(x.person) || (pendingId?x.person!==0:Number(x.person)<1) || !Number.isSafeInteger(x.version) || Number(x.version)<0 ||
+         typeof x.enabled!=='boolean' || !prefix(x.prefix)) return null
+      return {styleMode:Number.isInteger(x.styleMode)?Number(x.styleMode):undefined,styleVersion:x.styleVersion,hasSignature:x.hasSignature===true,person:Number(x.person),admin:x.admin===true,honor:Number.isInteger(x.honor)?Number(x.honor):undefined,pendingId,version:Number(x.version),enabled:x.enabled,all:x.all===true,independent:x.independent===true,prefix:prefix(x.prefix)}
+    }
+    const target=(v:unknown)=>{
+      const r=row(v)
+      const a=access(r.access)
+      return {access:a,prefix:a?.prefix || prefix(r.prefix),self:r.self===true,number:Number.isSafeInteger(r.number)&&Number(r.number)>0?Number(r.number):undefined}
+    }
+    const r=row(input)
+    const endpoint='/admin/donations/access'
+    if(action==='admins'){
+      const d=await adminCall(endpoint,'POST',{action})
+      return Array.isArray(d.admins)?d.admins.slice(0,3).map(target):[]
+    }
+    if(action==='find' && typeof r.query==='string' && r.query.length<=32){
+      const t=target(await adminCall(endpoint,'POST',{action,query:r.query}))
+      if(t.access)return t
+    }
+    if(action==='style' && Number.isSafeInteger(r.person) && Number.isSafeInteger(r.styleVersion) && [0,1,2].includes(Number(r.mode))){
+      const pendingId=typeof r.pendingId==='string' && /^[a-f0-9]{12}$/.test(r.pendingId)?r.pendingId:undefined
+      const d=await adminCall(endpoint,'PUT',{action,person:r.person,pendingId,mode:r.mode,styleVersion:r.styleVersion})
+      const a=access(d.access)
+      if(a && a.person===r.person && a.pendingId===pendingId && a.styleMode===r.mode)return a
+      throw new AdminError('Проверьте установку и обновите список.')
+    }
+    if(action==='change' && Number.isSafeInteger(r.person) && Number.isSafeInteger(r.version) && typeof r.enabled==='boolean'){
+      const pendingId=typeof r.pendingId==='string' && /^[a-f0-9]{12}$/.test(r.pendingId)?r.pendingId:undefined
+      if(r.honor!==undefined && ![3,4,5,6,7].includes(Number(r.honor)))throw new AdminError('Выберите набор наград')
+      const d=await adminCall(endpoint,'PUT',{person:r.person,pendingId,version:r.version,enabled:r.enabled,all:r.all===true,honor:r.honor})
+      const a=access(d.access)
+      if(a && a.person===r.person && a.pendingId===pendingId && a.enabled===r.enabled && a.all===(r.all===true) && (a.honor||0)===(r.honor??0))return a
+    }
+    throw new AdminError('Проверьте номер и откройте получателя заново.')
+  })
   handle('hubAdmin:donations', () => donCall('/admin/donations', 'POST'))
   handle('hubAdmin:donSave', (d) => donCall('/admin/donations/donation', 'PUT', donBody(d)))
   handle('hubAdmin:donDelete', (id) => donCall('/admin/donations/donation', 'DELETE', { id: Number(id) || 0 }))
@@ -772,19 +870,31 @@ export function registerHubAdminIpc(): void {
   handle('hubAdmin:campDelete', (id) => donCall('/admin/donations/campaign', 'DELETE', { id: Number(id) || 0 }))
   handle('hubAdmin:levelsSave', (levels) =>
     donCall('/admin/donations/levels', 'PUT', {
+      levelLooks: true,
       levels: Array.isArray(levels)
         ? levels.slice(0, 8).map((l) => {
             const x = (l && typeof l === 'object' ? l : {}) as Record<string, unknown>
-            return { from: x.from, name: typeof x.name === 'string' ? x.name.slice(0, 24) : '', color: typeof x.color === 'string' ? x.color.slice(0, 10) : '' }
+            return { from: x.from, look: parseLevelLook(x.look), halo:x.halo === 'soft' || x.halo === 'bright' || x.halo === 'off' ? x.halo : undefined, name: typeof x.name === 'string' ? x.name.slice(0, 24) : '', color: typeof x.color === 'string' ? x.color.slice(0, 10) : '' }
           })
         : null
     })
   )
   // Заявки «Я отправил пожертвование» (Б8): подтвердить (можно с другой суммой) или отклонить с причиной.
+  handle('hubAdmin:donSplit', (id, nick, from) =>
+    donMutate('/admin/donations/split', 'PUT', { id: Number(id), nick: oneLine(nick, 32), from: Number(from) }))
+  handle('hubAdmin:donMerge', (camp, nick, rows) =>
+    donMutate('/admin/donations/merge', 'PUT', { camp: Number(camp), nick: oneLine(nick, 32), rows }))
+  handle('hubAdmin:achieve',(id,person,key)=>donMutate('/admin/donations/achievements','PUT',{id:Number(id),person:Number(person),key:oneLine(key,32)}))
+  handle('hubAdmin:donAward',(id,person,title)=>donMutate('/admin/donations/award','PUT',{id:Number(id),person:Number(person),title:oneLine(title,40)}))
+  handle('hubAdmin:cardMinimum', minimum => donMutate('/admin/donations/minimum', 'PUT', { minimum:Number(minimum) }))
+  handle('hubAdmin:donReward', (id, nick, prefix, thanks, grant, card) =>
+    donMutate('/admin/donations/reward', 'PUT', { id: Number(id), nick: oneLine(nick, 32), prefix: oneLine(prefix, 32), thanks: multiLine(thanks, 501), grant: grant === true, card:card===true }))
   handle('hubAdmin:claimDecide', async (id, action, extra) => {
     const x = (extra && typeof extra === 'object' ? extra : {}) as Record<string, unknown>
     const body: Record<string, unknown> = { id: Number(id) || 0, action: action === 'ok' ? 'ok' : 'no' }
     if (action === 'ok' && (typeof x.amount === 'number' || typeof x.amount === 'string')) body.amount = typeof x.amount === 'string' ? x.amount.slice(0, 20) : x.amount
+    if (action === 'ok' && x.grant === true) body.grant = true
+    if (action === 'ok' && typeof x.thanks === 'string') body.thanks = multiLine(x.thanks, 501)
     if (action !== 'ok' && typeof x.reason === 'string' && x.reason.trim()) body.reason = multiLine(x.reason, 500)
     try {
       return await donMutate('/admin/donations/claim', 'PUT', body)
@@ -799,9 +909,9 @@ export function registerHubAdminIpc(): void {
     const x = (st && typeof st === 'object' ? st : {}) as Record<string, unknown>
     const color = typeof x.color === 'string' && (/^[a-z]{3,10}$/.test(x.color) || /^#[0-9a-f]{6}$/.test(x.color)) ? x.color : null
     const badge = typeof x.badge === 'string' && (DON_BADGES as readonly string[]).includes(x.badge) ? x.badge : null
-    return donMutate('/admin/donations/style', 'PUT', { nick: oneLine(x.nick, 32), color, emoji: cleanEmoji(x.emoji), badge, glow: x.glow === true }, 'Стиль ника')
+    return donMutate('/admin/donations/style', 'PUT', { ...parseStyle(x), person: x.person, nick: oneLine(x.nick, 32), color, emoji: cleanEmoji(x.emoji), badge, glow: x.glow === true }, 'Стиль ника')
   })
-  handle('hubAdmin:styleDelete', (nick) => donMutate('/admin/donations/style', 'DELETE', { nick: oneLine(nick, 32) }, 'Стиль ника'))
+  handle('hubAdmin:styleDelete', (nick, person) => donMutate('/admin/donations/style', 'DELETE', { person, nick: oneLine(nick, 32) }, 'Стиль ника'))
   // Шаблоны ответов и подпись (Б13).
   handle('hubAdmin:templates', async () => {
     try {

@@ -9,7 +9,7 @@ import tempfile
 
 from zapret_options import DATA, FILE, normalize
 
-UNIT = 'lazeyka-zapret.service'
+SERVICE = ['/usr/bin/python3', '-I', '/opt/LAZEYKA/resources/zapret/service.py']
 BUILTIN = Path('/opt/LAZEYKA/resources/zapret/profiles')
 HOST = re.compile(r'^\^?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$')
 
@@ -70,8 +70,7 @@ def main():
     if len(payload) > 512000:
         raise ValueError('Списки слишком велики.')
     items = json.loads(payload)
-    ctl = '/usr/bin/systemctl'
-    running = subprocess.run([ctl, 'is-active', '--quiet', UNIT], check=False).returncode == 0
+    running = subprocess.run([*SERVICE, 'is-active'], check=False).returncode == 0
     if sys.argv[1:] == ['game']:
         edits = {FILE: json.dumps(normalize(items)).encode()}
     elif sys.argv[1:] == ['lists']:
@@ -93,12 +92,12 @@ def main():
         for file, contents in edits.items():
             replace_file(file, contents)
         if restart:
-            subprocess.run([ctl, 'restart', UNIT], timeout=15, check=True)
+            subprocess.run([*SERVICE, 'restart'], timeout=35, check=True)
     except (OSError, subprocess.SubprocessError):
         for file, contents in old.items():
             replace_file(file, contents)
         if restart:
-            subprocess.run([ctl, 'restart', UNIT], timeout=15, check=False)
+            subprocess.run([*SERVICE, 'restart'], timeout=35, check=False)
         raise
 
 

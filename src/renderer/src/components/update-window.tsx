@@ -1,3 +1,5 @@
+import { downloadMessage } from '@renderer/utils/download-advice'
+import { DownloadProblem } from '@renderer/components/download-problem'
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react'
 import { motion } from 'motion/react'
 import { useTheme } from 'next-themes'
@@ -22,6 +24,7 @@ import { AppBackground } from '@renderer/components/appearance/background-layer'
 import {
   appCheckUpdate,
   appInstallUpdate,
+  getAppConfig,
   appCancelUpdateDownload,
   appDismissUpdate,
   appGetReleaseHistory,
@@ -209,6 +212,8 @@ export default function UpdateWindow(): React.ReactElement {
   const [hasMore, setHasMore] = useState(true)
   const [loadingNotes, setLoadingNotes] = useState(true)
   const [notesError, setNotesError] = useState<string | null>(null)
+  const [backup,setBackup]=useState<boolean|null>(null)
+  useEffect(()=>{void getAppConfig().then(c=>setBackup(c.backupBeforeUpdate!==false)).catch(()=>setBackup(true))},[])
   const [installing, setInstalling] = useState(false)
   const [progress, setProgress] = useState<AppUpdateProgress | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -280,7 +285,7 @@ export default function UpdateWindow(): React.ReactElement {
     setError(null)
     setProgress(null)
     try {
-      await appInstallUpdate(info.assetUrl, info.latest)
+      await appInstallUpdate(info.assetUrl, info.latest, backup ?? true)
       // macOS: установщика нет — загрузка .dmg открылась в браузере, окно остаётся.
       if (platform === 'darwin') setInstalling(false)
     } catch (e) {
@@ -300,6 +305,7 @@ export default function UpdateWindow(): React.ReactElement {
   }
 
   const percent = progress?.percent ?? null
+  const committing = installing && (progress?.state === 'preparing' || progress?.state === 'installing')
 
   return (
     <div className="relative isolate flex h-screen flex-col overflow-hidden bg-[color:var(--app-canvas,var(--background))] text-foreground select-none">
@@ -318,6 +324,7 @@ export default function UpdateWindow(): React.ReactElement {
         <button
           type="button"
           aria-label="Закрыть"
+          disabled={committing}
           // Закрытие во время загрузки отменяет её: иначе через несколько
           // минут программа внезапно закрывалась и ставила обновление.
           onClick={() =>
@@ -400,7 +407,7 @@ export default function UpdateWindow(): React.ReactElement {
 
           {notesError && !loadingNotes && (
             <div className="rounded-xl border border-st-warn/30 bg-st-warn/10 px-4 py-3 text-xs text-st-warn-text">
-              {notesError}
+              {downloadMessage(notesError)}
               <button
                 type="button"
                 onClick={() => void loadPage(notes.length === 0 ? 1 : page + 1)}
@@ -425,8 +432,14 @@ export default function UpdateWindow(): React.ReactElement {
 
       {/* Низ: загрузка и действия. */}
       <div className="relative z-10 shrink-0 border-t border-border/50 bg-card/70 px-6 py-4 ">
-        {error && <div className="mb-3 text-xs text-destructive">Не удалось установить обновление: {error}</div>}
+        {error && <DownloadProblem title="Не удалось установить обновление" message={error} />}
 
+        {hasUpdate && platform!=='linux' && !installing && (
+          <label className="mb-3 flex w-fit cursor-pointer items-center gap-2.5 py-1 text-xs">
+            <input data-update-backup type="checkbox" className="size-4 shrink-0 cursor-pointer accent-primary" checked={backup??true} disabled={backup===null} onChange={e=>setBackup(e.target.checked)}/>
+            Сохранить копию профиля перед обновлением (INCY и сценарии шифруются)
+          </label>
+        )}
         {installing && (
           <div className="mb-3 space-y-1.5">
             <div className="h-2 w-full overflow-hidden rounded-full bg-foreground/[0.08]">
@@ -442,6 +455,8 @@ export default function UpdateWindow(): React.ReactElement {
               <span>
                 {progress?.state === 'installing'
                   ? 'Запуск установщика…'
+                  : progress?.state === 'preparing'
+                    ? backup ? 'Проверяю копию профиля…' : 'Подготовка обновления…'
                   : progress?.totalBytes
                     ? `${formatMb(progress.receivedBytes)} / ${formatMb(progress.totalBytes)} МБ`
                     : progress
@@ -486,7 +501,7 @@ export default function UpdateWindow(): React.ReactElement {
                   <Button
                     variant="ghost"
                     onClick={() => void appCancelUpdateDownload().catch(() => {})}
-                    disabled={progress?.state === 'installing'}
+                    disabled={committing}
                   >
                     Отменить
                   </Button>
@@ -497,7 +512,7 @@ export default function UpdateWindow(): React.ReactElement {
                 )}
                 <Button
                   onClick={() => void handleInstall()}
-                  disabled={installing}
+                  disabled={installing || backup===null}
                   className="min-w-40 font-semibold shadow-[0_0_24px_-6px_var(--primary)]"
                 >
                   {installing ? (

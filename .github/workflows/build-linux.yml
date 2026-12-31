@@ -15,8 +15,18 @@ permissions:
 
 jobs:
   build:
-    name: Ubuntu 24.04 x64
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            deb: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            deb: arm64
+            runner: ubuntu-24.04-arm
+    name: Ubuntu 24.04 ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     env:
       REL_TAG: ${{ github.event_name == 'release' && github.ref_name || inputs.release_tag }}
@@ -35,6 +45,7 @@ jobs:
 
       - name: Сборка пакета
         run: |
+          test "$(node -p process.arch)" = "${{ matrix.arch }}"
           pnpm install --frozen-lockfile
           pnpm typecheck
           pnpm build:linux
@@ -45,19 +56,31 @@ jobs:
           sudo apt-get install -y --no-install-recommends python3-certifi python3-cryptography
           version=$(node -p 'require("./package.json").version')
           test -z "$REL_TAG" || test "${REL_TAG#v}" = "$version"
-          test "$(dpkg-deb -f dist/LAZEYKA_amd64.deb Package)" = lazeyka
-          test "$(dpkg-deb -f dist/LAZEYKA_amd64.deb Version)" = "$version"
-          test "$(dpkg-deb -f dist/LAZEYKA_amd64.deb Architecture)" = amd64
-          node scripts/smoke-native-runtime.mjs dist/linux-unpacked/resources
+          test "$(dpkg-deb -f dist/LAZEYKA_${{ matrix.deb }}.deb Package)" = lazeyka
+          test "$(dpkg-deb -f dist/LAZEYKA_${{ matrix.deb }}.deb Version)" = "$version"
+          test "$(dpkg-deb -f dist/LAZEYKA_${{ matrix.deb }}.deb Architecture)" = "${{ matrix.deb }}"
+          deb=dist/LAZEYKA_${{ matrix.deb }}.deb
+          dpkg-deb -f "$deb" Depends | grep -qw python3-certifi
+          dpkg-deb -f "$deb" Depends | grep -qw nftables
+          sudo apt-get -s install "./$deb"
+          dpkg-deb -e "$deb" dist/verify-control
+          test -x dist/verify-control/prerm
+          grep -q 'lazeyka-zapret.service' dist/verify-control/prerm
+          dpkg-deb -x "$deb" dist/verify
+          python3 -B scripts/test-linux-zapret-service.py dist/verify/opt/LAZEYKA/resources/zapret/service.py
+          dpkg-deb -c dist/LAZEYKA_${{ matrix.deb }}.deb > dist/deb-contents.txt
+          grep -F './usr/lib/systemd/system/lazeyka-zapret.service' dist/deb-contents.txt
+          grep -F './usr/lib/lazeyka/zapret-control' dist/deb-contents.txt
+          node scripts/smoke-native-runtime.mjs dist/verify/opt/LAZEYKA/resources
           cd dist
-          sha256sum LAZEYKA_amd64.deb > LAZEYKA_amd64.deb.sha256
+          sha256sum LAZEYKA_${{ matrix.deb }}.deb > LAZEYKA_${{ matrix.deb }}.deb.sha256
 
       - uses: actions/upload-artifact@v7
         with:
-          name: LAZEYKA-linux-x64-build${{ github.run_number }}
+          name: LAZEYKA-linux-${{ matrix.arch }}-build${{ github.run_number }}
           path: |
-            dist/LAZEYKA_amd64.deb
-            dist/LAZEYKA_amd64.deb.sha256
+            dist/LAZEYKA_${{ matrix.deb }}.deb
+            dist/LAZEYKA_${{ matrix.deb }}.deb.sha256
           if-no-files-found: error
 
       - name: Добавление пакета в релиз
@@ -67,10 +90,10 @@ jobs:
         run: |
           # У готового пакета в описании релиза уже может быть указана своя SHA-256.
           existing=$(gh release view "$REL_TAG" --repo "$GITHUB_REPOSITORY" --json assets \
-            --jq '.assets[] | select(.name == "LAZEYKA_amd64.deb" and .state == "uploaded") | .name')
+            --jq '.assets[] | select(.name == "LAZEYKA_${{ matrix.deb }}.deb" and .state == "uploaded") | .name')
           if [ -n "$existing" ]; then
             echo "Пакет Ubuntu уже загружен в релиз."
           else
             gh release upload "$REL_TAG" --repo "$GITHUB_REPOSITORY" \
-              dist/LAZEYKA_amd64.deb dist/LAZEYKA_amd64.deb.sha256
+              dist/LAZEYKA_${{ matrix.deb }}.deb dist/LAZEYKA_${{ matrix.deb }}.deb.sha256
           fi

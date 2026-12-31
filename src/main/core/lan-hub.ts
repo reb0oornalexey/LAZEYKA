@@ -1,3 +1,4 @@
+import { trackActivity } from './activity'
 /**
  * Раздел «Локальная сеть»: один главный выключатель, один QR.
  *  - пульт с телефона (http-сервер на адресе локальной сети, доступ по токену);
@@ -36,6 +37,7 @@ import {
 import { applySystemDns, getDohProvidersWithPing, getSystemDnsState, providersInstant } from './dns-doh'
 import { getAppConfigSync } from '../config'
 import { applyScenario, listScenarios } from './scenarios'
+import { lanDiagnostics } from './lan-diagnostics'
 import { LanProxy, isPrivateAddress, type LanProxyStats } from './lan-proxy'
 import { incyOps, onIncyOpFinish } from './incy-ops-ipc'
 import { parseRemoteOp, remoteOpStart } from './lan-remote-jobs'
@@ -95,7 +97,9 @@ export function loadLanSettings(): LanSettings {
   return s
 }
 
+let restoringPreferences=false
 function saveLanSettings(next: LanSettings): void {
+  if(restoringPreferences)throw new Error('Восстанавливаются настройки локальной сети. Повторите позже.')
   cache = next
   mkdirSync(path.dirname(settingsFile()), { recursive: true })
   writeFileAtomic(settingsFile(), JSON.stringify(next, null, 2))
@@ -114,6 +118,8 @@ export interface LanState {
   setupUrl: string | null
   proxy: { host: string; port: number; active: boolean; authRequired: boolean } | null
   stats: LanProxyStats | null
+  deviceHint: string
+  diagnosticEpoch: number
   /** Сеть, в которой работает компьютер: «public» — «Общедоступная» (брандмауэр Windows может не пускать). */
   networkCategory: 'public' | 'private' | 'domain' | 'unknown'
   firewallRule: boolean
@@ -215,7 +221,7 @@ async function firewallApply(): Promise<void> {
   try {
     await runNetsh(firewallAddArgs([s.hubPort, s.proxyPort]))
   } catch (e) {
-    throw new Error(`Не удалось добавить правило брандмауэра: ${e instanceof Error ? e.message : String(e)}`)
+    throw new Error(`Не удалось добавить правило брандмауэра: ${e instanceof Error ? e.message : String(e)}`, { cause: e })
   }
   saveLanSettings({ ...loadLanSettings(), firewallRule: true })
 }
@@ -382,7 +388,7 @@ function remoteState(): unknown {
       // Свою картинку сценария передаём, только если это небольшая data:-картинка.
       icon: typeof s.icon === 'string' && /^data:image\/(png|jpeg|webp|gif);base64,/.test(s.icon) && s.icon.length < 40_000 ? s.icon : undefined
     })),
-    proxy: { on: Boolean(proxy), busy },
+    proxy: { on: Boolean(proxy), busy, diagnosticEpoch: lanDiagnostics.epoch },
     events: remoteEvents.slice(-10)
   }
 }
@@ -652,12 +658,29 @@ function validatePorts(hub: number, prx: number): void {
   if (hub === prx) throw new Error('Порты пульта и прокси должны различаться.')
 }
 
+function setShareProxy(next: LanProxy | null): void {
+  if (proxy === next) return
+  youtubeProxyAbort?.abort()
+  proxy = next
+  if (next) {
+    appLog('info', '[Локальная сеть] Прокси для устройств запущен')
+    lanDiagnostics.start(() => {
+      youtubeProxyAbort?.abort()
+      next.clearDns()
+    }, (level, text) => appLog(level, '[Локальная сеть] ' + text))
+  } else {
+    lanDiagnostics.stop()
+    appLog('info', '[Локальная сеть] Прокси для устройств остановлен')
+  }
+}
+
 async function startShareProxy(srv: LanServer, ip: string, settings: LanSettings): Promise<LanProxy> {
   const prx = new LanProxy({
     host: ip,
     port: settings.proxyPort,
     username: settings.proxyUser,
     password: settings.proxyPass,
+    observe: lanDiagnostics.observe,
     log: (message) => appLog('warn', `[Локальная сеть] ${message}`),
     isSelfService: (address, port) => port === loadLanSettings().hubPort && srv.hosts().includes(address)
   })
@@ -693,10 +716,10 @@ function remoteProxyShare(on: boolean, peer: { ip: string; port: number }): Prom
           await next.stop()
           throw error
         }
-        proxy = next
+        setShareProxy(next)
       } else {
         saveLanSettings({ ...settings, share: false })
-        proxy = null
+        setShareProxy(null)
         await current?.stop()
       }
       return { ok: true }
@@ -759,10 +782,11 @@ async function startAll(): Promise<void> {
     throw e
   }
   server = srv
-  proxy = prx
+  setShareProxy(prx)
   boundIp = ip
   enabled = true
-  appLog('info', `[Локальная сеть] включена на ${ip}`)
+  trackActivity('lan',true)
+  appLog('info', '[Локальная сеть] включена')
   await firewallOnStart()
   await syncHotspotListeners()
 }
@@ -808,7 +832,7 @@ function syncHotspotListeners(): Promise<void> {
         if (prx) await prx.addHost(want)
         hotspotIp = want
         hsWarn.reset()
-        appLog('info', `[Локальная сеть] слушаю и в раздаваемой сети Wi-Fi: ${want}`)
+        appLog('info', '[Локальная сеть] подключена раздаваемая сеть Wi-Fi')
       }
     } catch (e) {
       if (want) {
@@ -848,12 +872,13 @@ async function stopAll(): Promise<void> {
   const srv = server
   const prx = proxy
   server = null
-  proxy = null
+  setShareProxy(null)
   boundIp = null
   hotspotIp = null
   hotspotSeen = null
   hsWarn.reset()
   enabled = false
+  trackActivity('lan',false)
   await Promise.all([srv?.stop(), prx?.stop()])
   await firewallRemove()
   appLog('info', '[Локальная сеть] выключена')
@@ -864,6 +889,25 @@ function enqueue<T>(fn: () => Promise<T>): Promise<T> {
   const next = queue.then(fn, fn)
   queue = next.catch(() => void 0)
   return next
+}
+
+export function canRestoreLanPreferences():boolean {
+  return !enabled && !busy && !server && !proxy && !hotspotStartedByUs && !hotspotSync
+}
+
+// Serialize a restore with starts and stops. A pending start must use the
+// committed settings, or the original ones when the config write fails.
+export function withLanPreferencesRestore<T>(restore:()=>Promise<T>):Promise<T>{
+  return enqueue(async()=>{
+    if(!canRestoreLanPreferences())throw new Error('Сначала выключите локальную сеть и откройте сравнение повторно.')
+    restoringPreferences=true
+    try {
+      return await restore()
+    } finally {
+      cache=null
+      restoringPreferences=false
+    }
+  })
 }
 
 async function setEnabled(on: boolean): Promise<LanState> {
@@ -877,6 +921,7 @@ async function setEnabled(on: boolean): Promise<LanState> {
     } catch (e) {
       lastError = e instanceof Error ? e.message : String(e)
       enabled = false
+      trackActivity('lan',false)
       throw e
     } finally {
       busy = false
@@ -965,6 +1010,8 @@ async function buildState(): Promise<LanState> {
     setupUrl: showProxy ? `http://${ip}:${s.hubPort}/setup` : null,
     proxy: showProxy ? { host: ip, port: s.proxyPort, active: Boolean(proxy), authRequired: Boolean(s.proxyUser && s.proxyPass) } : null,
     stats: proxy ? proxy.stats() : null,
+    deviceHint: proxy ? lanDiagnostics.deviceHint() : '',
+    diagnosticEpoch: lanDiagnostics.epoch,
     networkCategory: category,
     firewallRule: s.firewallRule,
     firewallBlockers,
@@ -1006,9 +1053,10 @@ export async function stopLanOnQuit(): Promise<void> {
   const srv = server
   const prx = proxy
   server = null
-  proxy = null
+  setShareProxy(null)
   hotspotIp = null
   enabled = false
+  trackActivity('lan',false)
   const stops = [srv?.stop(), prx?.stop(), pendingCheck]
   firewallRemoveSync()
   if (hotspotStartedByUs) {
@@ -1053,7 +1101,7 @@ function checkYouTubeThroughProxy(): Promise<{ label: string; ok: boolean; detai
       const host = net.isIPv6(ip) ? `[${ip}]` : ip
       await checkSession.setProxy({ mode: 'fixed_servers', proxyRules: `http://${host}:${settings.proxyPort}`, proxyBypassRules: '<-loopback>' })
       controller.signal.throwIfAborted()
-      return await Promise.all(YOUTUBE_PROXY_CHECKS.map(({ label, url, minBytes }) =>
+      const results = await Promise.all(YOUTUBE_PROXY_CHECKS.map(({ label, url, minBytes }) =>
         new Promise<{ label: string; ok: boolean; detail: string }>((resolve) => {
           const req = electronNet.request({ url, session: checkSession, redirect: 'manual' })
           let sentAuth = false
@@ -1082,7 +1130,7 @@ function checkYouTubeThroughProxy(): Promise<{ label: string; ok: boolean; detai
               ['youtube.com', 'google.com', 'googlevideo.com'].some((domain) =>
                 destination.hostname === domain || destination.hostname.endsWith('.' + domain))
             if (trusted && minBytes) req.followRedirect()
-            else finish(trusted, trusted ? `Ответил через прокси (перенаправление ${status})` : `Неожиданное перенаправление: ${destination.hostname}`)
+            else finish(trusted, trusted ? `Ответил через прокси (перенаправление ${status})` : 'Неожиданное перенаправление')
           })
           req.on('response', (res) => {
             const ok = res.statusCode >= 200 && res.statusCode < 300
@@ -1095,12 +1143,17 @@ function checkYouTubeThroughProxy(): Promise<{ label: string; ok: boolean; detai
               if (received >= minBytes) finish(true, `Загружено ${minBytes / 1024} КБ через прокси`)
             })
             res.on('end', () => finish(false, `Сервер ответил, но прислал меньше ${minBytes / 1024} КБ (${received} байт)`))
-            res.on('error', (error) => finish(false, error.message))
+            res.on('error', () => finish(false, 'Соединение прервалось при загрузке'))
           })
-          req.on('error', (error) => finish(false, error.message))
+          req.on('error', (error) => {
+            const code = error.message.match(/\bERR_[A-Z_]{1,60}\b/)?.[0]
+            finish(false, 'Не удалось получить ответ через прокси' + (code ? ' (' + code + ')' : ''))
+          })
           req.end()
         })
       ))
+      if (!controller.signal.aborted) lanDiagnostics.recordCheck(results)
+      return results
     } finally {
       await checkSession.closeAllConnections().catch(() => void 0)
     }

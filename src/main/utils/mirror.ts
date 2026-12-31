@@ -103,7 +103,7 @@ async function fetchWithTimeout(url: string, init: RequestInit): Promise<Respons
     // Е6: через VPN INCY, если так настроено и он подключён (иначе напрямую).
     return await updateFetch(url, { ...init, signal: ctrl.signal })
   } catch (e) {
-    if (ctrl.signal.aborted && !outer?.aborted) throw new Error(`сервер не ответил за ${RESPONSE_TIMEOUT_MS / 1000} с`)
+    if (ctrl.signal.aborted && !outer?.aborted) throw new Error(`сервер не ответил за ${RESPONSE_TIMEOUT_MS / 1000} с`, { cause: e })
     throw e
   } finally {
     clearTimeout(t)
@@ -175,12 +175,12 @@ export async function fetchWithMirror(url: string, init: RequestInit = {}, opts:
     if (e instanceof Error && e.message.startsWith('Контрольная сумма')) throw e
     if (!expected && opts.mirrorRequiresDigest) {
       throw new Error(
-        `GitHub не отдал файл (${e instanceof Error ? e.message : String(e)}), а скачать с зеркала без контрольной суммы небезопасно. Попробуйте позже`
+        `GitHub не отдал файл (${e instanceof Error ? e.message : String(e)}), а скачать с зеркала без контрольной суммы небезопасно. Попробуйте позже`, { cause: e }
       )
     }
     appLog('warn', `[mirror] GitHub: ${e instanceof Error ? e.message : String(e)} — качаю с зеркала SourceForge`)
     const res = await fetchWithTimeout(mirror, { ...init, redirect: 'follow' })
-    if (!res.ok) throw new Error(`Не скачалось ни с GitHub, ни с зеркала (HTTP ${res.status})`)
+    if (!res.ok) throw new Error(`Не скачалось ни с GitHub, ни с зеркала (HTTP ${res.status})`, { cause: e })
     const body = await readAll(res, flag, false, init.signal ?? undefined)
     verify(body, expected, 'зеркало SourceForge')
     return new Response(new Uint8Array(body), { status: 200, headers: res.headers })

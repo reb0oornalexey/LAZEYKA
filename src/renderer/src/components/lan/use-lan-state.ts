@@ -1,3 +1,4 @@
+import { useWindowHidden } from '@renderer/store/lite-mode'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { lanGetState, onLanState, type LanState } from '@renderer/utils/lan-api'
 
@@ -33,25 +34,12 @@ export function useLanState(): { state: LanState | null; reload: () => Promise<v
   }, [reload])
 
   const enabled = state?.enabled ?? false
+  const hidden = useWindowHidden()
   useEffect(() => {
-    if (!enabled) return
-    let timer: ReturnType<typeof setInterval> | null = null
-    const start = (): void => {
-      if (timer) clearInterval(timer)
-      timer = setInterval(() => void reload(), 3000)
-    }
-    const stop = (): void => {
-      if (timer) clearInterval(timer)
-      timer = null
-    }
-    const onVis = (): void => (document.visibilityState === 'visible' ? start() : stop())
-    if (document.visibilityState === 'visible') start()
-    document.addEventListener('visibilitychange', onVis)
-    return () => {
-      stop()
-      document.removeEventListener('visibilitychange', onVis)
-    }
-  }, [enabled, reload])
+    if (!enabled || hidden) return
+    const timer = setInterval(() => void reload(), 3000)
+    return () => clearInterval(timer)
+  }, [enabled, hidden, reload])
 
   return { state, reload, setState, loadError }
 }

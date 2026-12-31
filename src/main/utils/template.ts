@@ -40,6 +40,7 @@ export const defaultConfig: AppConfig = {
   subTrafficNotifyPct: 10,
   updatesViaIncy: false,
   backupBeforeUpdate: true,
+  backupLimit: 3,
   // Новые горячие клавиши по умолчанию не назначены.
   prematchToggleShortcut: undefined,
   miniWindowShortcut: undefined,

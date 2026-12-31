@@ -1,11 +1,19 @@
+import { StitchedNick,publicBanner,publicInsignia } from './hub/reward-patches'
+import { donationsGet, money } from '@renderer/utils/hub-donations-api'
+import { useHubStore } from '@renderer/store/hub-store'
+import { useStreamerStore } from '@renderer/store/streamer-store'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { ArrowLeft, ArrowRight, Compass, Crosshair, Star, X } from 'lucide-react'
 import { toast } from 'sonner'
+import { DonorChip } from '@renderer/components/hub/donation-ui'
+import { scrollToDonations } from '@renderer/components/hub/donate-shortcut'
 import { Button } from '@renderer/components/ui/button'
 import { linuxUnavailableRoutes, platform, version as appVersion } from '@renderer/utils/init'
-import { openExternalUrl } from '@renderer/utils/ipc'
+import { essentials, useLiteMode } from '@renderer/store/lite-mode'
+import { readProfileUi } from '@renderer/utils/profile-ui'
+import { openExternalUrl, zapretEngine } from '@renderer/utils/ipc'
 import {
   INTRO_TOUR,
   TOUR_EVENT,
@@ -20,6 +28,33 @@ import {
 } from '@renderer/lib/tour'
 import { ackInstallState, getInstallState } from '@renderer/utils/install-state-api'
 import { clearTourFocus, requestTourFocus } from '@renderer/lib/tour-focus'
+
+function RewardTour() {
+  const streaming = useStreamerStore(s=>s.state?.active)
+  const unlocked = useHubStore(s=>!!s.supporter?.unlocked) && !streaming
+  const minimum = useHubStore(s => s.supporter?.minimum)
+  const [amount, setAmount] = useState<number>()
+  useEffect(() => {
+    if (minimum) return
+    let alive = true
+    void donationsGet().then(d => { if (alive) setAmount(d?.cardMinimum) }).catch(() => undefined)
+    return () => { alive = false }
+  }, [minimum])
+  const limit = minimum || amount
+  return <>
+    <div className="my-3 flex flex-wrap items-center justify-center gap-2" data-tour-nick-preview>
+
+      <StitchedNick scene={publicBanner('patch:donor')} items={publicInsignia(['app-1','collect-10'])}>
+      <DonorChip nick="Комета" levels={[]} level={-1}
+        st={{ color: '#b394ff', tint: '#65e5ff', effect: 'shine', badge: 'planet', glow: true, font: 'rounded' }} />
+      </StitchedNick>
+
+    </div>
+    <p className="text-[13px] font-bold text-primary" data-tour-reward-limit>
+      {unlocked ? 'Ваша коллекция уже открыта' : limit ? 'Награды за поддержку от ' + money(limit) + ' в сумме' : 'Порог поддержки смотрите в разделе «Награды»'}
+    </p>
+  </>
+}
 
 interface Rect {
   top: number
@@ -90,7 +125,18 @@ export default function FeatureTour(): React.ReactElement | null {
   const { pathname } = useLocation()
   const pathRef = useRef(pathname)
   const [tour, setTour] = useState<Tour | null>(null)
-  const [index, setIndex] = useState(0)
+  // Resolve once per tour, before the first step, so its length never changes
+  // halfway through. A version label alone doesn't guarantee winws2 is present.
+  const startRequest = useRef(0)
+  const begin = useCallback(async (next: Tour) => {
+    const request = ++startRequest.current
+    const needsEngine = platform === 'win32' && next.steps.some(s => s.target === 'zapret-blockcheck')
+    const v2 = needsEngine && (await zapretEngine().catch(() => undefined)) === 'winws2.exe'
+    if (request !== startRequest.current) return
+    setIndex(0)
+    setTour(v2 ? next : { ...next, steps: next.steps.filter(s => s.target !== 'zapret-blockcheck') })
+  }, [])
+  const [position, setIndex] = useState(0)
   const [nonce, setNonce] = useState(0)
   const [rect, setRect] = useState<Rect | null>(null)
   const [vp, setVp] = useState<Viewport>({ w: window.innerWidth, h: window.innerHeight })
@@ -101,16 +147,46 @@ export default function FeatureTour(): React.ReactElement | null {
     pathRef.current = pathname
   }, [pathname])
 
-  const steps = useMemo(
-    () => tour?.steps.filter((step) => (!step.only || step.only === platform) &&
-      (platform !== 'linux' || (!linuxUnavailableRoutes.has(step.route) && step.target !== 'incy-killswitch-reset'))) ?? [],
-    [tour]
-  )
+  const streaming = useStreamerStore(s=>s.state?.active)
+  const rewarded = useHubStore(s=>!!s.supporter?.unlocked) && !streaming
+  const lite = useLiteMode((s) => s.enabled)
+  const omitted = useLiteMode(s=>s.hidden)
+  const extra = useLiteMode((s) => s.extra)
+  const sites = useLiteMode((s) => s.features.sites)
+  const steps = useMemo(() => {
+    if (!tour) return []
+    const available = tour.steps.filter(({ only, route, target }) =>
+      route !== '/admin' && !target.startsWith('admin-') &&
+      (!only || only === platform) &&
+      (platform !== 'linux' || (!linuxUnavailableRoutes.has(route) && target !== 'incy-killswitch-reset')) &&
+      (target === 'rewards-card' || (lite ? essentials.has(route) || extra.includes(route) : !omitted.includes(route)))
+    )
+    if (!lite) {
+      try {
+        const { layout } = readProfileUi()
+        return available.filter(({ target }) => {
+          if (target === 'home-status' || target === 'home-rescue') return layout.some((slot) => slot.id === 'status')
+          if (target === 'home-services') return layout.some((slot) => slot.id === 'sites')
+          return true
+        })
+      } catch {
+        return available
+      }
+    }
+    return available
+      .filter(({ target }) => target !== 'home-widgets' && target !== 'weather-shortcut' &&
+        (target !== 'home-services' || sites))
+      .map((step) => step.target === 'home-status' && tour.kind === 'intro' ? {
+        ...step, target: 'lite-controls', title: 'Управление службами',
+        text: 'Кнопка справа включает или выключает одну службу. Нажмите название, чтобы открыть её настройки.'
+      } : step)
+  }, [tour, lite, extra, sites, omitted])
+  const index = Math.min(position, Math.max(0, steps.length - 1))
   const step = steps[index]
 
   /** finished — дошли до «Готово»; иначе экскурсию закрыли или пропустили. */
   const close = useCallback(
-    (finished = false) => {
+    (finished = false, leaving = false) => {
       if (tour) {
         if (tour.kind === 'intro') {
           markOnboardingDone()
@@ -122,14 +198,18 @@ export default function FeatureTour(): React.ReactElement | null {
         }
         if (!finished) {
           const button = tour.kind === 'intro' ? 'Знакомство с программой' : `Что нового в ${tour.version}`
-          toast(`Экскурсию можно повторить через кнопку «${button}» в разделе «Информация»`, { duration: 5000 })
+          const hint = lite && !extra.includes('/about')
+            ? 'Для повтора добавьте «Информацию» через шестерёнку лёгкого режима.'
+            : `Повторить экскурсию можно в разделе «Информация» кнопкой «${button}».`
+          toast(hint, { duration: 5000 })
         }
       }
+      if (!leaving && step?.nickPreview && pathRef.current === '/rewards') navigate('/home',{replace:true})
       clearTourFocus()
       setTour(null)
       setIndex(0)
     },
-    [tour]
+    [tour, lite, extra, navigate, step]
   )
 
   // Первый показ: через пару секунд после запуска, когда окно уже отрисовано.
@@ -152,33 +232,32 @@ export default function FeatureTour(): React.ReactElement | null {
         })
         const t = pick === 'intro' ? INTRO_TOUR : pick === 'whatsnew' ? latest : null
         if (!t) return
-        setIndex(0)
-        setTour(t)
+        void begin(t)
       })
     }, 2500)
     return () => {
       alive = false
       clearTimeout(timer)
     }
-  }, [])
+  }, [begin])
 
   useEffect(() => {
     const onStart = (e: Event): void => {
       const v = (e as CustomEvent<{ version?: string }>).detail?.version
       const t = (v ? tourFor(v) : null) ?? latestTour()
       if (!t) return
-      setIndex(0)
-      setTour(t)
+      void begin(t)
     }
     window.addEventListener(TOUR_EVENT, onStart)
     return () => window.removeEventListener(TOUR_EVENT, onStart)
-  }, [])
+  }, [begin])
 
   // Открыть раздел и вкладку шага.
   useEffect(() => {
     if (!step) return
     requestTourFocus({ route: step.route, tab: step.tab })
-    if (pathRef.current !== step.route) navigate(step.route)
+    if (step.nickPreview) navigate('/rewards?tour=1',{replace:pathRef.current==='/rewards'})
+    else if (pathRef.current !== step.route) navigate(step.route)
   }, [step, nonce, navigate])
 
   // Найти цель, прокрутить к ней и следить за положением и размером.
@@ -203,7 +282,7 @@ export default function FeatureTour(): React.ReactElement | null {
           ro.observe(el)
           if (!scrolled) {
             scrolled = true
-            el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'smooth' })
+            el.scrollIntoView({ block: step.nickPreview ? 'start' : 'center', inline: 'nearest', behavior: 'smooth' })
             // Страница могла дорисоваться и сдвинуть цель: один повторный взгляд.
             lateScroll = setTimeout(() => {
               if (!el) return
@@ -293,7 +372,25 @@ export default function FeatureTour(): React.ReactElement | null {
           </button>
         </div>
         <div className="text-[15px] font-black tracking-tight">{step.title}</div>
-        <p className="mt-1 text-[13px] leading-relaxed text-muted-foreground">{step.text}</p>
+        {step.nickPreview && <RewardTour />}
+        <p className="mt-1 text-[13px] leading-relaxed text-muted-foreground">{step.nickPreview && rewarded ? 'Спасибо, что вы с нами! Выберите иллюстрированную нашивку для ника и добавьте до трёх значков. Планируем пополнять коллекцию новыми наградами и вариантами оформления.' : step.text}</p>
+        {step.nickPreview && (
+          <div className="mt-3 flex flex-wrap gap-1.5">
+            <Button size="sm" className="flex-1 px-2" onClick={() => {
+              close(true, true)
+              navigate('/rewards', {replace: true})
+            }}>
+              Открыть награды
+            </Button>
+            {!rewarded && <Button size="sm" variant="outline" className="flex-1 px-2" onClick={() => {
+              close(true, true)
+              navigate('/support', {replace: true})
+              scrollToDonations()
+            }}>
+              Посмотреть сбор
+            </Button>}
+          </div>
+        )}
         {step.link && isHttps(step.link.url) && (
           <button
             type="button"

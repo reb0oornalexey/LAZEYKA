@@ -7,8 +7,10 @@ import { Button } from '@renderer/components/ui/button'
 import { Input } from '@renderer/components/ui/input'
 import { LiveNumber, type LzTone } from '@renderer/components/lz'
 import { ScoreCells } from '@renderer/components/zapret/score-cells'
+import { scoreSummary, checkOutcome } from '@renderer/components/zapret/strategy-score'
 import { cn, POWER_ON_BANNER_STYLE } from '@renderer/lib/utils'
 import { useZapretLab } from '@renderer/store/zapret-lab-store'
+import { useWindowHidden } from '@renderer/store/lite-mode'
 import type { StrategyTestProgress } from '@renderer/utils/ipc'
 import {
   isAutopickRunning,
@@ -25,6 +27,12 @@ const PHASES: { id: AutopickState['phase'][]; label: string; text: string }[] = 
   { id: ['diagnose'], label: 'Что именно блокируется', text: 'Без Zapret, несколько секунд' },
   { id: ['families'], label: 'Подходящие приёмы', text: 'Проверяю только приёмы против найденной блокировки' },
   { id: ['refine'], label: 'Уточнение и перепроверка', text: 'Проверяю варианты настроек и повторяю тест лучших кандидатов' }
+]
+
+const ZAPRET2_PHASES: typeof PHASES = [
+  { id: ['diagnose'], label: 'Доступность без Zapret', text: 'Проверяю исходное подключение' },
+  { id: ['families'], label: 'Сравнение стратегий', text: 'Сравниваю доступность сервисов и загрузку данных' },
+  PHASES[2]
 ]
 
 type ArcState = 'done' | 'now' | 'wait' | 'fail'
@@ -106,6 +114,12 @@ type DialogState = Omit<AutopickState, 'tries'> & {
   tries: Omit<AutopickState['tries'][number], 'family'>[]
 }
 
+function missingScore(reason?: string): string {
+  if (reason === 'missing') return 'Файл не найден'
+  if (reason === 'start') return 'Нет запуска движка'
+  return 'Замер прервался'
+}
+
 function stateForZapret2(progress: StrategyTestProgress | null): DialogState {
   const pick = progress?.autopick
   const report = progress?.report
@@ -118,31 +132,64 @@ function stateForZapret2(progress: StrategyTestProgress | null): DialogState {
     current: progress?.strategy?.replace(/\.bat$/i, ''),
     step: progress?.current ?? 0,
     totalSteps: progress?.total ?? 0,
-    diag: pick?.baseline?.map(({ id, label, ok }) => ({ id, label, verdict: ok ? 'ok' : 'other', text: ok ? 'Открывается' : 'Нет ответа без Zapret' })),
-    tries: Object.entries(report?.results ?? progress?.done ?? {}).map(([file, value]) => ({
-      label: file.replace(/\.bat$/i, ''), score: value.score, allOpen: value.okCount === value.totalCount,
+    diag: pick?.baseline?.map(({ id, label, ok }) => ({ id, label, verdict: ok ? 'ok' : 'other', text: ok ? 'Открывается' : 'Проверка без Zapret не пройдена' })),
+    tries: [...Object.entries(report?.results ?? progress?.done ?? {}).filter(([file]) => file !== report?.tuned?.file).map(([file, value]) => ({
+      label: file.replace(/\.bat$/i, ''), score: value.score, allOpen: !value.confirmationFailed && value.totalCount > 0 && value.okCount === value.totalCount,
+      error: value.confirmationFailed ? 'Не подтвердилось' : value.totalCount ? undefined : missingScore(value.notRun),
       okChecks: value.okCount, totalChecks: value.totalCount
-    })),
+    })), ...(report?.trials ?? pick?.trials ?? []).map(t => ({
+      label: t.label, score: t.score, okChecks: t.okCount, totalChecks: t.totalCount, allOpen: t.totalCount > 0 && t.okCount === t.totalCount,
+      error: t.totalCount ? undefined : missingScore(t.notRun)
+    }))],
     outcome: report?.keptCurrent ? 'kept' : outcome ? (outcome.okCount === outcome.totalCount ? 'found' : 'partial') : 'nothing',
     result: outcome ? {
       targets: [], score: outcome.score, okChecks: outcome.okCount, totalChecks: outcome.totalCount,
       allOpen: outcome.okCount === outcome.totalCount
     } : undefined,
     modelLabel: best?.replace(/\.bat$/i, ''),
-    why: report?.keptCurrent ? 'Подбор не нашёл варианта, который сохраняет уже открывающиеся сайты и дополнительно открывает новые.' : undefined,
+    why: report?.tuning?.suggested && !report.keptCurrent ? 'Лучшая стратегия уже проверена. Можно выбрать её без нового замера.'
+      : report?.tuning?.issue === 'dns'
+      ? 'DNS несколько раз не вернул адреса одних и тех же сайтов. Остановили перебор. Проверьте эти адреса в разделе «Диагностика» и повторите подбор после восстановления DNS.'
+      : report?.tuning?.issue === 'rateLimit'
+      ? 'Сервер несколько раз ответил HTTP 429. Остановили перебор, чтобы не увеличивать число запросов. Повторите проверку позже.'
+      : report?.keptCurrent ? outcome?.score === 1
+      ? 'Все проверки уже пройдены. Текущая стратегия сохранена.'
+      : 'Не удалось подтвердить улучшение с сохранением всех доступных адресов.'
+      : outcome?.score === 1 ? 'Все адреса ответили дважды. Дальнейший перебор не нужен.' : undefined,
     message: progress?.message
   }
 }
 
+function Elapsed({ startedAt }: { startedAt?: number }) {
+  const hidden = useWindowHidden()
+  const [now, setNow] = useState(Date.now)
+  useEffect(() => {
+    if (hidden || !startedAt) return
+    const timer = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [startedAt, hidden])
+  return <span className="shrink-0 text-muted-foreground tabular-nums">
+    {startedAt ? `прошло ${Math.max(0, Math.floor((now - startedAt) / 1000))} с` : 'подготовка'}
+  </span>
+}
+
 const ZapretAutopickDialog: React.FC<{
-  version2?: { progress: StrategyTestProgress | null; stop: () => void; restart: () => void }
+  version2?: { progress: StrategyTestProgress | null; stopping: boolean; stop: () => void; restart: () => void; openBlockcheck: () => void; choose: (file: string) => void; enabled: boolean }
 }> = ({ version2 }) => {
   const { autopick, autopickOpen, setAutopickOpen, refreshCustom } = useZapretLab()
+  const report = version2?.progress?.report
+  const suggested = report?.tuning?.suggested
+  const reused = report?.tuning?.reused ?? version2?.progress?.autopick?.reused ?? 0
+  const tuning = report?.tuning
+  const savedOnly = tuning?.checked === 0 && !report?.trials?.length
+  const choices = tuning?.choices ?? version2?.progress?.autopick?.choices
+  const bestResult = report?.bestStrategy ? report.results[report.bestStrategy] : undefined
   const s: DialogState | null = version2 ? stateForZapret2(version2.progress) : autopick
   const [name, setName] = useState('')
   const [busy, setBusy] = useState<'save' | 'enable' | null>(null)
   const [savedFile, setSavedFile] = useState<string | null>(null)
-  const [stopping, setStopping] = useState(false)
+  const [legacyStopping, setStopping] = useState(false)
+  const stopping = version2?.stopping ?? legacyStopping
   const running = isAutopickRunning(s)
 
   useEffect(() => {
@@ -209,7 +256,8 @@ const ZapretAutopickDialog: React.FC<{
   const elapsed = s?.startedAt ? Math.round(((s.finishedAt ?? Date.now()) - s.startedAt) / 1000) : 0
 
   const failed = s?.phase === 'error'
-  const arcStates: ArcState[] = PHASES.map((_, i) => {
+  const phases = version2 ? ZAPRET2_PHASES : PHASES
+  const arcStates: ArcState[] = phases.map((_, i) => {
     if (!s) return 'wait'
     if (s.phase === 'done') return 'done'
     if (running) return i < pi ? 'done' : i === pi ? 'now' : 'wait'
@@ -219,7 +267,7 @@ const ZapretAutopickDialog: React.FC<{
   })
   const ringTone: LzTone =
     s?.phase === 'done'
-      ? s.outcome === 'found' || s.outcome === 'not-needed'
+      ? s.outcome === 'found' || s.outcome === 'not-needed' || (s.outcome === 'kept' && s.result?.allOpen)
         ? 'on'
         : s.outcome === 'partial'
           ? 'warn'
@@ -240,7 +288,7 @@ const ZapretAutopickDialog: React.FC<{
     '—'
   )
   const centerSub = running
-    ? s?.totalSteps
+    ? version2 && s?.phase === 'refine' ? 'проверка' : s?.totalSteps
       ? `проверка из ${s.totalSteps}`
       : 'готовлюсь'
     : s?.phase === 'done'
@@ -253,7 +301,7 @@ const ZapretAutopickDialog: React.FC<{
 
   const outcomeTitle =
     s?.outcome === 'kept'
-      ? 'Текущая стратегия лучше или равна'
+      ? 'Текущая стратегия сохранена'
       : s?.outcome === 'found'
       ? 'Найдена рабочая стратегия'
       : s?.outcome === 'partial'
@@ -318,15 +366,17 @@ const ZapretAutopickDialog: React.FC<{
                 </h2>
                 <p className="mt-1 text-[12.5px] leading-relaxed text-muted-foreground">
                   {running
-                    ? version2 ? 'Сначала проверяю сайты напрямую, затем стратегии и параметры лучшей.' : 'Zapret на время подбора выключен, потом вернётся как был. Обычно до минуты-двух.'
+                    ? version2 ? 'При необходимости запущу Blockcheck 2 для YouTube и Discord. Первая загрузка около 19 МБ. Связь может прерываться.' : 'Zapret на время подбора выключен, потом вернётся как был. Обычно до минуты-двух.'
                     : s.phase === 'stopped'
                       ? 'Zapret возвращён в прежнее состояние.'
                       : s.phase === 'error'
-                        ? 'Zapret возвращён в прежнее состояние. Причина — ниже.'
-                        : `Готово за ${elapsed} с.`}
+                        ? 'Проверьте состояние Zapret. Подробности ниже.'
+                        : savedOnly ? 'По сохранённым результатам' : `Готово за ${elapsed} с.`}
                 </p>
-                <ol className="mt-3 space-y-1.5">
-                  {PHASES.map((p, i) => {
+                {savedOnly ? (
+                  <p className="mt-3 text-xs leading-relaxed text-muted-foreground">Сохранено оценок · {reused}. Стратегии не запускали повторно. Обновить оценки можно в каталоге.</p>
+                ) : <ol className="mt-3 space-y-1.5">
+                  {phases.map((p, i) => {
                     const st = arcStates[i]
                     return (
                       <li key={p.label} className="flex items-center gap-2.5 text-[12.5px]">
@@ -344,11 +394,11 @@ const ZapretAutopickDialog: React.FC<{
                         >
                           {st === 'done' ? <Check className="size-3" strokeWidth={3} /> : st === 'now' ? <Loader2 className="size-3 animate-spin" /> : i + 1}
                         </span>
-                        <span className={cn('font-semibold whitespace-nowrap', st === 'wait' ? 'text-muted-foreground' : 'text-foreground')}>{p.label}</span>
+                        <span className={cn('font-semibold whitespace-nowrap', st === 'wait' ? 'text-muted-foreground' : 'text-foreground')}>{version2 && i === 0 && reused > 0 && !version2.progress?.autopick?.baseline ? 'Сохранённые результаты' : p.label}</span>
                       </li>
                     )
                   })}
-                </ol>
+                </ol>}
               </div>
             </div>
 
@@ -357,11 +407,24 @@ const ZapretAutopickDialog: React.FC<{
                 <div>
                   <div className="flex items-baseline justify-between gap-3 text-[12.5px]">
                     <span className="min-w-0 truncate font-semibold text-foreground">
-                      {version2 || s.phase === 'diagnose' || s.tries.length === 0 ? (s.current ?? PHASES[Math.min(pi, 2)].text) : PHASES[Math.min(pi, 2)].text}
+                      {version2 || s.phase === 'diagnose' || s.tries.length === 0 ? (s.current ?? phases[Math.min(pi, 2)].text) : phases[Math.min(pi, 2)].text}
                     </span>
-                    <span className="shrink-0 text-muted-foreground tabular-nums">прошло {elapsed} с</span>
+                    <Elapsed startedAt={s.startedAt} />
                   </div>
-                  {s.totalSteps > 1 && (
+                  {version2 && s.phase !== 'refine' && (
+                    <p className="mt-1 text-xs text-muted-foreground">
+                      {reused ? `Уже проверено ранее · ${reused}. Проверим только пропущенные стратегии и новые варианты.` : 'Проверим весь список. Следующий подбор использует эти результаты.'}
+                      {s.step > 0 && s.totalSteps > 1 && <strong> Стратегия {s.step} из {s.totalSteps}</strong>}
+                    </p>
+                  )}
+                  {version2 && s.phase === 'refine' && (
+                    <p className="mt-1 text-xs text-muted-foreground">
+                      {stopping ? 'Завершаем проверку и возвращаем прежнее состояние Zapret.'
+                        : s.current?.includes('Blockcheck 2') ? 'После проверки автоматически продолжим подбор. Если остановить сейчас, уже полученные оценки сохранятся.'
+                        : 'Проверяем, откроются ли новые адреса без потери уже доступных.'}
+                    </p>
+                  )}
+                  {s.totalSteps > 1 && !(version2 && s.phase === 'refine') && (
                     <div className="mt-2 flex h-1.5 gap-[3px]" aria-hidden>
                       {Array.from({ length: s.totalSteps }, (_, i) => (
                         <span
@@ -403,7 +466,67 @@ const ZapretAutopickDialog: React.FC<{
                       ))}
                     </div>
                   )}
-                  {version2 && version2.progress?.report?.bestStrategy && !version2.progress.report.keptCurrent && (
+                  {tuning && bestResult && (
+                    <div className="mt-3 space-y-2 text-xs">
+                      <div className="font-semibold">
+                        {!savedOnly && tuning.before !== undefined && <>Было {tuning.before} из {bestResult.totalCount} · </>}
+                        {savedOnly ? 'Сохранено' : 'Сейчас'} {bestResult.okCount} из {bestResult.totalCount}
+                      </div>
+                      {report?.tuned && (
+                        <div className="space-y-1">
+                          <div>Улучшили «{report.tuned.base.replace(/\.bat$/i, '')}» · {report.results[report.tuned.base]?.okCount} → {bestResult.okCount} из {bestResult.totalCount}</div>
+                          <div>Сохранено в «Свои» · {report.tuned.label}</div>
+                          {!!tuning.gained?.length && <div className="text-primary">Теперь отвечают · {tuning.gained.map(url => url.replace('https://','')).join(', ')}</div>}
+                        </div>
+                      )}
+                      {!!bestResult.checks?.length && <div>{scoreSummary(bestResult)}</div>}
+                      {tuning.probeNote && <p className="text-muted-foreground">{tuning.probeNote}</p>}
+                      {tuning.blockcheckTrials !== undefined && (
+                        <p className="text-muted-foreground">
+                          {tuning.blockcheckTrials > 0
+                            ? 'Blockcheck 2 · проверено вариантов — ' + tuning.blockcheckTrials
+                            : 'Blockcheck 2 · новых совместимых вариантов не понадобилось или не нашлось.'}
+                        </p>
+                      )}
+                      {tuning.contentChecked && bestResult.reachable && (
+                        <p className="text-muted-foreground">
+                          Google Video · {bestResult.reachable.includes('https://redirector.googlevideo.com') ? 'получено 48 КБ' : 'загрузка не подтверждена'}
+                          {' · '}Discord · {bestResult.reachable.includes('https://cdn.discordapp.com') ? 'получено начало PNG' : 'картинка не подтверждена'}
+                        </p>
+                      )}
+                      {bestResult.reachable && bestResult.okCount < bestResult.totalCount && (
+                        <div className="space-y-1">
+                          <div className="font-medium">Не прошли проверку</div>
+                          {tuning.targets.filter(url => !bestResult.reachable?.includes(url)).map(url => {
+                            const check = bestResult.checks?.find(c => c.url === url)
+                            const same = check?.reason && report ? Object.values(report.results).filter(r=>
+                              r.checks?.some(c=>!c.ok && c.url===url && c.reason===check.reason && c.status===check.status)).length : 0
+                            return <div key={url} className="flex flex-wrap justify-between gap-x-2 text-muted-foreground">
+                              <span>{url.replace(/^https:\/\//, '')}</span>
+                              {check && <span>{checkOutcome(check)}{check.status ? ' · HTTP ' + check.status : ''}</span>}
+                              {same >= 3 && <span className="basis-full text-xs">Та же причина в сохранённых результатах стратегий · {same}. Смена параметров может не помочь.</span>}
+                              {url === 'https://redirector.googlevideo.com' && <span className="basis-full text-xs">Проверяется загрузка контрольных данных Google Video. Воспроизведение ролика в браузере может работать.</span>}
+                            </div>
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  {version2 && suggested && report?.results[suggested] && (
+                    <div className="mt-3 space-y-2 text-xs">
+                      <p>По сохранённым баллам рекомендуем «{suggested.replace(/\.bat$/i,'')}» · {report.results[suggested].okCount} из {report.results[suggested].totalCount}. Повторно её не проверяли.</p>
+                      <Button size="sm" variant="outline" onClick={() => {close(); version2.choose(suggested)}}>Выбрать эту стратегию</Button>
+                    </div>
+                  )}
+                  {version2 && bestResult && bestResult.score < 1 && !tuning?.issue && !suggested && (
+                    <Button className="mt-3" size="sm" variant="outline" onClick={() => { close(); version2.openBlockcheck() }}>Проверить с Blockcheck 2</Button>
+                  )}
+                  {version2 && report?.bestStrategy && version2.enabled && (
+                    <p className="mt-3 flex items-center gap-1.5 text-xs font-medium text-primary">
+                      <CircleCheck className="size-4" /> Zapret работает
+                    </p>
+                  )}
+                  {version2 && report?.bestStrategy && !version2.enabled && !report.keptCurrent && !suggested && (
                     <Button size="sm" className="mt-3 h-9 rounded-lg text-xs" disabled={!!busy} onClick={async () => {
                       const file = version2.progress?.report?.bestStrategy
                       if (!file) return
@@ -440,7 +563,7 @@ const ZapretAutopickDialog: React.FC<{
                   )}
                   {s.outcome === 'nothing' && (
                     <p className="mt-2 text-[12px] text-muted-foreground">
-                      Подбор проверяет доступные приёмы, уточняет настройки и повторно проверяет до трёх лучших вариантов. Встроенные стратегии сборки проверяет «Проверить все» на вкладке «Стратегии» — это дольше, но полнее.
+                      Проверьте доступность сайтов в «Диагностике». Для новой проверки всего каталога откройте «Стратегии».
                     </p>
                   )}
                 </section>
@@ -482,12 +605,22 @@ const ZapretAutopickDialog: React.FC<{
                 </section>
               )}
 
+              {!savedOnly && choices && choices.length > 1 && (
+                <section className="space-y-1.5 rounded-xl border border-foreground/10 p-3 text-xs">
+                  <h3 className="font-semibold">Основы для улучшения</h3>
+                  {choices.map(({ file, reason }) => (
+                    <p key={file}><strong>{file.replace(/\.bat$/i, '')}</strong> · {reason}</p>
+                  ))}
+                  <p className="text-muted-foreground">Смена стратегии возможна только после повторного подтверждения улучшения.</p>
+                </section>
+              )}
               {/* Попытки */}
-              {s.tries.length > 0 && (
+              {!savedOnly && s.tries.length > 0 && (
                 <section>
                   <div className="mb-2 text-[12.5px] font-semibold text-foreground">
-                    Проверено <span className="font-normal text-muted-foreground tabular-nums">{s.tries.length}</span>
+                    {version2 ? 'Результаты' : 'Проверено'} <span className="font-normal text-muted-foreground tabular-nums">{s.tries.length}</span>
                   </div>
+                  {version2 && reused > 0 && <p className="mb-2 text-xs text-muted-foreground">Из прошлой проверки · {reused}. Заново проверить все можно в «Стратегиях».</p>}
                   <ul className="space-y-1">
                     {s.tries.map((t, i) => (
                       <li
@@ -500,11 +633,11 @@ const ZapretAutopickDialog: React.FC<{
                         {t.allOpen ? <CircleCheck className="size-4 shrink-0 text-primary" /> : <CircleX className="size-4 shrink-0 text-muted-foreground" />}
                         <span className="min-w-0 flex-1 truncate text-foreground" title={t.error}>
                           {t.label}
-                          {t.error && <span className="text-st-err-text">, не запустилась</span>}
+                          {t.error && <span className="block text-xs text-st-warn-text">{version2 ? t.error : 'Не запустилась'}</span>}
                         </span>
-                        <ScoreCells ok={t.okChecks} total={t.totalChecks} />
+                        {t.totalChecks > 0 && <ScoreCells ok={t.okChecks} total={t.totalChecks} />}
                         <span className="w-10 shrink-0 text-right text-[11.5px] font-bold text-muted-foreground tabular-nums">
-                          {t.okChecks}/{t.totalChecks}
+                          {t.totalChecks ? t.okChecks + '/' + t.totalChecks : 'нет'}
                         </span>
                       </li>
                     ))}
@@ -529,9 +662,11 @@ const ZapretAutopickDialog: React.FC<{
                   className="h-9 rounded-lg text-xs"
                   disabled={stopping}
                   onClick={() => {
-                    setStopping(true)
                     if (version2) version2.stop()
-                    else void labAutopickStop()
+                    else {
+                      setStopping(true)
+                      void labAutopickStop().catch(() => setStopping(false))
+                    }
                   }}
                 >
                   {stopping ? <Loader2 className="size-3.5 animate-spin" /> : <Square className="size-3.5" />}
@@ -539,9 +674,9 @@ const ZapretAutopickDialog: React.FC<{
                 </Button>
               ) : (
                 <>
-                  <Button size="sm" variant="ghost" className="h-9 rounded-lg text-xs" onClick={restart}>
-                    <Wand2 className="size-3.5" /> Подобрать заново
-                  </Button>
+                  {(!version2 || bestResult?.score !== 1) && <Button size="sm" variant="ghost" className="h-9 rounded-lg text-xs" onClick={restart}>
+                    <Wand2 className="size-3.5" /> {version2 ? 'Продолжить подбор' : 'Подобрать заново'}
+                  </Button>}
                   <Button size="sm" variant="outline" className="h-9 rounded-lg text-xs" onClick={close}>
                     Закрыть
                   </Button>

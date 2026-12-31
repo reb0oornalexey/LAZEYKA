@@ -85,7 +85,7 @@ export async function cacheInfo(): Promise<CacheItem[]> {
   const l = logFiles()
   const u = updateFiles()
   const s = subIconsFound()
-  let web = 0
+  let web: number
   try {
     web = await session.defaultSession.getCacheSize()
   } catch {

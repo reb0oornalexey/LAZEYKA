@@ -71,8 +71,8 @@ export function renderReportImage(r: MatchReport): string {
   const tiles: [string, string][] = [
     ['Средний пинг', st.avgMs == null ? '—' : `${st.avgMs} мс`],
     ['Мин / макс', st.minMs == null ? '—' : `${st.minMs} / ${st.maxMs}`],
-    ['Джиттер', st.jitterMs == null ? '—' : `±${st.jitterMs} мс`],
-    ['Потери', `${st.lossPct}%`],
+    ['Джиттер', st.jitterMs == null ? '—' : `${st.jitterMs} мс`],
+    ['Без ответа', !st.received||st.lossPct==null?'—':`${st.lossPct}%`],
     ['Скачки', String(st.spikes)],
     ['Длительность', fmtDuration(r.durationMs)]
   ]
@@ -156,7 +156,7 @@ export function renderReportImage(r: MatchReport): string {
   // Подвал.
   ctx.fillStyle = '#64748b'
   ctx.font = `400 15px ${FONT}`
-  ctx.fillText('Пинг в мс. Красные полосы: потерянные пакеты. Замер напрямую, без VPN.', 48, H - 28)
+  ctx.fillText((r.method==='icmp'?'ICMP':'A2S по UDP')+' · ответов '+st.received+' из '+st.sent+'. Красные полосы — запросы без ответа.', 48, H - 28)
   ctx.textAlign = 'right'
   ctx.fillText(`Замеров: ${st.sent}, ${r.method === 'a2s' ? 'запрос игрового сервера' : 'ICMP-пинг'}`, W - 48, H - 28)
   ctx.textAlign = 'left'

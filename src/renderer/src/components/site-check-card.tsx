@@ -17,23 +17,24 @@ import { rememberRoute } from '@renderer/utils/incy-extra-api'
 const VERDICT_LABEL: Record<SiteHostProbe['verdict'], { text: string; tone: 'ok' | 'warn' | 'bad' }> = {
   ok: { text: 'в порядке', tone: 'ok' },
   slow: { text: 'медленно', tone: 'warn' },
-  'server-error': { text: 'ошибка сервера', tone: 'warn' },
+  'server-error': { text: 'ошибка запроса', tone: 'warn' },
   'dpi-blocked': { text: 'похоже на DPI', tone: 'bad' },
   'tls-failed': { text: 'TLS не прошёл', tone: 'bad' },
   'tcp16-blocked': { text: 'обрыв на 16 КБ', tone: 'bad' },
-  'isp-stub': { text: 'заглушка провайдера', tone: 'bad' },
+  'isp-stub': { text: 'признаки ограничения доступа', tone: 'bad' },
   'tcp-blocked': { text: 'TCP не ответил', tone: 'bad' },
   'dns-blocked': { text: 'режет DNS', tone: 'warn' },
-  'dns-spoofed': { text: 'DNS подменён', tone: 'bad' },
+  'dns-spoofed': { text: 'адреса DNS различаются', tone: 'bad' },
   'dns-failed': { text: 'DNS не отвечает', tone: 'bad' }
 }
 
 /** Подпись итога: для DNS — кто именно режет. */
 export function verdictLabel(p: SiteHostProbe): { text: string; tone: 'ok' | 'warn' | 'bad' } {
+  if(p.httpStatus&&p.httpStatus>=400)return {text:'HTTP '+p.httpStatus,tone:'warn'}
   if (p.verdict === 'dns-blocked') {
     if (p.dnsSource === 'hosts') return { text: 'блок в hosts', tone: 'warn' }
-    if (p.dnsSource === 'isp') return { text: 'режет DNS провайдера', tone: 'bad' }
-    return { text: 'режет DNS-фильтр', tone: 'warn' }
+    if (p.dnsSource === 'isp') return { text: 'DNS не вернул рабочий адрес', tone: 'bad' }
+    return { text: 'нет рабочего адреса DNS', tone: 'warn' }
   }
   return VERDICT_LABEL[p.verdict]
 }
@@ -128,6 +129,9 @@ const SiteCheckCard: React.FC = () => {
       connectionLabel(r),
       ...(r.vpnNode ? [`INCY (${r.vpnRoute === 'chain' ? 'цепочка' : 'один узел'}): ${r.vpnNode}`] : []),
       '',
+      'По настройкам · '+r.expectedRoute,
+      'По данным ядра · '+r.observedRoute,
+      ...r.resources,
       ...r.verdict.map((v) => `• ${v}`),
       '',
       'Домен | итог | DNS | TCP | TLS | ответ | VPN | Zapret',
@@ -235,6 +239,14 @@ const SiteCheckCard: React.FC = () => {
               </div>
             </div>
 
+            <div data-site-evidence className="space-y-2 rounded-xl border border-border bg-card/60 p-3 text-xs">
+              <h4 className="font-semibold">Маршрут основного домена</h4>
+              <p><span className="text-muted-foreground">По настройкам · </span>{result.expectedRoute}</p>
+              <p><span className="text-muted-foreground">По данным ядра · </span>{result.observedRoute}</p>
+              <h4 className="border-t border-border pt-2 font-semibold">Загрузка ресурсов страницы</h4>
+              {result.resources.length?result.resources.map(line=><p key={line}>{line}</p>):<p className="text-muted-foreground">Нет замеров ресурсов.</p>}
+              <p className="text-muted-foreground">Проверяется загрузка в браузере. Вход в аккаунт и воспроизведение видео не проверяются.</p>
+            </div>
             {previous && (
               <div className="space-y-2 rounded-xl border border-primary/25 bg-primary/5 p-3">
                 <h4 className="text-xs font-semibold">Сравнение с предыдущей проверкой</h4>
@@ -339,7 +351,7 @@ const SiteCheckCard: React.FC = () => {
                         <div className="grid grid-cols-2 gap-1.5 @[430px]:grid-cols-4">
                           {stages.map(({ name, value }) => (
                             <div key={name} className={cn('rounded-lg border border-border px-2 py-1.5 text-[11px]', name === failedStage && 'border-st-err/40 bg-st-err/10 text-st-err-text')}>
-                              <b>{name}</b> · {name === failedStage ? 'сбой' : value == null ? '—' : `${value} мс`}
+                              <b>{name}</b> · {name === failedStage && value==null ? 'сбой' : value == null ? '—' : `${value} мс`}
                             </div>
                           ))}
                         </div>

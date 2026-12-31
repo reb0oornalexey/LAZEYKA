@@ -9,27 +9,24 @@ import {
   autopilotGetStatus,
   autopilotSetEnabled,
   autopilotRunCycle,
-  gameModeGetStatus,
   gameModeSetEnabled,
   discordPingRegions,
   type AutopilotStatus,
-  type GameModeStatus,
   type DiscordRegionPing
 } from '@renderer/utils/ipc'
 
 const ZapretAutopilotCard = (): React.JSX.Element => {
   const patchMeta = useZapretMeta((s) => s.patch)
   const [autopilot, setAutopilot] = useState<AutopilotStatus | null>(null)
-  const [gameMode, setGameMode] = useState<GameModeStatus | null>(null)
+  const gameMode = useZapretMeta((s) => s.gameMode)
+  const [switching, setSwitching] = useState(false)
   const [discordPings, setDiscordPings] = useState<DiscordRegionPing[]>([])
   const [checkingAutopilot, setCheckingAutopilot] = useState(false)
   const [pingingDiscord, setPingingDiscord] = useState(false)
 
   const refresh = async (): Promise<void> => {
     try {
-      const [ap, gm] = await Promise.all([autopilotGetStatus(), gameModeGetStatus()])
-      setAutopilot(ap)
-      setGameMode(gm)
+      setAutopilot(await autopilotGetStatus())
     } catch { /* ignore */ }
   }
 
@@ -52,9 +49,10 @@ const ZapretAutopilotCard = (): React.JSX.Element => {
   }
 
   const handleToggleGameMode = async (enabled: boolean): Promise<void> => {
+    if (switching) return
+    setSwitching(true)
     try {
       const next = await gameModeSetEnabled(enabled)
-      setGameMode(next)
       patchMeta({ gameMode: next })
       toast.success(enabled ? 'Умный игровой режим включен' : 'Игровой режим выключен', {
         description: enabled ? 'Game Filter будет автоматически включаться при запуске игр и Discord' : undefined,
@@ -62,6 +60,8 @@ const ZapretAutopilotCard = (): React.JSX.Element => {
       })
     } catch (e) {
       toast.error('Ошибка переключения игрового режима', { description: e instanceof Error ? e.message : String(e) })
+    } finally {
+      setSwitching(false)
     }
   }
 
@@ -144,7 +144,7 @@ const ZapretAutopilotCard = (): React.JSX.Element => {
           id="zapret-game-mode"
           icon={<Gamepad2 />}
           title="Игровой режим"
-          desc="Включает Game Filter, когда запущены Steam, Discord, CS2, Valorant, Dota 2 или Apex"
+          desc="Включает Game Filter для игр, Steam и Discord. В CS2 временно выключает его для совместимости с FACEIT."
           checked={gameMode?.enabled ?? false}
           onChange={(v) => void handleToggleGameMode(v)}
           aside={

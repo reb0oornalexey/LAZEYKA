@@ -62,16 +62,16 @@ export const ReportCard: React.FC<{ report: MatchReport; onClose: () => void }> 
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
         <Tile label="Средний пинг" value={fmtMs(st.avgMs)} hint="Среднее время ответа сервера за всю сессию." />
         <Tile label="Мин / макс" value={st.minMs == null ? '—' : `${st.minMs} / ${st.maxMs} мс`} hint="Самый быстрый и самый медленный ответ." />
-        <Tile label="Джиттер" value={st.jitterMs == null ? '—' : `±${st.jitterMs} мс`} hint="Насколько пинг в среднем отличается от соседнего замера. Чем меньше, тем ровнее игра." />
-        <Tile label="Потери" value={`${st.lossPct}%`} hint="Доля пакетов, на которые сервер не ответил." />
+        <Tile label="Джиттер" value={st.jitterMs == null ? '—' : `${st.jitterMs} мс`} hint="Насколько пинг в среднем отличается от соседнего замера. Чем меньше, тем ровнее игра." />
+        <Tile label="Без ответа" value={!st.received||st.lossPct==null?"—":`${st.lossPct}%`} hint="Доля пакетов, на которые сервер не ответил." />
         <Tile label="Скачки" value={String(st.spikes)} hint="Сколько раз пинг подскакивал выше обычного (медианы сессии) больше чем на 40 мс. Подряд идущие замеры считаются одним скачком." />
         <Tile label="Длительность" value={fmtDuration(report.durationMs)} hint="Время сессии без пауз, когда компьютер спал." />
       </div>
 
       <div>
         <div className="mb-1 flex items-center gap-1 text-[11px] text-muted-foreground">
-          График за всю сессию
-          <Hint text="Яркая линия — средний пинг, бледная над ней — максимум. Красные полосы — потерянные пакеты. Пунктир — обычный пинг сессии." />
+          {report.method==='icmp'?'ICMP':'A2S по UDP'} · {st.received} из {st.sent} ответов · медиана {fmtMs(st.medianMs)}
+          <Hint text="Яркая линия — средний пинг, бледная над ней — максимум. Красные полосы — запросы без ответа. Пунктир — обычный пинг сессии." />
         </div>
         <PingChart data={{ avg: report.series, max: report.seriesMax, lost: report.seriesLost }} baselineMs={report.baselineMs} className="w-full" />
       </div>
@@ -133,7 +133,7 @@ export const HistoryList: React.FC<{
                   {fmtDateTime(r.startedAt)}, {r.target.label}
                 </div>
                 <div className={cn('truncate text-[11px]', style.text)}>
-                  {fmtDuration(r.durationMs)}, пинг {fmtMs(r.stats.avgMs)}, потери {r.stats.lossPct}%, скачки {r.stats.spikes}
+                  {fmtDuration(r.durationMs)}, пинг {fmtMs(r.stats.avgMs)}, без ответа {r.stats.received&&r.stats.lossPct!=null?r.stats.lossPct+'%':'—'}, скачки {r.stats.spikes}
                 </div>
               </button>
               <Button size="icon-sm" variant="ghost" onClick={() => onDelete(r.id)} aria-label="Удалить отчёт">

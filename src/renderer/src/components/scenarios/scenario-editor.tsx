@@ -4,6 +4,7 @@ import { toast } from 'sonner'
 import { Check, Keyboard, Link2, Loader2, Pencil, Play, Plus, Sparkles, X } from 'lucide-react'
 import { LzSectionHead } from '@renderer/components/lz'
 import { Button } from '@renderer/components/ui/button'
+import { AppTrigger } from './app-trigger'
 import { HotkeyInput } from '@renderer/components/hotkeys-card'
 import { EmojiGlyph, ScenarioIcon, ScenarioIconPicker } from '@renderer/components/scenario-icon'
 import type { FullScenario } from '@renderer/lib/scenario-extra'
@@ -169,11 +170,12 @@ export const ScenarioEditor: React.FC<Props> = ({ initial, data, onClose, onSave
           </button>
         </div>
 
-        <div className="grid min-h-0 flex-1 grid-cols-[320px_minmax(0,1fr)]">
+        <div className="grid min-h-0 flex-1 grid-cols-[clamp(290px,33%,360px)_minmax(0,1fr)]">
           {/* Когда */}
           <aside className="min-h-0 space-y-3 overflow-y-auto border-r border-foreground/[0.07] px-5 py-4">
             <LzSectionHead title="Когда" hint="Сценарий запускается любым из этих способов. Горячая клавиша работает и когда окно свёрнуто в трей." />
             <Trigger icon={<Play className="fill-current" />} title="Кнопкой" text="Круглая кнопка ▶ на плитке" right={<Check className="size-4 text-primary" strokeWidth={3} />} />
+            <AppTrigger scenario={s} onKeep={leaveRunning => setS(x => ({ ...x, leaveRunning }))} onRoute={(watchVpnRoute)=>setS(x=>({...x,watchVpnRoute}))} onChange={(watchApps)=>setS(x=>({...x,watchApps}))}/>
             <Trigger icon={<Keyboard />} title="Горячей клавишей" text="Из любой программы, даже когда окно в трее" data-tour="scenario-hotkey">
               <div className="-mx-1 mt-1.5 flex justify-start [&>span>button]:justify-start">
                 <HotkeyInput value={s.hotkey} onChange={(v) => setS((x) => ({ ...x, hotkey: v }))} />
@@ -208,7 +210,7 @@ export const ScenarioEditor: React.FC<Props> = ({ initial, data, onClose, onSave
                         key={t.key}
                         type="button"
                         onClick={() => {
-                          setS({ ...built, id: s.id, hotkey: s.hotkey, name: s.name.trim() ? s.name : built.name })
+                          setS({ ...built, watchApps:s.watchApps, leaveRunning:s.leaveRunning, watchVpnRoute:s.watchVpnRoute, id: s.id, hotkey: s.hotkey, name: s.name.trim() ? s.name : built.name })
                           setStage('build')
                         }}
                         className="group flex min-w-0 cursor-pointer flex-col gap-2 rounded-2xl border border-foreground/[0.08] bg-foreground/[0.03] p-3.5 text-left transition-colors hover:border-primary/45 hover:bg-foreground/[0.05]"

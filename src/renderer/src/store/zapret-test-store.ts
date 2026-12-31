@@ -45,7 +45,7 @@ export const attachZapretTestStore = (): (() => void) => {
 
     if (p.autopick) return
     if (p.phase === 'stopped' && p.report) {
-      const done = Object.keys(p.report.results).length
+      const done = p.report.pendingFiles?.length && p.report.totalStrategies ? p.report.totalStrategies - p.report.pendingFiles.length : Object.keys(p.report.results).length
       toast.info('Тест стратегий остановлен', {
         description: `Проверено ${done}${p.report.totalStrategies ? ` из ${p.report.totalStrategies}` : ''}. Можно продолжить с этого места.`,
         duration: 5000

@@ -39,7 +39,7 @@ export const AdminOverview: React.FC<{
   const levels = don?.levels ?? DON_DEFAULT_LEVELS
   const active = don?.campaigns.filter((c) => c.active) ?? []
   const wait = (don?.claims ?? []).filter((c) => c.status === 'wait').sort((a, b) => a.at - b.at)
-  const ann = who?.announces ?? []
+  const ann = who?.announces.filter(a => !a.isPoll) ?? []
   const lastWarns = (warns ?? []).slice(0, 4)
   const campOf = (id: number): { title: string; cur: string } => {
     const c = don?.campaigns.find((x) => x.id === id)
@@ -122,7 +122,7 @@ export const AdminOverview: React.FC<{
         <LzPanel className="p-4">
           <LzSectionHead
             title="Объявления"
-            sub={who ? `Показываются ${ann.length} из ${who.maxActive}` : undefined}
+            sub={who ? `Показываются ${ann.length}` : undefined}
             right={
               <Button size="sm" variant="outline" onClick={ann.length ? onAnnounce : onNewAnnounce}>
                 {ann.length ? (
@@ -155,7 +155,7 @@ export const AdminOverview: React.FC<{
                     {a.text}
                   </span>
                   <span className="mt-0.5 block text-[11px] text-muted-foreground">
-                    до {fmt(a.until)}, {a.label || condText(a.os, a.ver)}
+                    до {fmt(a.until)}, {a.label || condText(a.os, a.ver)}{a.views != null && " · показов " + a.views}
                   </span>
                 </button>
               ))}

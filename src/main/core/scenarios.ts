@@ -8,6 +8,8 @@
  * ошибка одного шага не мешает остальным — в ответе список того, что вышло.
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { cleanApps, services } from './scenario-watch'
+import { updateWatch } from './scenario-monitor'
 import path from 'node:path'
 import { dataDir } from '../utils/dirs'
 import { getAppConfig, patchAppConfig } from '../config'
@@ -37,6 +39,9 @@ export interface Scenario extends ScenarioExtra {
   tgws: Toggle
   /** 'keep' | 'dhcp' | id сервера DNS. */
   dns: string
+  watchApps?: string[]
+  watchVpnRoute?: boolean
+  leaveRunning?: boolean
   /** Горячая клавиша запуска сценария (Electron accelerator). */
   hotkey?: string
   /** Свой порядок шагов (2.0, перетаскивание в конструкторе). Нет — порядок по умолчанию, как до 2.0. */
@@ -63,15 +68,30 @@ export function listScenarios(): Scenario[] {
   }
 }
 
+function autoTargets(s:Scenario) {
+  return services.filter(k=>s[k]==='on' && (k!=='tgws'||process.platform!=='darwin'))
+}
+
+export function refreshScenarioWatch(list=listScenarios()):void{
+  updateWatch(list.map(s=>({apps:cleanApps(s.watchApps),targets:autoTargets(s),vpnRoute:s.watchVpnRoute===true,leaveRunning:s.leaveRunning===true})).filter(r=>r.apps.length && r.targets.length))
+}
+
 function write(list: Scenario[]): Scenario[] {
   mkdirSync(path.dirname(file()), { recursive: true })
   writeFileSync(file(), JSON.stringify(list, null, 2), 'utf-8')
+  refreshScenarioWatch(list)
   return list
 }
 
 export function saveScenario(s: Scenario): Scenario[] {
+  const apps=cleanApps(s.watchApps)
+  if(apps.length && !autoTargets(s).length)throw new Error('Для автозапуска добавьте включение службы')
+  if(apps.length && (s.exitlag==='on'||(s.incy==='on'&&s.incyNodeId)||(s.zapret==='on'&&s.zapretStrategy)))throw new Error('Автозапуск поддерживает текущий сервер, стратегию и правила трафика. Уберите их смену или отключите автозапуск.')
   const clean: Scenario = {
     ...s,
+    watchApps:apps.length?apps:undefined,
+    leaveRunning:apps.length && s.leaveRunning===true ? true : undefined,
+    watchVpnRoute:apps.length && s.incy==='on' && s.watchVpnRoute===true ? true : undefined,
     id: s.id || `sc-${Date.now().toString(36)}`,
     name: String(s.name || 'Сценарий').slice(0, 40),
     emoji: String(s.emoji || '⚡').slice(0, 4),

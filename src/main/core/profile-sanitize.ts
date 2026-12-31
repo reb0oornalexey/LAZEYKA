@@ -35,6 +35,8 @@ function clean(o: unknown, depth: number, dropPaths: boolean): unknown {
   if (depth > 12) return undefined
   const out: Record<string, unknown> = {}
   for (const [k, v] of Object.entries(o as Record<string, unknown>)) {
+    // Profile keys are data. Never interpret config merge directives from a profile.
+    if (k.endsWith('!') || (k.startsWith('<') && k.endsWith('>'))) continue
     if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue
     if (depth === 0 && (TOP_LEVEL_DROP.has(k) || /^dismissed/i.test(k))) continue
     if (/^dismissed/i.test(k)) continue
@@ -55,4 +57,16 @@ export function configForExport(config: unknown): Record<string, unknown> {
 export function configForImport(config: unknown): Record<string, unknown> {
   const c = clean(config, 0, true)
   return c && typeof c === 'object' && !Array.isArray(c) ? (c as Record<string, unknown>) : {}
+}
+
+// Steam or CS2 can temporarily override the flag. Store and restore the user's
+// base mode, including when reading older snapshots taken during a game.
+export function normalizeGameProfile(config: Partial<AppConfig>): void {
+  if (!config.zapret?.gameFilterMode) return
+  const auto = config.smartGameModeEnabled === true
+  const base = config.smartGameFilterBase
+  if (auto && base && ['off', 'tcp', 'udp', 'all'].includes(base))
+    config.zapret.gameFilterMode = base
+  config.smartGameModeEnabled = auto
+  config.smartGameFilterBase = auto ? config.zapret.gameFilterMode : null
 }

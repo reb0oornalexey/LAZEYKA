@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react'
 import { toast } from 'sonner'
+import { platform } from '@renderer/utils/init'
 import BasePage from '@renderer/components/base/base-page'
 import AutoSelectCard from '@renderer/components/auto-select-card'
 import ValveRegionsCard from '@renderer/components/valve-regions-card'
@@ -41,6 +42,7 @@ import {
   incySelectNode,
   incyPingGameServer,
   zapretAddGameServerIp,
+  zapretCheckGameFilter,
   optimizerTrace,
   optimizerBufferbloat,
   type TraceResult,
@@ -51,6 +53,15 @@ import {
   type RoutePathStats,
   type RouteOptimizerProgress
 } from '@renderer/utils/ipc'
+
+// A copied console line can also contain a match password or other commands.
+// Keep just the server in React state and in all subsequent IPC calls.
+function serverOnly(value: string): string {
+  const match = /(?:^|[\s;])connect\s+([^\s;]+)/i.exec(value)
+  if (match) return 'connect ' + match[1]
+  if (/^\s*password\b/i.test(value)) return ''
+  return value.split(/[;\r\n]|\s+password\b/i, 1)[0]
+}
 
 function cleanServerName(name: string): string {
   return name.replace(/^\[.*?\]\s*/, '').trim() || name
@@ -70,7 +81,11 @@ function StatTriple({
   compact?: boolean
 }): React.ReactElement {
   const ping = stats?.pingMs ?? fallbackPing ?? null
-  if (ping == null) return <span className="text-[13px] font-semibold text-muted-foreground">—</span>
+  if (ping == null) return (
+    <span className="text-[13px] font-semibold text-muted-foreground">
+      {stats?.sent ? `Ответов ${stats.received}/${stats.sent}` : '—'}
+    </span>
+  )
   const approx = stats?.method === 'estimate' ? '≈' : ''
   return (
     <span className="inline-flex items-baseline gap-2 tabular-nums">
@@ -85,11 +100,15 @@ function StatTriple({
         </span>
       )}
       {stats && stats.lossPct != null && stats.method !== 'estimate' && (
-        <span className={cn('text-[11px]', stats.lossPct > 0 ? 'text-st-err-text' : 'text-muted-foreground')} title="Потери">
+        <span className={cn('text-[11px]', stats.lossPct > 0 ? 'text-st-err-text' : 'text-muted-foreground')} title="Доля запросов без ответа. Сервер может ограничивать частоту ответов.">
           {stats.lossPct}%
         </span>
       )}
-      {stats?.method === 'icmp' && !compact && <span className="text-[10px] text-muted-foreground">ICMP</span>}
+      {stats && stats.sent > 0 && (
+        <span className="text-[10px] text-muted-foreground" title="Получено ответов из числа запросов">
+          {stats.method === 'icmp' ? 'ICMP' : 'A2S'} {stats.received}/{stats.sent}
+        </span>
+      )}
     </span>
   )
 }
@@ -117,6 +136,25 @@ export default function OptimizerPage(): React.ReactElement {
 
   // Game server / Faceit ping
   const [gameServerTarget, setGameServerTarget] = useState('')
+  const [filterInfo, setFilterInfo] = useState('')
+  const filterRequestRef = React.useRef(0)
+  const changeGameServerTarget = (value: string): void => {
+    filterRequestRef.current++
+    setFilterInfo('')
+    setGameServerTarget(serverOnly(value))
+  }
+  const checkFilter = async (target: string): Promise<void> => {
+    if (platform !== 'win32' || !target.trim()) return
+    const id = ++filterRequestRef.current
+    setFilterInfo('Проверяю локальные настройки…')
+    try {
+      const result = await zapretCheckGameFilter(target.trim().split(/[;\r\n]/, 1)[0].slice(0, 2048))
+      if (id === filterRequestRef.current) setFilterInfo(result)
+    } catch (error) {
+      if (id === filterRequestRef.current)
+        setFilterInfo(error instanceof Error ? error.message : 'Не удалось проверить фильтр.')
+    }
+  }
   const [measuringGamePing, setMeasuringGamePing] = useState(false)
   const [gamePingResult, setGamePingResult] = useState<GamePingResult | null>(null)
   const [optimizerProgress, setOptimizerProgress] = useState<RouteOptimizerProgress | null>(null)
@@ -190,6 +228,8 @@ export default function OptimizerPage(): React.ReactElement {
       toast.error('Введите IP-адрес или строку подключения сервера Faceit / CS2')
       return
     }
+    filterRequestRef.current++
+    setFilterInfo('')
     setAddingToZapret(true)
     try {
       const r = await zapretAddGameServerIp(target)
@@ -238,12 +278,16 @@ export default function OptimizerPage(): React.ReactElement {
       const connected = res.autoConnectedNodeId
         ? res.nodes.find((n) => n.nodeId === res.autoConnectedNodeId)
         : undefined
+      if (!res.comparable) {
+        toast.info('Недостаточно данных для сравнения маршрутов')
+        return
+      }
       toast.success(
         connected
           ? `Подключено: ${cleanServerName(connected.nodeName)} — ${connected.totalPing} мс`
           : best
             ? `Лучший маршрут: ${cleanServerName(best.nodeName)} — ${best.totalPing} мс`
-            : 'Замер выполнен: ни один узел не быстрее прямого подключения',
+            : 'По итогам замера преимущество узлов не подтверждено',
         { style: POWER_ON_BANNER_STYLE }
       )
     } catch (err: any) {
@@ -260,12 +304,16 @@ export default function OptimizerPage(): React.ReactElement {
     try {
       const text = await navigator.clipboard.readText()
       if (text && text.trim()) {
-        const val = text.trim()
-        setGameServerTarget(val)
-        // Вставка только добавляет сервер в Zapret (если это включено) —
-        // замер запускается отдельно кнопкой «Замерить пинг».
-        if (settings?.optimizerAddToZapret !== false) {
+        const val = serverOnly(text.trim())
+        if (!val) {
+          toast.info('Скопируйте адрес сервера или строку connect.')
+          return
+        }
+        changeGameServerTarget(val)
+        if (settings?.optimizerAddToZapret === true) {
           void addTargetToZapret(val)
+        } else if (platform === 'win32') {
+          void checkFilter(val)
         } else {
           toast.info('Адрес вставлен', { description: 'Нажмите «Замерить пинг», чтобы сравнить узлы.' })
         }
@@ -300,25 +348,30 @@ export default function OptimizerPage(): React.ReactElement {
 
   const res = gamePingResult
   const bestNode = res?.nodes.find((n) => n.isBest) ?? null
-  const bestMs = bestNode ? (bestNode.path?.pingMs ?? bestNode.totalPing ?? null) : null
-  const directMs = res ? (res.direct?.pingMs ?? res.directPing ?? null) : null
+  const comparedNode = bestNode ?? res?.nodes.find(n => n.score != null)
+  const bestMs = res?.comparable ? (comparedNode?.path?.pingMs ?? null) : null
+  const directMs = res?.comparable ? (res.direct?.pingMs ?? res.directPing ?? null) : null
   const bestIsCurrent = Boolean(bestNode && isConnected && status.activeNodeId === bestNode.nodeId)
   const activeNode = nodes.find((n) => n.id === status.activeNodeId)
-  const heroTone: LzTone = measuringGamePing ? 'busy' : res ? 'on' : 'off'
+  const heroTone: LzTone = measuringGamePing ? 'busy' : res ? res.comparable ? 'on' : 'warn' : 'off'
   const heroTitle = measuringGamePing
     ? 'Замеряю пути до сервера…'
     : !res
       ? 'Найдите быстрый путь до сервера'
-      : bestNode
-        ? `Быстрее через ${cleanServerName(bestNode.nodeName)}`
-        : 'Напрямую быстрее всего'
+      : !res.comparable
+        ? 'Недостаточно данных для сравнения'
+        : bestNode
+          ? `Лучший по замерам — ${cleanServerName(bestNode.nodeName)}`
+          : 'Прямой маршрут не хуже'
   const heroText = measuringGamePing
     ? `${optimizerProgress?.stage ?? 'Подготовка'}. Ход замера пишется во вкладку «Логи».`
     : !res
-      ? 'Скопируйте строку connect IP:порт из комнаты Faceit или консоли CS2 и нажмите «Замерить пинг»: по 20 игровых запросов напрямую и через каждый быстрый узел.'
-      : bestNode
-        ? `${bestMs ?? bestNode.totalPing} мс против ${directMs ?? '—'} мс напрямую${typeof bestNode.savingMs === 'number' && bestNode.savingMs > 0 && !res.directViaTunnel ? `, на ${bestNode.savingMs} мс быстрее` : ''}.`
-        : 'Ни один узел не дал пинг ниже прямого подключения. Для этой игры VPN не нужен.'
+      ? 'Вставьте адрес сервера Faceit или CS2 и нажмите «Замерить пинг». Проверим до 20 запросов A2S напрямую и через каждый выбранный узел.'
+      : !res.comparable
+        ? 'Не удалось сопоставить игровые запросы напрямую и через узлы. Автоподключение пропущено.'
+        : bestNode
+          ? `Через узел ${bestMs} мс, напрямую ${directMs} мс. При выборе учтены разброс задержки и доля запросов без ответа.`
+          : 'Среди измеренных узлов нет преимущества по задержке, разбросу и доле запросов без ответа.'
 
   return (
     <BasePage title="Оптимизатор маршрута">
@@ -326,7 +379,7 @@ export default function OptimizerPage(): React.ReactElement {
         <LzHero
           data-tour="optimizer-console"
           tone={heroTone}
-          visual={<RouteRace bestMs={bestMs} directMs={directMs} measuring={measuringGamePing} progress={optimizerProgress} />}
+          visual={<RouteRace nodeWins={Boolean(bestNode)} bestMs={bestMs} directMs={directMs} measuring={measuringGamePing} progress={optimizerProgress} />}
           title={<span className="line-clamp-2" data-sensitive={bestNode ? 'node' : undefined}>{heroTitle}</span>}
           text={heroText}
           extra={
@@ -335,12 +388,25 @@ export default function OptimizerPage(): React.ReactElement {
                 <Input
                   data-sensitive="ip"
                   value={gameServerTarget}
-                  onChange={(e) => setGameServerTarget(e.target.value)}
+                  onChange={(e) => changeGameServerTarget(e.target.value)}
+                  onPaste={(e) => {
+                    const pasted = e.clipboardData.getData('text')
+                    const clean = serverOnly(pasted)
+                    if (clean !== pasted) {
+                      e.preventDefault()
+                      changeGameServerTarget(clean)
+                    }
+                  }}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter') void addTargetToZapret(gameServerTarget)
+                    if (e.key === 'Enter' && !e.repeat && !addingToZapret) {
+                      e.preventDefault()
+                      if (platform === 'win32') void checkFilter(gameServerTarget)
+                      else if (settings?.optimizerAddToZapret === true) void addTargetToZapret(gameServerTarget)
+                    }
                   }}
                   placeholder="connect 162.19.141.22:27015 или 162.19.141.22"
-                  className="h-9 rounded-xl border-foreground/[0.1] bg-foreground/[0.035] pr-24 text-[13px] tabular-nums"
+                  className={cn('h-9 rounded-xl border-foreground/[0.1] bg-foreground/[0.035] text-[13px] tabular-nums',
+                    settings?.optimizerAddToZapret ? 'pr-36' : 'pr-24')}
                 />
                 <Button
                   size="sm"
@@ -349,9 +415,16 @@ export default function OptimizerPage(): React.ReactElement {
                   onClick={() => void handlePasteGameServerFromClipboard()}
                   className="absolute top-1 right-1 h-7 gap-1 rounded-lg px-2 text-[11.5px] text-primary hover:bg-primary/10"
                 >
-                  <Copy className="size-3" /> Вставить
+                  <Copy className="size-3" /> {settings?.optimizerAddToZapret ? 'Вставить в Zapret' : 'Вставить'}
                 </Button>
               </div>
+              {platform === 'win32' && (
+                <Button size="sm" type="button" variant="outline" className="h-9 shrink-0 gap-1.5 rounded-xl text-xs"
+                  title="Сверить UDP-порт и IP со списками на компьютере без подключения и изменения настроек (Enter)"
+                  disabled={addingToZapret || !gameServerTarget.trim()} onClick={() => void checkFilter(gameServerTarget)}>
+                  <ShieldCheck className="size-3.5" /> Проверить фильтр
+                </Button>
+              )}
               <Button
                 size="sm"
                 type="button"
@@ -364,6 +437,7 @@ export default function OptimizerPage(): React.ReactElement {
                 {addingToZapret ? <RefreshCw className="size-3.5 animate-spin" /> : <ShieldPlus className="size-3.5" />}
                 В Zapret
               </Button>
+              {filterInfo && <p role="status" className="w-full text-xs leading-relaxed text-muted-foreground">{filterInfo}</p>}
             </div>
           }
           actions={
@@ -457,11 +531,11 @@ export default function OptimizerPage(): React.ReactElement {
             <LzSectionHead
               className="px-3 pb-2"
               title="Узлы до сервера"
-              hint="Сортировка по итоговой оценке: пинг + 2×джиттер + 5 мс за каждый % потерь. «Нативный UDP» — пакеты игры идут по UDP без повторной отправки, это лучше для игр."
+              hint="Для сравнения нужно пять ответов A2S на каждом пути. Учитываются пинг, удвоенный джиттер и 5 мс за каждый процент запросов без ответа. Пропуски A2S не доказывают потерю игровых пакетов."
               sub={
                 res && typeof res.measuredNodes === 'number'
                   ? `Проверено ${res.measuredNodes} из ${res.totalNodes}, самые быстрые до вас`
-                  : 'Пинг, разброс и потери через каждый быстрый узел подписки'
+                  : 'Задержка, разброс и число ответов через узлы подписки'
               }
             />
             {(res?.warnings ?? []).map((w) => (
@@ -526,11 +600,6 @@ export default function OptimizerPage(): React.ReactElement {
                           <span>
                             ПК → узел: <b className="font-semibold text-foreground tabular-nums">{n.userToNodePing ?? '—'} мс</b>
                           </span>
-                          {n.path && n.path.method === 'a2s' && (
-                            <span className="tabular-nums">
-                              ответов {n.path.received} из {n.path.sent}
-                            </span>
-                          )}
                           {typeof n.savingMs === 'number' && n.savingMs > 0 && !res.directViaTunnel && (
                             <span className="font-semibold text-primary">
                               на {n.savingMs} мс быстрее прямого{estimated ? ' (оценка)' : ''}
@@ -564,8 +633,8 @@ export default function OptimizerPage(): React.ReactElement {
           <LzPanel className="space-y-3 p-4">
             <LzSectionHead
               title="Откуда берётся пинг"
-              hint="Если на «близком» сервере пинг выше, чем должен быть (например, 63 мс вместо 25 на московском Faceit), трассировка покажет, на каком участке пути он набирается, а проверка под нагрузкой — не виноваты ли роутер и скачивания в домашней сети. Всё меряется мимо VPN."
-              sub="Трассировка до сервера и пинг под нагрузкой, мимо VPN"
+              hint="Если на «близком» сервере пинг выше, чем должен быть (например, 63 мс вместо 25 на московском Faceit), трассировка покажет, на каком участке пути он набирается, а проверка под нагрузкой — не виноваты ли роутер и скачивания в домашней сети. Для прямого измерения программа пытается использовать физический адаптер."
+              sub="Пинг под нагрузкой займёт около 25 секунд и скачает до 300 МБ"
               right={
                 <>
                   <Button size="sm" variant="outline" className="h-8 gap-1.5 rounded-lg text-xs" onClick={() => void runTrace()} disabled={tracing}>
@@ -574,7 +643,7 @@ export default function OptimizerPage(): React.ReactElement {
                   </Button>
                   <Button size="sm" variant="outline" className="h-8 gap-1.5 rounded-lg text-xs" onClick={() => void runBloat()} disabled={bloating}>
                     {bloating ? <RefreshCw className="size-3.5 animate-spin" /> : <Gauge className="size-3.5" />}
-                    {bloating ? 'Нагружаю канал ~15 с…' : 'Пинг под нагрузкой'}
+                    {bloating ? 'Проверяю задержку…' : 'Пинг под нагрузкой'}
                   </Button>
                 </>
               }
@@ -585,7 +654,7 @@ export default function OptimizerPage(): React.ReactElement {
                 compact
                 icon={<Route />}
                 title="Пока ничего не измерено"
-                text="Трассировка идёт до адреса из поля вверху. Пинг под нагрузкой скачает немного данных, чтобы проверить домашнюю сеть."
+                text="Трассировка идёт до адреса из поля вверху. Проверка под нагрузкой скачает до 300 МБ данных."
               />
             )}
 
@@ -645,17 +714,17 @@ export default function OptimizerPage(): React.ReactElement {
                         ? 'bg-foreground/[0.05] text-muted-foreground'
                         : 'bg-st-warn/12 text-st-warn-text'
                   )}
-                  title="Оценка домашней сети под нагрузкой"
+                  title="Изменение задержки ICMP при скачивании"
                 >
                   {bloat.grade === 'unknown' ? '—' : bloat.grade}
                 </span>
                 <div className="min-w-[16rem] flex-1 space-y-1">
                   <div className="flex flex-wrap gap-x-4 gap-y-0.5 text-[12px] tabular-nums text-muted-foreground">
                     <span>
-                      в покое <b className="text-foreground">{bloat.idle.avgMs ?? '—'} мс</b>
+                      ICMP · {bloat.target} · в покое <b className="text-foreground">{bloat.idle.avgMs ?? '—'} мс</b> (ответов {bloat.idle.received} из {bloat.idle.sent})
                     </span>
                     <span>
-                      под нагрузкой <b className="text-foreground">{bloat.loaded.avgMs ?? '—'} мс</b> (макс {bloat.loaded.maxMs ?? '—'}, потери {bloat.loaded.lossPct}%)
+                      {bloat.loaded.sent ? <>под нагрузкой <b className="text-foreground">{bloat.loaded.avgMs ?? '—'} мс</b> (макс {bloat.loaded.maxMs ?? '—'}, ответов {bloat.loaded.received} из {bloat.loaded.sent})</> : 'Замер под нагрузкой пропущен'}
                     </span>
                     {bloat.downloadMbps != null && <span>скачивание {bloat.downloadMbps} Мбит/с</span>}
                   </div>
@@ -709,9 +778,9 @@ export default function OptimizerPage(): React.ReactElement {
                   data-tour="optimizer-add-zapret"
                   icon={<ShieldPlus />}
                   title="Добавлять IP сервера в Zapret при вставке"
-                  desc="«Вставить» или Enter кладёт IP — без connect и порта — в список Zapret. Замер при этом не запускается."
+                  desc="Кнопка «Вставить» сразу добавит IP в Zapret. Это может помешать подключению к CS2."
                   hint="Работающий Zapret перезапустится на пару секунд, чтобы применить список. Пинг меряется отдельно кнопкой «Замерить пинг»."
-                  checked={settings?.optimizerAddToZapret !== false}
+                  checked={settings?.optimizerAddToZapret === true}
                   onChange={(v) => void handleUpdateSettings({ optimizerAddToZapret: v })}
                 />
               </Rows>

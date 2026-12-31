@@ -1,5 +1,5 @@
 import type React from 'react'
-import { Archive, Bell, BellRing, Gamepad2, Keyboard, Power, Server, Volume2 } from 'lucide-react'
+import { Archive, Leaf, Bell, BellRing, Gamepad2, Keyboard, Power, Server, Volume2 } from 'lucide-react'
 import { DiscordBrandIcon } from '@renderer/components/service-icons'
 
 /*
@@ -11,7 +11,7 @@ import { DiscordBrandIcon } from '@renderer/components/service-icons'
  * псевдонимами: ими пользуются ссылки ?open=…&focus=… и шаги экскурсии.
  */
 
-export type SettingsGroupId = 'launch' | 'updates' | 'notify' | 'keys' | 'sounds' | 'overlay' | 'discord' | 'mac' | 'backup'
+export type SettingsGroupId = 'lite' | 'launch' | 'updates' | 'notify' | 'keys' | 'sounds' | 'overlay' | 'discord' | 'mac' | 'backup'
 
 export interface GroupDef {
   id: SettingsGroupId
@@ -22,6 +22,7 @@ export interface GroupDef {
 
 export const GROUPS: GroupDef[] = [
   { id: 'launch', title: 'Запуск и окно', icon: Power },
+  { id: 'lite', title: 'Меню и режимы', icon: Leaf },
   { id: 'updates', title: 'Обновления и приватность', icon: Bell },
   { id: 'notify', title: 'Уведомления', icon: BellRing },
   { id: 'keys', title: 'Горячие клавиши', icon: Keyboard },
@@ -43,6 +44,8 @@ export interface CatalogEntry {
 }
 
 export const CATALOG: CatalogEntry[] = [
+  { id: 'lite-mode', group: 'lite', title: 'Лёгкий режим', desc: 'Эффекты и боковое меню обычного и лёгкого режимов', words: 'легкий упрощенный слабый компьютер экономия ресурсы производительность' },
+  { id: 'notice-zapret', group: 'notify', title: 'Уведомления компонентов', desc: 'Настроить уведомления Zapret, Telegram, INCY, DNS и игр', words: 'колокольчик сообщения' },
   // Запуск и окно
   { id: 'autoLaunch', group: 'launch', title: 'Запускать вместе с системой', desc: 'LAZEYKA запускается сама при входе в Windows или macOS', words: 'автозапуск автостарт загрузка старт' },
   { id: 'silentStart', group: 'launch', title: 'Запускать без окна', desc: 'Программа стартует сразу в трее, окно не открывается', words: 'тихий старт свёрнутым скрыто трей' },
@@ -60,7 +63,7 @@ export const CATALOG: CatalogEntry[] = [
   { id: 'autoCheckUpdate', group: 'updates', title: 'Проверять обновления LAZEYKA', desc: 'Предложит скачать новую версию, когда она выйдет', words: 'обновление версия github автообновление' },
   { id: 'checkUpdateNow', group: 'updates', title: 'Проверить обновления сейчас', desc: 'Спросить GitHub напрямую, не дожидаясь плановой проверки', words: 'обновление версия' },
   { id: 'updatesViaIncy', group: 'updates', title: 'Проверять обновления через VPN INCY', desc: 'Если VPN подключён — проверка и загрузка обновлений через него', words: 'обновление github впн incy прокси' },
-  { id: 'onlineStats', group: 'updates', title: 'Показывать, сколько людей онлайн', desc: 'Анонимная отметка раз в 5 минут, только случайный номер установки', words: 'статистика счётчик онлайн приватность анонимно' },
+  { id: 'onlineStats', group: 'updates', title: 'Показывать, сколько людей онлайн', desc: 'Анонимная статистика онлайна и показов объявлений', words: 'статистика счётчик онлайн приватность анонимно' },
   // Уведомления
   { id: 'notify-actions', group: 'notify', title: 'Уведомления: горячие клавиши и сценарии', desc: 'Клавиша сработала, сценарий выполнен, служба включилась', words: 'уведомления всплывающие оповещения клавиши сценарии' },
   { id: 'notify-updates', group: 'notify', title: 'Уведомления: обновления', desc: 'Вышла новая версия LAZEYKA', words: 'уведомления оповещения версия обновление' },
@@ -101,12 +104,12 @@ export const CATALOG: CatalogEntry[] = [
   // macOS
   { id: 'mac-service', group: 'mac', title: 'Служба macOS для режима TUN', desc: 'Служба с правами администратора', words: 'tun служба мак пароль', only: 'darwin' },
   // Профиль и сброс
-  { id: 'profile-export', group: 'backup', title: 'Сохранить профиль в файл', desc: 'Все настройки, списки Zapret и ключи Telegram в файле .lazeyka', words: 'экспорт резервная копия бэкап профиль' },
+  { id: 'profile-export', group: 'backup', title: 'Сохранить профиль в файл', desc: 'Настройки и списки Zapret без ключей Telegram в файле .lazeyka', words: 'экспорт резервная копия бэкап профиль' },
   { id: 'profile-import', group: 'backup', title: 'Загрузить профиль из файла', desc: 'Настройки из файла .lazeyka', words: 'импорт резервная копия бэкап профиль' },
   { id: 'disableGPU', group: 'backup', title: 'Отключить аппаратное ускорение', desc: 'Помогает при мерцании и чёрном окне. Нужен перезапуск', words: 'gpu видеокарта ускорение графика' },
   { id: 'maxLogDays', group: 'backup', title: 'Хранить логи', desc: '3, 7 или 30 дней', words: 'логи журнал срок хранения дни' },
   { id: 'clearCache', group: 'backup', title: 'Очистить кэш', desc: 'Превью галереи, старые логи, значки подписок, остатки обновлений', words: 'кэш очистка место диск удалить' },
-  { id: 'backupBeforeUpdate', group: 'backup', title: 'Копия настроек перед обновлением', desc: 'Последние 3 копии .lazeyka, восстановить в один клик', words: 'резервная копия бэкап обновление откат восстановить профиль' },
+  { id: 'backupBeforeUpdate', group: 'backup', title: 'Копия настроек перед обновлением', desc: 'Число копий, сравнение и восстановление профиля', words: 'резервная копия бэкап обновление откат восстановить профиль' },
   { id: 'relaunch', group: 'backup', title: 'Перезапустить программу', desc: 'Закрыть и снова открыть LAZEYKA', words: 'перезапуск рестарт' },
   { id: 'reset', group: 'backup', title: 'Сбросить настройки', desc: 'Вернуть настройки программы к исходным', words: 'сброс по умолчанию заводские' }
 ]
@@ -119,6 +122,7 @@ const ALIASES: Record<string, SettingsGroupId> = {
 }
 
 const TARGET_GROUP: Record<string, SettingsGroupId> = {
+  'lite-mode': 'lite',
   hotkeys: 'keys',
   'sound-volume': 'sounds',
   'sound-actions': 'sounds',

@@ -27,6 +27,7 @@ import http from 'node:http'
 import path from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { dataDir } from '../utils/dirs'
+import { parseClashConnections } from './incy-process'
 
 export interface IncyDayStat {
   /** Local calendar day, `YYYY-MM-DD`. */
@@ -202,11 +203,13 @@ export function clashRequest(
         port: apiPort,
         path: pathName,
         method,
-        timeout: timeoutMs,
+        signal: AbortSignal.timeout(timeoutMs),
         headers: apiSecret ? { Authorization: `Bearer ${apiSecret}` } : undefined
       },
       (res) => {
         let body = ''
+        res.on('error', () => resolve(null))
+        res.on('aborted', () => resolve(null))
         res.setEncoding('utf-8')
         res.on('data', (c) => {
           if (body.length < 8_000_000) body += c
@@ -215,7 +218,7 @@ export function clashRequest(
           if (!res.statusCode || res.statusCode >= 400) return resolve(null)
           if (!body.trim()) return resolve(true)
           try {
-            resolve(JSON.parse(body))
+            resolve(pathName === '/connections' ? parseClashConnections(body) : JSON.parse(body))
           } catch {
             resolve(null)
           }
@@ -223,10 +226,6 @@ export function clashRequest(
       }
     )
     req.on('error', () => resolve(null))
-    req.on('timeout', () => {
-      req.destroy()
-      resolve(null)
-    })
     req.end()
   })
 }
@@ -465,7 +464,7 @@ export function fetchAppActivity(): Promise<AppActivity[] | null> {
         })
         res.on('end', () => {
           try {
-            const data = JSON.parse(body) as {
+            const data = parseClashConnections(body) as {
               connections?: {
                 upload?: number
                 download?: number

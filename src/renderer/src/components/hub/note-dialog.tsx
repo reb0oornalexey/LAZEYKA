@@ -1,10 +1,11 @@
+import { GiftDialog } from './gift-editor'
 import React, { useEffect } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { ArrowRight, Check, CheckCheck, Trash2 } from 'lucide-react'
 import { Button } from '@renderer/components/ui/button'
 import { useHubStore } from '@renderer/store/hub-store'
 import { HubModal } from './modal'
-import { Linkified } from './announce-banner'
+import { AnnounceCard, Linkified, useAnnounceView } from './announce-banner'
 import { NoteKindIcon, accentHex, goToNoteTarget, noteKindOf } from './note-kind'
 import { cn } from '@renderer/lib/utils'
 
@@ -24,6 +25,7 @@ export const NoteDialog: React.FC = () => {
   const markRead = useHubStore((s) => s.markNotesRead)
   const ack = useHubStore((s) => s.ackWarning)
   const navigate = useNavigate()
+  const marker = useAnnounceView<HTMLDivElement>(note?.kind === 'announce' && note.ballot === undefined ? note.id.slice(1) : undefined)
 
   // Открыл — значит прочитал.
   useEffect(() => {
@@ -36,6 +38,21 @@ export const NoteDialog: React.FC = () => {
 
   const k = note ? noteKindOf(note) : null
   const hex = note ? accentHex(note) : null
+  if (note?.kind === 'don_style' && note.ref) return <GiftDialog id={Number(note.ref)} close={close} openWall={() => {
+    close()
+    if (k?.path) goToNoteTarget(navigate, k.path, k.anchor)
+  }} />
+  if (note?.ballot !== undefined) {
+    const active = note.ballot
+    return <HubModal open onClose={close} title="Опрос" className="max-w-lg"
+      footer={<>
+        <Button size="sm" variant="ghost" className="mr-auto" onClick={()=>{void remove(note.id);close()}}><Trash2/>Удалить</Button>
+        <Button size="sm" variant="outline" onClick={close}>Закрыть</Button>
+      </>}>
+      {active ? <AnnounceCard key={active.id} announce={active} viewId={active.id}/> :
+        <div className="space-y-2 wrap-anywhere"><p>{note.text}</p><p className="text-xs text-muted-foreground">Голосование больше недоступно.</p></div>}
+    </HubModal>
+  }
   const isWarn = note?.kind === 'warn' || note?.kind === 'ban'
   return (
     <HubModal
@@ -95,7 +112,7 @@ export const NoteDialog: React.FC = () => {
     >
       {note && k && (
         <>
-          <div className="flex items-start gap-3 rounded-xl border border-border/60 bg-card/50 p-3">
+          <div ref={marker} className="flex items-start gap-3 rounded-xl border border-border/60 bg-card/50 p-3">
             <NoteKindIcon kind={note.kind} lvl={note.lvl} accent={note.accent} className="size-9" />
             <p className="pt-0.5 text-xs leading-snug text-muted-foreground">{k.hint}</p>
           </div>

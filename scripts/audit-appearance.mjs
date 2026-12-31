@@ -163,7 +163,9 @@ console.log('\n== 4. Охват предпросмотра (data-pv) ==')
     const o = owner(n, what !== 'text')
     if (o?.live) return
     if (!o) return problems.push(`строка ${lineOf(n)}: ${what} без data-pv`)
-    for (const id of o.ids) if (!ids.has(id)) problems.push(`строка ${lineOf(n)}: неизвестная группа «${id}»`)
+    // Resolve both possible hit targets of the scroll gutter.
+    const groups = o.ids.flatMap(id => id === 'page-scroll' ? ['page', 'scroll'] : [id])
+    for (const id of groups) if (!ids.has(id)) problems.push(`строка ${lineOf(n)}: неизвестная группа «${id}»`)
     if (needLeaf && !o.ids.every((id) => PV[id]?.kind === 'leaf')) problems.push(`строка ${lineOf(n)}: ${what} лежит прямо в контейнере (${o.ids.join('/')}), нужна метка самого текста/контрола`)
   }
   let n_checked = 0

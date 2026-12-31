@@ -1,3 +1,5 @@
+import { emitSystemDnsChanged } from '../utils/status-bus'
+import { lanDiagnostics } from './lan-diagnostics'
 import http2 from 'node:http2'
 import net from 'node:net'
 import dgram from 'node:dgram'
@@ -861,9 +863,9 @@ async function runDnsScript(mode: 'set' | 'reset' | 'read', args: Record<string,
         { windowsHide: true, timeout: 120_000 }
       ).catch(() => void 0)
       if (!existsSync(outFile)) {
-        throw new Error('Для смены DNS нужны права администратора — подтвердите запрос Windows или запустите LAZEYKA от имени администратора.')
+        throw new Error('Для смены DNS нужны права администратора — подтвердите запрос Windows или запустите LAZEYKA от имени администратора.', { cause: e })
       }
-      line = readFileSync(outFile, 'utf-8').replace(/^﻿/, '').trim()
+      line = readFileSync(outFile, 'utf-8').replace(/^\uFEFF/, '').trim()
     }
     const parsed = JSON.parse(line) as Record<string, unknown>
     const arr = (v: unknown): string[] => (Array.isArray(v) ? v : v ? [v] : []).map(String)
@@ -1077,7 +1079,7 @@ async function applySystemDnsMac(target: string | 'dhcp'): Promise<ApplyDnsResul
   const file = dnsBackupFile()
 
   if (target === 'dhcp') {
-    let backup: MacDnsBackup | null = null
+    let backup: MacDnsBackup | null
     try {
       const raw = existsSync(file) ? JSON.parse(readFileSync(file, 'utf-8')) : null
       backup = isMacBackup(raw) ? raw : null
@@ -1182,6 +1184,15 @@ function cleanPsError(e: unknown): string {
 let windowsDnsChanging = false
 
 export async function applySystemDns(target: string | 'dhcp', useIpv6 = false): Promise<ApplyDnsResult> {
+  const result = await changeSystemDns(target, useIpv6)
+  if (result.success) {
+    lanDiagnostics.dnsChanged()
+    emitSystemDnsChanged()
+  }
+  return result
+}
+
+async function changeSystemDns(target: string | 'dhcp', useIpv6: boolean): Promise<ApplyDnsResult> {
   if (process.platform === 'linux') {
     try {
       if (target === 'dhcp') {
@@ -1200,8 +1211,8 @@ export async function applySystemDns(target: string | 'dhcp', useIpv6 = false): 
   if (process.platform === 'darwin') {
     try {
       return await applySystemDnsMac(target)
-    } catch (e: any) {
-      throw new Error(`Не удалось изменить DNS: ${cleanPsError(e)}`)
+    } catch (e: unknown) {
+      throw new Error(`Не удалось изменить DNS: ${cleanPsError(e)}`, { cause: e })
     }
   }
   if (process.platform !== 'win32') {
@@ -1314,8 +1325,8 @@ export async function applySystemDns(target: string | 'dhcp', useIpv6 = false): 
         `Системный DNS: ${provider.name} (${desc}) — ${enc}` +
         (v6.length && !r.v6 ? '. На активном адаптере нет подходящего IPv6-маршрута — применён только IPv4 DNS' : '')
     }
-  } catch (e: any) {
-    throw new Error(`Не удалось изменить DNS: ${cleanPsError(e)}`)
+  } catch (e: unknown) {
+    throw new Error(`Не удалось изменить DNS: ${cleanPsError(e)}`, { cause: e })
   } finally {
     windowsDnsChanging = false
   }

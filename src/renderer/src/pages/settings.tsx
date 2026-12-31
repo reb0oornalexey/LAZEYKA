@@ -1,3 +1,5 @@
+import { downloadMessage } from '@renderer/utils/download-advice'
+import { LiteSettings } from '@renderer/components/app-sidebar'
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { toast } from 'sonner'
@@ -112,6 +114,10 @@ const Settings: React.FC = () => {
         return
       }
       document.querySelectorAll('.st-hit').forEach((n) => n.classList.remove('st-hit'))
+      if (focus === 'lite-mode') {
+        const choices = el.querySelector('details')
+        if (choices) choices.open = true
+      }
       el.scrollIntoView({ block: 'center', behavior: 'smooth' })
       el.classList.add('st-hit')
       hitTimer.current = setTimeout(() => el.classList.remove('st-hit'), 2600)
@@ -190,7 +196,10 @@ const Settings: React.FC = () => {
         toast.success(`Установлена последняя версия — ${info.installed}`)
       }
     } catch (e: unknown) {
-      toast.error('Не удалось проверить обновления', { description: e instanceof Error ? e.message : String(e) })
+      toast.error('Не удалось проверить обновления', {
+        description: downloadMessage(e), duration: 10000,
+        action: { label: 'Повторить', onClick: () => void handleCheckUpdate() }
+      })
     } finally {
       setCheckingUpdate(false)
     }
@@ -260,6 +269,9 @@ const Settings: React.FC = () => {
 
   let body: React.ReactNode
   switch (group) {
+    case 'lite':
+      body = <LiteSettings />
+      break
     case 'launch':
       body = <LaunchGroup cfg={appConfig} isMac={isMac} onPatch={patch} />
       break

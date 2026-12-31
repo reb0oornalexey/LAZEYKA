@@ -46,11 +46,15 @@ export type AnnounceOs = 'all' | 'win' | 'mac' | 'linux'
 
 /** Условие объявления: система и версия ('' — все, '<1.3.0', '>=1.3.0'). */
 export interface AnnounceCond {
+  donors?:boolean
   os: AnnounceOs
   ver: string
 }
 
 export interface AdminAnnounce {
+  donors?:boolean
+  isPoll?: boolean
+  views?: number
   id: number | string
   text: string
   at: number
@@ -71,6 +75,9 @@ export interface AdminWhoami {
   announce: { text: string; until: number } | null
   /** Все активные (до maxActive), новые сверху. */
   announces: AdminAnnounce[]
+  polls?: boolean
+  donorTarget?:boolean
+  announceLimit?: number
   maxActive: number
   /** Текущая версия программы по данным Hub (последний релиз). */
   latest: string | null
@@ -150,10 +157,14 @@ export const adminPair = (code: string): Promise<PairResult> => invoke('hubAdmin
 export const adminPairCancel = (): Promise<void> => invoke('hubAdmin:pairCancel')
 export const adminUnpair = (): Promise<{ serverOk: boolean }> => invoke('hubAdmin:unpair')
 export const adminWhoami = (): Promise<AdminWhoami> => invoke('hubAdmin:whoami')
+export type Poll = {multiple:boolean; options:string[]}
+export type PollResult = {title:string;poll:Poll;counts:number[];total:number;offset:number;voters:{label:string;choices:number[]}[]}
+export const adminPoll = (id?:number,offset=0):Promise<{list?:{id:number;title:string}[];result?:PollResult}> =>
+  invoke('hubAdmin:poll',id,offset)
 export const adminAnnounce = (
   text: string,
   days: 1 | 3 | 7,
-  cond?: AnnounceCond & { re?: number | string | null; emoji?: string | null; accent?: string | null }
+  cond?: AnnounceCond & { poll?: Poll; re?: number | string | null; emoji?: string | null; accent?: string | null }
 ): Promise<AdminAnnounce> =>
   invoke('hubAdmin:announce', text, days, cond)
 /** id — снять одно; без id — все. */

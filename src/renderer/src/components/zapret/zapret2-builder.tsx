@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Cloud, Copy, FlaskConical, Gamepad2, Loader2, MessageSquare, RotateCcw, Save, Youtube } from 'lucide-react'
+import { Cloud, Copy, FlaskConical, Gamepad2, Loader2, MessageSquare, RotateCcw, Save } from 'lucide-react'
+import { YouTubeBrandIcon } from '@renderer/components/service-icons'
 import { toast } from 'sonner'
 import { Button } from '@renderer/components/ui/button'
 import { Input } from '@renderer/components/ui/input'
@@ -13,7 +14,7 @@ import {
 } from '@renderer/utils/ipc'
 
 const MODULES = [
-  { id: 'quic', title: 'QUIC и YouTube', detail: 'UDP 443 в профилях QUIC выбранной стратегии.', Icon: Youtube },
+  { id: 'quic', title: 'QUIC и YouTube', detail: 'UDP 443 в профилях QUIC выбранной стратегии.', Icon: YouTubeBrandIcon },
   { id: 'discord', title: 'Голос Discord', detail: 'UDP-профиль для голосовых каналов Discord.', Icon: MessageSquare },
   { id: 'cloudflare', title: 'Порты Cloudflare', detail: 'Отдельный профиль TCP для discord.media.', Icon: Cloud },
   { id: 'game', title: 'Игры (Game Filter)', detail: 'Работает на портах, заданных в настройках Zapret.', Icon: Gamepad2 }
@@ -76,10 +77,11 @@ export function Zapret2Builder({ disabled, initialBase, onSaved }: {
     disabled: modulesOff
   }), [base, template, repeats, split, quicRepeats, modulesOff, tlsFake, quicFake])
 
-  function select(file: string): void {
+  function select(file: string, source = templates): void {
+    const original = source.find(item => item.file === file)
     setBase(file)
-    setRepeats('')
-    setSplit('')
+    setRepeats(original?.originalRepeats ?? '')
+    setSplit(original?.originalSplit ?? '')
     setQuicRepeats('')
     setTlsFake('')
     setQuicFake('')
@@ -92,7 +94,7 @@ export function Zapret2Builder({ disabled, initialBase, onSaved }: {
     void zapret2Templates()
       .then((items) => {
         setTemplates(items)
-        select(items.find(({ file }) => file === initialBase)?.file ?? items[0]?.file ?? '')
+        select(items.find(({ file }) => file === initialBase)?.file ?? items[0]?.file ?? '', items)
       })
       .catch((error) => setError(error instanceof Error ? error.message : String(error)))
       .finally(() => setLoading(false))
@@ -186,7 +188,7 @@ export function Zapret2Builder({ disabled, initialBase, onSaved }: {
         </section>
         {template && (
           <div className="mt-3 grid gap-3 rounded-xl border border-foreground/[0.07] bg-foreground/[0.025] p-3.5 md:grid-cols-2">
-            {template.repeats && <Field label="Повторы подделки" hint="Число повторов в действиях fake. Пустое поле оставляет профиль Flowseal.">
+            {template.repeats && <Field label="Повторы подделки" hint="Повторы fake в основных профилях. Для QUIC есть отдельная настройка.">
               <div className="flex flex-wrap items-center gap-2">
                 <Input aria-label="Повторы подделки" type="number" min={1} max={20} className="h-8 w-20 text-xs"
                   value={repeats} onChange={(event) => setRepeats(event.target.value)} disabled={locked} />

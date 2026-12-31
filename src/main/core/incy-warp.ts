@@ -334,6 +334,7 @@ export async function pickWarpEndpoint(nodeId: string): Promise<WarpPickResult> 
   const best = good[0]
   const updated = withWarpEndpoint(node, best.ip, best.port)
   updated.latencyMs = best.ms
+  updated.latencyAt = Date.now()
   const all = loadIncyNodes().map((n) => (n.id === node.id ? updated : n))
   saveIncyNodes(all)
   const endpoint = `${best.ip}:${best.port}`

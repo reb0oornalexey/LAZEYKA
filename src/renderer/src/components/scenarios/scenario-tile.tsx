@@ -173,6 +173,7 @@ export const ScenarioTile: React.FC<Props> = ({
         <div className="min-w-0 flex-1 pt-0.5">
           <div className="truncate text-[16px] font-bold leading-tight text-[color:var(--text-title)]">{s.name || 'Без названия'}</div>
           <div className="mt-1.5 flex h-[22px] items-center">
+            {!!s.watchApps?.length && <span className="mr-2 text-[11px] text-primary">Авто · {s.watchApps.length}</span>}
             {s.hotkey ? (
               <Keys hotkey={s.hotkey} />
             ) : (

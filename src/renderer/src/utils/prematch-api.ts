@@ -41,7 +41,7 @@ export interface PrematchSettings {
 export interface SeriesStats {
   sent: number
   received: number
-  lossPct: number
+  lossPct: number | null
   avgMs: number | null
   minMs: number | null
   maxMs: number | null
@@ -96,11 +96,14 @@ export interface CheckResult {
   gateway: { ip: string | null; stats: SeriesStats | null }
   link: LinkInfo
   load: {
+    target:string
+    idleReplies:number
+    loadedReplies:number
     grade: string
     idleMs: number | null
     loadedMs: number | null
     increaseMs: number | null
-    lossPct: number
+    lossPct: number | null
     downloadMbps: number | null
     verdict: string
   } | null

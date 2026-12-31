@@ -116,7 +116,7 @@ const StatusDots: React.FC = () => (
 const WindowMock: React.FC<{ compact?: boolean }> = ({ compact }) => {
   const [on, setOn] = useState(true)
   return (
-    <div className="overflow-hidden rounded-lg border border-border shadow-sm">
+    <div {...pv('page')} className="overflow-hidden rounded-lg border border-border shadow-sm">
       <div {...pv('header-bar')} className="flex h-10 items-center gap-2 border-b border-border bg-background px-3">
         <span {...pv('header-title')} className="text-sm font-bold text-[color:var(--text-header)]">
           Главная
@@ -128,7 +128,7 @@ const WindowMock: React.FC<{ compact?: boolean }> = ({ compact }) => {
         </span>
       </div>
       <div className="flex">
-        <aside {...pv('sidebar')} className={cn('shrink-0 space-y-0.5 border-r border-sidebar-border bg-sidebar p-2 pl-2.5 text-sidebar-foreground', compact ? 'w-[54px] pl-2' : 'w-[132px]')}>
+        <aside {...pv('sidebar')} style={{ width: compact ? 'clamp(46px, calc(var(--sidebar-width, 212px) * .255), 76px)' : 'clamp(110px, calc(var(--sidebar-width, 212px) * .623), 187px)' }} className={cn('shrink-0 space-y-0.5 border-r border-sidebar-border bg-sidebar p-2 pl-2.5 text-sidebar-foreground', compact ? 'w-[54px] pl-2' : 'w-[132px]')}>
           {compact ? (
             <div {...pv('header-title')} className="pt-0.5 pb-1.5 text-center text-[13px] font-black text-[color:var(--text-header)]">
               L
@@ -299,7 +299,7 @@ const Messages: React.FC<{ compact?: boolean }> = ({ compact }) => (
       <StatusDots />
     </div>
     <div className={cn('flex-wrap items-center gap-1 pt-1', compact ? 'grid grid-cols-4' : 'flex')}>
-      <span className={cn('mr-1 text-[11px] text-muted-foreground', compact && 'col-span-4')} title="Показать настоящее уведомление программы">
+      <span {...pv('muted')} className={cn('mr-1 text-[11px] text-muted-foreground', compact && 'col-span-4')} title="Показать настоящее уведомление программы">
         Показать настоящее уведомление:
       </span>
       {(

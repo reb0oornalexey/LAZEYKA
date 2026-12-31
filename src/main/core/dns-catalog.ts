@@ -57,7 +57,8 @@ import {
   type SystemDnsState
 } from './dns-doh'
 import { appLog } from '../utils/app-logger'
-import { showSystemNotification } from '../utils/notifications'
+import { componentNotifier } from '../utils/notifications'
+const showSystemNotification = componentNotifier('dns')
 
 // ---- скачивание ---------------------------------------------------------------------
 

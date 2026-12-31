@@ -1,32 +1,21 @@
 const js = require('@eslint/js')
-const react = require('eslint-plugin-react')
 const { configs } = require('@electron-toolkit/eslint-config-ts')
 
-module.exports = [
+module.exports = import('@eslint-react/eslint-plugin').then(({ default: react }) => [
   {
-    ignores: ['**/node_modules/**', '**/dist/**', '**/out/**', '**/extra/**']
+    ignores: ['**/node_modules/**', '**/dist/**', '**/out/**', '**/extra/**', '.local-archive/**', 'scratch/**', 'releases/**', 'github-release/**', 'resources/**', 'cloudflare/**/.wrangler/**']
   },
 
   js.configs.recommended,
   ...configs.recommended,
 
   {
-    files: ['**/*.{js,jsx,ts,tsx}'],
-    plugins: {
-      react: react
-    },
-    rules: {
-      ...react.configs.recommended.rules,
-      ...react.configs['jsx-runtime'].rules
-    },
-    settings: {
-      react: {
-        version: 'detect'
-      }
-    },
-    languageOptions: {
-      ...react.configs.recommended.languageOptions
-    }
+    ...react.configs.recommended,
+    files: ['**/*.jsx']
+  },
+  {
+    ...react.configs['recommended-typescript'],
+    files: ['**/*.tsx']
   },
 
   {
@@ -44,4 +33,4 @@ module.exports = [
       '@typescript-eslint/no-explicit-any': 'warn'
     }
   }
-]
+])

@@ -71,7 +71,7 @@ function scanSteamMac(): InstalledGame[] {
   const games: InstalledGame[] = []
   for (const lib of libs.values()) {
     const apps = path.join(lib, 'steamapps')
-    let files: string[] = []
+    let files: string[]
     try {
       files = readdirSync(apps).filter((f) => /^appmanifest_\d+\.acf$/i.test(f))
     } catch {
@@ -100,7 +100,7 @@ function scanSteamMac(): InstalledGame[] {
 
 function scanEpicMac(): InstalledGame[] {
   const dir = path.join(os.homedir(), 'Library', 'Application Support', 'Epic', 'EpicGamesLauncher', 'Data', 'Manifests')
-  let files: string[] = []
+  let files: string[]
   try {
     files = readdirSync(dir).filter((f) => /\.item$/i.test(f))
   } catch {

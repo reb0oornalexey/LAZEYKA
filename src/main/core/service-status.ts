@@ -1,3 +1,5 @@
+import { appLog } from '../utils/app-logger'
+import { noteServiceResults } from './diagnostic-summary'
 /**
  * Проверка сервисов: что сейчас реально работает с этого компьютера.
  * Одна функция для панели «Сервисы» на главной и для мастера «Ничего не открывается?».
@@ -17,10 +19,11 @@
  *
  * Проверка идёт только по запросу: при открытии главной (если с прошлой прошло
  * больше 10 минут), по кнопке «Проверить» и из мастера. Сама по себе — никогда.
- * Все точки — параллельно, с общим пределом по времени, без повторов.
+ * Все точки — параллельно, с общим пределом по времени. При ошибке DNS — один повтор в пределах срока.
  */
 import net from 'node:net'
-import { onServiceStatusChanged } from '../utils/status-bus'
+import { session } from 'electron'
+import { onSystemDnsChanged, onServiceStatusChanged } from '../utils/status-bus'
 import { randomBytes } from 'node:crypto'
 import { broadcast, plainFetch } from './diag-net'
 import {
@@ -31,6 +34,7 @@ import {
   classifyPointResponse,
   decideTile,
   describeNetError,
+  isDnsLookupError,
   telegramPoints,
   type PointResult,
   type PointRole,
@@ -114,19 +118,42 @@ function serviceRouteKey(): string {
   return String(routeVersion)
 }
 onServiceStatusChanged(() => { serviceRouteKey() })
+let dnsReady = Promise.resolve()
+onSystemDnsChanged(() => {
+  routeVersion++
+  cache = null
+  dnsReady = session.defaultSession.clearHostResolverCache().catch(() => undefined)
+  broadcast('diag:servicesUpdated', { at: null, results: [], cached: false })
+})
 
 // ---- HTTPS ----------------------------------------------------------------------------
 
-async function checkHttp(p: ServicePoint): Promise<PointResult> {
+async function checkHttp(p: ServicePoint, deadline: number): Promise<PointResult> {
   if (p.probe.kind !== 'http') throw new Error('not http')
+  // Keep the original route and proxy. Never substitute a public resolver or a direct socket.
+  const point = p.probe
+  const measure = async (): Promise<PointResult> => {
+    const left = Math.max(1, Math.min(SERVICE_TIMEOUT_MS, deadline - Date.now()))
+    const response = await plainFetch(point.url, left, point.minBytes ?? 4096, true)
+    return classifyPointResponse(p, response)
+  }
+  const failure = (error: unknown): PointResult => ({
+    key: p.key, state: 'down', detail: error instanceof Error ? error.message : describeNetError(error), ms: null
+  })
   try {
-    const r = await plainFetch(p.probe.url, SERVICE_TIMEOUT_MS, p.probe.minBytes ?? 4096)
-    return classifyPointResponse(p, r)
-  } catch (e) {
-    // Ошибка Chromium (в том числе net::ERR_CONNECTION_RESET / _CLOSED, они же
-    // «handshake failed … net_error -101/-100» в консоли) уже переведена в текст
-    // в plainFetch. Повторов нет: точка просто «не ответила».
-    return { key: p.key, state: 'down', detail: e instanceof Error ? e.message : String(e), ms: null }
+    return await measure()
+  } catch (error) {
+    if (!isDnsLookupError(error)) return failure(error)
+    if (deadline - Date.now() > 600) {
+      await new Promise(resolve => setTimeout(resolve, 300))
+      try {
+        const second = await measure()
+        return { ...second, detail: second.detail + ' · повтор после ошибки DNS' }
+      } catch (secondError) {
+        if (!isDnsLookupError(secondError)) return failure(secondError)
+      }
+    }
+    return { key: p.key, state: 'unverified', dnsUnresolved: true, detail: 'Не удалось получить адрес через DNS', ms: null }
   }
 }
 
@@ -283,8 +310,24 @@ async function checkTelegramProxy(p: ServicePoint): Promise<PointResult> {
 
 // ---- одна плитка ----------------------------------------------------------------------
 
-function probe(p: ServicePoint): Promise<PointResult> {
-  if (p.probe.kind === 'http') return checkHttp(p)
+function probe(p: ServicePoint, deadline: number): Promise<PointResult> {
+  if (p.probe.kind === 'game-tcp') {
+    return new Promise(resolve => {
+      const start = Date.now()
+      const socket = net.createConnection({host:p.host,port:9339})
+      let resolved=false
+      socket.on('lookup',(error)=>{if(!error) resolved=true})
+      const done = (ok:boolean, detail:string, dnsUnresolved=false):void => {
+        clearTimeout(timer)
+        socket.destroy()
+        resolve({key:p.key,dnsUnresolved,state:ok?'ok':dnsUnresolved?'unverified':'down',ms:ok?Date.now()-start:null,detail})
+      }
+      const timer = setTimeout(()=>done(false,resolved?'Адрес найден, нет ответа за '+SERVICE_TIMEOUT_MS/1000+' с':'Не дождались ответа DNS', !resolved), SERVICE_TIMEOUT_MS)
+      socket.once('connect',()=>done(true,'Соединение за '+(Date.now()-start)+' мс'))
+      socket.once('error',e=>done(false,describeNetError(e),isDnsLookupError(e)))
+    })
+  }
+  if (p.probe.kind === 'http') return checkHttp(p, deadline)
   if (p.probe.kind === 'mtproto') return checkTelegramDirect(p)
   return checkTelegramProxy(p)
 }
@@ -294,7 +337,7 @@ function withDeadline(p: ServicePoint, deadline: number): Promise<PointResult> {
   return new Promise((resolve) => {
     const left = Math.max(0, deadline - Date.now())
     const t = setTimeout(() => resolve({ key: p.key, state: 'down', detail: `нет ответа за ${Math.round(SERVICES_DEADLINE_MS / 1000)} с`, ms: null }), left)
-    probe(p).then(
+    probe(p, deadline).then(
       (r) => {
         clearTimeout(t)
         resolve(r)
@@ -359,12 +402,17 @@ export function getServicesReport(force = false): Promise<ServicesReport> {
     return Promise.resolve({ at: cache.at, results: cache.results, cached: true })
   }
   if (inflight?.route === route) return inflight.report
-  const report = runCheck()
-    .then((results) => {
+  const report: Promise<ServicesReport> = dnsReady.then(async () => {
+      if (serviceRouteKey() !== route) return getServicesReport()
+      const results = await runCheck()
       if (serviceRouteKey() !== route) return getServicesReport()
       if (inflight?.report !== report) return getServicesReport()
       cache = { route, at: Date.now(), results }
       const rep: ServicesReport = { at: cache.at, results, cached: false }
+      noteServiceResults(rep)
+      const other = results.filter(r => r.state !== 'ok')
+      appLog('info', '[Диагностика] Сервисы · проверено ' + results.length +
+        (other.length ? ' · требуют внимания ' + other.map(r => r.id).join(', ') : ' · все ответили'))
       broadcast('diag:servicesUpdated', rep)
       return rep
     })

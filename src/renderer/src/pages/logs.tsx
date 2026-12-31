@@ -1,14 +1,49 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Virtuoso, VirtuosoHandle } from 'react-virtuoso'
-import { useLogsStore, formatLogTime } from '@renderer/store/logs-store'
+import { groupEvents, describeEvent } from '../../../shared/log-events'
+import { maskSessionReport } from '@renderer/utils/hub-api'
+import React, { useMemo, useState } from 'react'
+import { Virtuoso } from 'react-virtuoso'
+import {
+  useLogsStore,
+  useVisibleLogs,
+  formatLogTime,
+  sessionProblems
+} from '@renderer/store/logs-store'
 import { Button } from '@renderer/components/ui/button'
 import { Input } from '@renderer/components/ui/input'
-import { Activity, ArrowDownToLine, ClipboardCopy, Cpu, Download, Gamepad2, Globe, Loader2, Lock, ScrollText, Search, Send, Trash2, X } from 'lucide-react'
-import { EmptyState, LiveNumber, LzHero, LzPanel, Segmented, Sparkline, StatChip, type LzTone } from '@renderer/components/lz'
+import {
+  Network,
+  Workflow,
+  Stethoscope,
+  Server,
+  ArrowDownToLine,
+  ChevronDown,
+  CircleAlert,
+  CircleX,
+  Pause,
+  Play,
+  ClipboardCopy,
+  Cpu,
+  Download,
+  Gamepad2,
+  Globe,
+  Loader2,
+  Lock,
+  ScrollText,
+  Search,
+  Send,
+  Trash2
+} from 'lucide-react'
+import { EmptyState, LzPanel, Segmented } from '@renderer/components/lz'
 import { cn } from '@renderer/lib/utils'
 import BasePage from '@renderer/components/base/base-page'
 import { toast } from 'sonner'
-import { zapretStatus, tgwsStatus, incyGetStatus, incyGetSettings, getAppVersion } from '@renderer/utils/ipc'
+import {
+  zapretStatus,
+  tgwsStatus,
+  incyGetStatus,
+  incyGetSettings,
+  getAppVersion
+} from '@renderer/utils/ipc'
 
 /**
  * Отчёт уходит в чат поддержки — секреты из него убираются: MTProto-секрет
@@ -17,6 +52,8 @@ import { zapretStatus, tgwsStatus, incyGetStatus, incyGetSettings, getAppVersion
  */
 function redact(text: string): string {
   return text
+    .replace(/\bhttps?:\/\/[^\s"'<>]+/gi, '[ссылка скрыта]')
+    .replace(/\bS-1-5-21(?:-\d+){3,}\b/gi, '[SID скрыт]')
     .replace(/(--secret\s+)[0-9a-f]{32}/gi, '$1********')
     .replace(/(secret=)(?:dd|ee)?[0-9a-f]{32}[0-9a-f]*/gi, '$1********')
     .replace(/(Secret:\s*)[0-9a-f]{32}/gi, '$1********')
@@ -24,7 +61,27 @@ function redact(text: string): string {
     .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '********-uuid')
 }
 
-const sourceColor: Record<CoreSource, string> = {
+type LogGroup = CoreSource | 'lan' | 'dns' | 'diagnostics' | 'scenarios' | 'downloads'
+function groupOf(log: ControllerLog): LogGroup {
+  if (log.source !== 'app') return log.source
+  const msg = log.payload
+  if (/^\[Локальная сеть\]/i.test(msg)) return 'lan'
+  if (/^\[?(?:авто)?сценари/i.test(msg)) return 'scenarios'
+  if (/^\[?(?:dns|doh)\b/i.test(msg)) return 'dns'
+  if (/^\[?(?:диагностика|мастер восстановления|rescue|diagnostics)/i.test(msg))
+    return 'diagnostics'
+  if (/^\[?(?:mirror|update|обновлени)/i.test(msg)) return 'downloads'
+  if (/^\[?(?:zapret|blockcheck)/i.test(msg)) return 'zapret'
+  if (/^\[?(?:incy|ядро (?:xray|sing-box))/i.test(msg)) return 'incy'
+  return 'app'
+}
+
+const sourceColor: Record<LogGroup, string> = {
+  lan: 'text-primary',
+  dns: 'text-st-info-text',
+  diagnostics: 'text-st-ok-text',
+  scenarios: 'text-primary',
+  downloads: 'text-st-info-text',
   tgws: 'text-st-info-text',
   zapret: 'text-primary',
   app: 'text-muted-foreground',
@@ -32,37 +89,34 @@ const sourceColor: Record<CoreSource, string> = {
   exitlag: 'text-st-warn-text'
 }
 
-const SOURCES: { id: CoreSource; label: string; icon: React.ReactNode }[] = [
+const SOURCES: { id: LogGroup; label: string; icon: React.ReactNode }[] = [
   { id: 'zapret', label: 'Zapret', icon: <Lock /> },
   { id: 'tgws', label: 'Telegram', icon: <Send /> },
   { id: 'incy', label: 'INCY', icon: <Globe /> },
   { id: 'exitlag', label: 'ExitLag', icon: <Gamepad2 /> },
+  { id: 'lan', label: 'Локальная сеть', icon: <Network /> },
+  { id: 'dns', label: 'DNS', icon: <Server /> },
+  { id: 'diagnostics', label: 'Диагностика', icon: <Stethoscope /> },
+  { id: 'scenarios', label: 'Сценарии', icon: <Workflow /> },
+  { id: 'downloads', label: 'Загрузки', icon: <ArrowDownToLine /> },
   { id: 'app', label: 'Система', icon: <Cpu /> }
 ]
-const SOURCE_NAME: Record<CoreSource, string> = { zapret: 'zapret', tgws: 'telegram', incy: 'incy', exitlag: 'exitlag', app: 'система' }
+const SOURCE_NAME = Object.fromEntries(SOURCES.map((s) => [s.id, s.label])) as Record<
+  LogGroup,
+  string
+>
 
 type Level = 'all' | 'problems' | 'error'
 const LEVELS: { id: Level; label: string }[] = [
   { id: 'all', label: 'Все' },
-  { id: 'problems', label: 'С проблемами' },
-  { id: 'error', label: 'Только ошибки' }
+  { id: 'problems', label: 'Проблемы' },
+  { id: 'error', label: 'Ошибки' }
 ]
-
-/** Сколько записей пришло за каждую из последних 30 минут (для мини-графика). */
-function perMinute(logs: ControllerLog[], now: number): { all: number[]; bad: number[] } {
-  const all = new Array(30).fill(0)
-  const bad = new Array(30).fill(0)
-  for (const l of logs) {
-    const k = 29 - Math.floor((now - l.time) / 60000)
-    if (k < 0 || k > 29) continue
-    all[k]++
-    if (l.type === 'error' || l.type === 'warn') bad[k]++
-  }
-  return { all, bad }
-}
 
 async function generateDiagnosticReport(): Promise<string> {
   const lines: string[] = []
+  const records = groupEvents(useLogsStore.getState().logs)
+  const problems = sessionProblems()
 
   lines.push('# 📋 Диагностический отчёт LAZEYKA')
   lines.push(`**Дата:** ${new Date().toLocaleString('ru-RU')}`)
@@ -71,14 +125,31 @@ async function generateDiagnosticReport(): Promise<string> {
   lines.push(`**User-Agent:** ${navigator.userAgent}`)
   lines.push('')
 
-  // Gather statuses
+  lines.push('## Последние проблемы текущего запуска')
+  if (!problems.length)
+    lines.push('С начала сеанса или очистки журнала ошибок и предупреждений не зарегистрировано.')
+  for (const r of problems)
+    lines.push(
+      '- ' +
+        formatLogTime(r.time) +
+        ' · ' +
+        SOURCE_NAME[groupOf(r)] +
+        ' · ' +
+        describeEvent(r) +
+        ' × ' +
+        r.count
+    )
+  lines.push('')
+
   try {
     const status = await zapretStatus()
     lines.push('## Zapret')
     lines.push(`- Состояние: ${status?.state ?? 'неизвестно'}`)
     if (status?.lastError) lines.push(`- Ошибка: ${status.lastError}`)
     lines.push('')
-  } catch { lines.push('## Zapret\n- Не удалось получить статус\n') }
+  } catch {
+    lines.push('## Zapret\n- Не удалось получить статус\n')
+  }
 
   try {
     const status = await tgwsStatus()
@@ -86,7 +157,9 @@ async function generateDiagnosticReport(): Promise<string> {
     lines.push(`- Состояние: ${status?.state ?? 'неизвестно'}`)
     if (status?.lastError) lines.push(`- Ошибка: ${status.lastError}`)
     lines.push('')
-  } catch { lines.push('## TgWsProxy\n- Не удалось получить статус\n') }
+  } catch {
+    lines.push('## TgWsProxy\n- Не удалось получить статус\n')
+  }
 
   try {
     const incyStatus = await incyGetStatus()
@@ -96,65 +169,77 @@ async function generateDiagnosticReport(): Promise<string> {
     lines.push(
       `- ExitLag в этой сессии: ${incyStatus?.exitLagActive ? `да (${(incyStatus.exitLagApps ?? []).join(', ')})` : 'нет'}`
     )
-    lines.push(`- Выбранный узел: ${incyStatus?.selectedNodeId ?? 'нет'}`)
-    lines.push(`- Активный узел: ${incyStatus?.activeNodeId ?? 'нет'}`)
+    lines.push(`- Выбранный узел: ${incyStatus?.selectedNodeId ? 'есть' : 'нет'}`)
+    lines.push(`- Активный узел: ${incyStatus?.activeNodeId ? 'есть' : 'нет'}`)
     if (incyStatus?.lastError) lines.push(`- Ошибка: ${incyStatus.lastError}`)
     lines.push('')
-  } catch { lines.push('## INCY\n- Не удалось получить статус\n') }
+  } catch {
+    lines.push('## INCY\n- Не удалось получить статус\n')
+  }
 
   try {
     const settings = await incyGetSettings()
     lines.push('## Настройки INCY')
     lines.push(`- Режим: ${settings?.routingMode ?? 'неизвестно'}`)
-    lines.push(`- Per-App: ${settings?.perAppProxy ? `вкл (${settings.perAppMode}, ${(settings.perAppProcesses ?? []).join(', ')})` : 'выкл'}`)
-    lines.push(`- DNS: ${settings?.vpnDns ?? 'неизвестно'}`)
+    lines.push(
+      `- Per-App: ${settings?.perAppProxy ? `вкл (${settings.perAppMode}, ${(settings.perAppProcesses ?? []).length})` : 'выкл'}`
+    )
+    lines.push(`- DNS: ${settings?.vpnDns ? 'настроен' : 'по умолчанию'}`)
     lines.push(`- Мультиплекс: ${settings?.multiplexing ? 'вкл' : 'выкл'}`)
     lines.push('')
-  } catch { lines.push('## Настройки INCY\n- Не удалось получить настройки\n') }
+  } catch {
+    lines.push('## Настройки INCY\n- Не удалось получить настройки\n')
+  }
 
   // Recent logs
-  const allLogs = useLogsStore.getState().logs
-  const lastLogs = allLogs.slice(-100)
-  lines.push('## Последние 100 записей логов')
+  lines.push('## События текущего запуска · ' + records.length + ' после объединения повторов')
   lines.push('```')
-  for (const log of lastLogs) {
+  for (const log of records) {
     const ts = formatLogTime(log.time)
-    lines.push(`${ts} [${log.type}] [${log.source}] ${log.payload}`)
+    lines.push(
+      `${ts} [${log.type}] [${log.source}] ${log.payload.slice(0, 2000)}` +
+        (log.count > 1 ? ' × ' + log.count : '')
+    )
   }
   lines.push('```')
 
-  return redact(lines.join('\n'))
+  return maskSessionReport(redact(lines.join('\n')))
 }
 
 const Logs: React.FC = () => {
   const clearLogs = useLogsStore((s) => s.clear)
-  const [logs, setLogs] = useState<ControllerLog[]>(() => useLogsStore.getState().logs)
   const [filter, setFilter] = useState('')
-  const [sourceFilter, setSourceFilter] = useState<CoreSource | 'all'>('all')
+  const [sourceFilter, setSourceFilter] = useState<LogGroup | 'all'>('all')
   const [level, setLevel] = useState<Level>('all')
   const [trace, setTrace] = useState(true)
-  const traceRef = useRef(trace)
-  const virtuosoRef = useRef<VirtuosoHandle>(null)
+  const logs = useVisibleLogs(trace)
+  const [mode, setMode] = useState<'events' | 'raw'>('events')
   const [generatingReport, setGeneratingReport] = useState(false)
-  const [now, setNow] = useState(() => Date.now())
+  const events = useMemo(() => groupEvents(logs), [logs])
 
   const filteredLogs = useMemo(() => {
     const fl = filter.toLowerCase()
-    return logs.filter((log) => {
-      if (sourceFilter !== 'all' && log.source !== sourceFilter) return false
-      if (level === 'error' && log.type !== 'error') return false
-      if (level === 'problems' && log.type !== 'error' && log.type !== 'warn') return false
-      if (!fl) return true
-      return log.payload.toLowerCase().includes(fl) || log.type.toLowerCase().includes(fl)
-    })
-  }, [logs, filter, sourceFilter, level])
+    const rows = mode === 'events' ? events : logs.map((l) => ({ ...l, first: l.time, count: 1 }))
+    return rows
+      .filter((log) => {
+        if (sourceFilter !== 'all' && groupOf(log) !== sourceFilter) return false
+        if (level === 'error' && log.type !== 'error') return false
+        if (level === 'problems' && log.type !== 'error' && log.type !== 'warn') return false
+        if (!fl) return true
+        return [log.payload, log.type, SOURCE_NAME[groupOf(log)], describeEvent(log)]
+          .join(' ')
+          .toLowerCase()
+          .includes(fl)
+      })
+      .reverse()
+  }, [logs, events, mode, filter, sourceFilter, level])
 
   // Счётчики по каналам: всего и ошибок (по всему журналу, без учёта поиска).
   const counts = useMemo(() => {
-    const c = {} as Record<CoreSource, { n: number; err: number; warn: number }>
+    const c = {} as Record<LogGroup, { n: number; err: number; warn: number }>
     for (const s of SOURCES) c[s.id] = { n: 0, err: 0, warn: 0 }
     for (const l of logs) {
-      const x = c[l.source]
+      const x = c[groupOf(l)]
       if (!x) continue
       x.n++
       if (l.type === 'error') x.err++
@@ -163,38 +248,8 @@ const Logs: React.FC = () => {
     return c
   }, [logs])
   const errors = SOURCES.reduce((n, s) => n + counts[s.id].err, 0)
-  const lastError = useMemo(() => [...logs].reverse().find((l) => l.type === 'error'), [logs])
-
-  // Мини-график активности: пересчитывается с новыми записями и раз в минуту, пока страница открыта.
-  useEffect(() => {
-    const t = setInterval(() => setNow(Date.now()), 60000)
-    return () => clearInterval(t)
-  }, [])
-  const activity = useMemo(() => perMinute(logs, now), [logs, now])
-
-  const toggleTrace = useCallback(() => {
-    setTrace((prev) => {
-      const next = !prev
-      traceRef.current = next
-      if (next) setLogs([...useLogsStore.getState().logs])
-      return next
-    })
-  }, [])
-
-  useEffect(() => {
-    if (!trace) return
-    virtuosoRef.current?.scrollToIndex({
-      index: filteredLogs.length - 1,
-      behavior: 'smooth',
-      align: 'end'
-    })
-  }, [filteredLogs, trace])
-
-  useEffect(() => {
-    return useLogsStore.subscribe((state) => {
-      if (traceRef.current) setLogs([...state.logs])
-    })
-  }, [])
+  const warnings = SOURCES.reduce((n, s) => n + counts[s.id].warn, 0)
+  const toggleTrace = (): void => setTrace((prev) => !prev)
 
   const handleGenerateReport = async (): Promise<void> => {
     setGeneratingReport(true)
@@ -204,8 +259,10 @@ const Logs: React.FC = () => {
       toast.success('Отчёт скопирован в буфер обмена', {
         description: 'Вставьте его в чат поддержки (Ctrl+V)'
       })
-    } catch (err: any) {
-      toast.error('Не удалось создать отчёт', { description: err?.message || String(err) })
+    } catch (err: unknown) {
+      toast.error('Не удалось создать отчёт', {
+        description: err instanceof Error ? err.message : String(err)
+      })
     } finally {
       setGeneratingReport(false)
     }
@@ -223,21 +280,14 @@ const Logs: React.FC = () => {
       a.click()
       URL.revokeObjectURL(url)
       toast.success('Отчёт сохранён в файл')
-    } catch (err: any) {
-      toast.error('Не удалось сохранить отчёт', { description: err?.message || String(err) })
+    } catch (err: unknown) {
+      toast.error('Не удалось сохранить отчёт', {
+        description: err instanceof Error ? err.message : String(err)
+      })
     } finally {
       setGeneratingReport(false)
     }
   }
-
-  const tone: LzTone = errors ? 'warn' : 'on'
-  const title = logs.length === 0 ? 'Журнал пуст' : errors ? `Ошибок в журнале: ${errors}` : 'Ошибок нет'
-  const text =
-    logs.length === 0
-      ? 'Здесь появятся сообщения Zapret, Telegram-прокси, INCY, ExitLag и самой программы. Хранятся последние 500 записей этого запуска.'
-      : errors && lastError
-        ? `Последняя — ${formatLogTime(lastError.time)}, ${SOURCE_NAME[lastError.source]}. Если что-то не работает, отправьте отчёт: в нём логи и состояние служб, ключи и ссылки скрыты.`
-        : 'Если что-то не работает, скопируйте отчёт для поддержки: в нём логи и состояние служб, ключи и ссылки скрыты.'
 
   return (
     <BasePage
@@ -251,7 +301,6 @@ const Logs: React.FC = () => {
           title="Очистить журнал этого запуска"
           onClick={() => {
             clearLogs()
-            setLogs([])
           }}
         >
           <Trash2 className="size-3.5" /> Очистить
@@ -259,92 +308,127 @@ const Logs: React.FC = () => {
       }
     >
       <div className="mx-auto flex h-full w-full max-w-[1080px] flex-col lz-page-gap lz-page-x pb-5">
-        <LzHero
-          data-tour="logs-hero"
-          tone={tone}
-          className="shrink-0"
-          visual={
-            <div className="flex size-[88px] shrink-0 flex-col items-center justify-center rounded-full border border-foreground/[0.08] bg-foreground/[0.03]">
-              <ScrollText className={cn('mb-0.5 size-4', errors ? 'text-st-warn-text' : 'text-primary')} />
-              <LiveNumber value={logs.length} className="text-[24px] font-extrabold text-[color:var(--text-title)]" />
-              <span className="text-[10px] text-muted-foreground">записей</span>
+        <LzPanel data-tour="logs-hero" className="shrink-0 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-lg font-bold tracking-tight">Журнал событий</h2>
+              <div className="mt-1 flex flex-wrap items-center gap-3 text-xs font-medium tabular-nums text-muted-foreground">
+                <span title="Последние 500 записей текущего запуска">Записей {logs.length}</span>
+                <span
+                  className={cn('inline-flex items-center gap-1', errors > 0 && 'text-st-err-text')}
+                >
+                  <CircleX className="size-3.5" />
+                  Ошибок {errors}
+                </span>
+                <span
+                  className={cn(
+                    'inline-flex items-center gap-1',
+                    warnings > 0 && 'text-st-warn-text'
+                  )}
+                >
+                  <CircleAlert className="size-3.5" />
+                  Предупреждений {warnings}
+                </span>
+              </div>
             </div>
-          }
-          title={title}
-          text={text}
-          actions={
-            <>
-              <Button size="lg" className="h-11 rounded-xl px-5 text-[14px]" disabled={generatingReport} onClick={() => void handleGenerateReport()} title="Логи и состояние служб в буфер обмена, для чата поддержки">
-                {generatingReport ? <Loader2 className="size-4 animate-spin" /> : <ClipboardCopy className="size-4" />}
+            <div className="flex gap-2">
+              <Button
+                size="sm"
+                disabled={generatingReport}
+                onClick={() => void handleGenerateReport()}
+              >
+                {generatingReport ? <Loader2 className="animate-spin" /> : <ClipboardCopy />}{' '}
                 Скопировать отчёт
               </Button>
-              <Button variant="outline" className="h-10 rounded-xl" disabled={generatingReport} onClick={() => void handleSaveReport()}>
-                <Download className="size-4" /> Сохранить в файл
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={generatingReport}
+                onClick={() => void handleSaveReport()}
+              >
+                <Download /> Сохранить в файл
               </Button>
-            </>
-          }
-          footer={
-            <div className="flex flex-wrap gap-2">
-              <StatChip
-                icon={<Activity />}
-                tone={errors ? 'warn' : logs.length ? 'on' : 'off'}
-                label="За 30 минут"
-                value={`${activity.all.reduce((a, b) => a + b, 0)} записей`}
-                title={`За последние 30 минут: ${activity.all.reduce((a, b) => a + b, 0)} записей, из них предупреждений и ошибок ${activity.bad.reduce((a, b) => a + b, 0)}`}
-                aside={
-                  <div className="h-8 w-[120px]">
-                    <Sparkline a={activity.all} b={activity.bad} colorB="var(--st-warn)" floor={4} className="h-full w-full" />
-                  </div>
-                }
-                className="min-w-[320px] flex-[2]"
-              />
-              {SOURCES.map((s) => {
-                const c = counts[s.id]
-                const on = sourceFilter === s.id
-                return (
-                  <StatChip
-                    key={s.id}
-                    icon={s.icon}
-                    tone={c.err ? 'error' : c.warn ? 'warn' : c.n ? 'on' : 'off'}
-                    label={s.label}
-                    value={String(c.n)}
-                    aside={
-                      c.err ? (
-                        <span className="rounded-md bg-st-err/15 px-1.5 py-px text-[10.5px] font-bold text-st-err-text tabular-nums" title={`Ошибок: ${c.err}`}>
-                          {c.err}
-                        </span>
-                      ) : undefined
-                    }
-                    title={on ? 'Показать все каналы' : `Показать только ${s.label}`}
-                    onClick={() => setSourceFilter(on ? 'all' : s.id)}
-                    className={cn('min-w-[104px] flex-1', on && 'border-primary/50 bg-primary/10')}
-                  />
-                )
-              })}
             </div>
-          }
-        />
+          </div>
+          <div className="mt-3 flex flex-wrap gap-1 border-t border-foreground/10 pt-3">
+            {[{ id: 'all', label: 'Все', icon: <ScrollText /> } as const, ...SOURCES].map((s) => {
+              const active = sourceFilter === s.id
+              const count = s.id === 'all' ? logs.length : counts[s.id].n
+              return (
+                <button
+                  key={s.id}
+                  type="button"
+                  aria-pressed={active}
+                  className={cn(
+                    'flex items-center justify-center gap-1.5 rounded-xl border px-2 py-1.5 text-xs font-semibold transition-colors [&_svg]:size-3.5',
+                    active
+                      ? 'border-primary/40 bg-primary/10 text-primary'
+                      : 'border-transparent text-muted-foreground hover:bg-foreground/5 hover:text-foreground'
+                  )}
+                  onClick={() => setSourceFilter(active ? 'all' : s.id)}
+                >
+                  {s.icon}
+                  {s.label}
+                  <span className="rounded-md bg-foreground/5 px-1.5 py-0.5 text-[11px] tabular-nums">
+                    {count}
+                  </span>
+                </button>
+              )
+            })}
+          </div>
+        </LzPanel>
 
         <div className="flex shrink-0 flex-wrap items-center gap-2">
           <div className="relative min-w-[200px] flex-1">
             <Search className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-muted-foreground" />
-            <Input className="h-9 rounded-xl pl-8 text-xs" value={filter} placeholder="Поиск по тексту или уровню" onChange={(e) => setFilter(e.target.value)} aria-label="Поиск по журналу" />
+            <Input
+              className="h-9 rounded-xl pl-8 text-xs"
+              value={filter}
+              placeholder="Поиск по тексту или уровню"
+              onChange={(e) => setFilter(e.target.value)}
+              aria-label="Поиск по журналу"
+            />
           </div>
-          <Segmented items={LEVELS} value={level} onChange={setLevel} aria-label="Уровень" size="sm" className="w-[340px]" />
-          {sourceFilter !== 'all' && (
-            <Button size="sm" variant="ghost" className="h-9 rounded-xl text-xs" onClick={() => setSourceFilter('all')} title="Показать все каналы">
-              <X className="size-3.5" /> {SOURCES.find((s) => s.id === sourceFilter)?.label}
-            </Button>
-          )}
+          <Segmented
+            items={LEVELS}
+            value={level}
+            onChange={setLevel}
+            aria-label="Уровень"
+            size="sm"
+            className="w-[300px]"
+          />
+          <Segmented
+            items={[
+              { id: 'events', label: 'События' },
+              { id: 'raw', label: 'Технический' }
+            ]}
+            value={mode}
+            onChange={setMode}
+            aria-label="Вид журнала"
+            size="sm"
+            className="w-[210px]"
+          />
           <Button
             size="sm"
             variant={trace ? 'default' : 'outline'}
             className="h-9 rounded-xl text-xs"
-            title="Прокручивать к новым записям"
+            title={
+              trace
+                ? 'Приостановить обновление экрана. Запись в файл продолжится и в трее.'
+                : 'Показать новые записи'
+            }
             aria-pressed={trace}
             onClick={toggleTrace}
           >
-            <ArrowDownToLine className="size-3.5" /> {trace ? 'За новыми' : 'Пауза'}
+            {trace ? (
+              <>
+                <Pause /> Пауза
+              </>
+            ) : (
+              <>
+                <Play /> Продолжить
+              </>
+            )}
           </Button>
         </div>
 
@@ -353,7 +437,11 @@ const Logs: React.FC = () => {
             <EmptyState
               icon={<ScrollText />}
               title={logs.length ? 'Под фильтр ничего не попало' : 'Записей пока нет'}
-              text={logs.length ? 'Сбросьте поиск, уровень или канал.' : 'Включите Zapret, VPN или Telegram-прокси — их сообщения появятся здесь.'}
+              text={
+                logs.length
+                  ? 'Сбросьте поиск, уровень или канал.'
+                  : 'Включите Zapret, VPN или Telegram-прокси — их сообщения появятся здесь.'
+              }
               action={
                 logs.length ? (
                   <Button
@@ -372,31 +460,113 @@ const Logs: React.FC = () => {
             />
           ) : (
             <Virtuoso
-              ref={virtuosoRef}
+              key={mode + sourceFilter + level}
               data={filteredLogs}
               className="custom-scrollbar"
-              initialTopMostItemIndex={filteredLogs.length - 1}
-              followOutput={trace}
-              itemContent={(_i, log) => (
-                <div
-                  className={cn(
-                    'flex items-baseline gap-2.5 rounded-lg px-3 py-1 font-mono leading-relaxed transition-colors hover:bg-foreground/[0.04]',
-                    log.type === 'error' && 'bg-st-err/[0.06]'
-                  )}
-                >
-                  <span className="shrink-0 text-[11px] text-muted-foreground/70 tabular-nums">{formatLogTime(log.time)}</span>
-                  <span className={cn('w-[68px] shrink-0 truncate text-[11px] font-semibold', sourceColor[log.source])}>{SOURCE_NAME[log.source]}</span>
-                  <span
-                    className={cn(
-                      'w-[44px] shrink-0 text-[11px] font-bold',
-                      log.type === 'error' ? 'text-st-err-text' : log.type === 'warn' ? 'text-st-warn-text' : 'text-muted-foreground/70'
-                    )}
-                  >
-                    {log.type}
-                  </span>
-                  <span className="break-all whitespace-pre-wrap text-foreground/90">{log.payload}</span>
-                </div>
-              )}
+              computeItemKey={(i, log) =>
+                log.first + '-' + log.source + '-' + (filteredLogs.length - i)
+              }
+              itemContent={(_i, log) => {
+                const bad = log.type === 'error'
+                const warn = log.type === 'warn'
+                const time = formatLogTime(log.time)
+                const group = groupOf(log)
+                const tone = bad
+                  ? 'text-st-err-text'
+                  : warn
+                    ? 'text-st-warn-text'
+                    : 'text-muted-foreground'
+                if (mode === 'raw')
+                  return (
+                    <div className="px-2 pt-1.5 last:pb-2">
+                      <div className="flex items-start gap-3 rounded-xl border border-border/50 bg-background/25 px-3 py-2.5 transition-colors hover:border-primary/30">
+                        <div className="w-24 shrink-0 text-[11px]">
+                          <time className="font-mono tabular-nums text-muted-foreground">
+                            {time}
+                          </time>
+                          <div
+                            className={cn(
+                              'mt-1 flex items-center gap-1.5 font-semibold [&_svg]:size-3.5',
+                              sourceColor[group]
+                            )}
+                          >
+                            {SOURCES.find((s) => s.id === group)?.icon}
+                            {SOURCE_NAME[group]}
+                          </div>
+                        </div>
+                        <code className="flex-1 border-l border-border/70 pl-3 font-mono text-[12px] leading-relaxed whitespace-pre-wrap wrap-anywhere select-text">
+                          {log.payload}
+                        </code>
+                        <span
+                          className={cn(
+                            'rounded-md bg-foreground/5 px-2 py-1 font-mono text-[10px] font-semibold uppercase',
+                            tone
+                          )}
+                        >
+                          {log.type}
+                        </span>
+                      </div>
+                    </div>
+                  )
+                return (
+                  <div className="px-2 pt-2 last:pb-2">
+                    <details className="group overflow-hidden rounded-2xl border border-border/60 bg-background/20 transition-colors hover:border-primary/30 open:border-primary/30 open:bg-primary/[0.035]">
+                      <summary className="flex cursor-pointer list-none items-center gap-3 px-3 py-3 hover:bg-foreground/[0.025] group-open:hover:bg-transparent focus-visible:ring-inset focus-visible:ring-2 focus-visible:ring-primary">
+                        <span
+                          className={cn(
+                            'grid size-8 shrink-0 place-items-center rounded-xl bg-foreground/5 [&_svg]:size-4',
+                            sourceColor[groupOf(log)]
+                          )}
+                        >
+                          {SOURCES.find((s) => s.id === groupOf(log))?.icon}
+                        </span>
+                        <span className="min-w-0 flex-1">
+                          <span className="flex items-center gap-2 text-[11px] font-semibold">
+                            <span className={sourceColor[groupOf(log)]}>
+                              {SOURCE_NAME[groupOf(log)]}
+                            </span>
+                            <span
+                              className={
+                                bad
+                                  ? 'text-st-err-text'
+                                  : warn
+                                    ? 'text-st-warn-text'
+                                    : 'text-muted-foreground'
+                              }
+                            >
+                              {bad
+                                ? 'Ошибка'
+                                : warn
+                                  ? 'Предупреждение'
+                                  : log.type === 'debug'
+                                    ? 'Отладка'
+                                    : 'Информация'}
+                            </span>
+                            {log.count > 1 && (
+                              <span className="rounded-md bg-foreground/10 px-1.5 tabular-nums">
+                                × {log.count}
+                              </span>
+                            )}
+                          </span>
+                          <span className="mt-0.5 block text-[13px] leading-snug font-medium wrap-anywhere">
+                            {describeEvent(log)}
+                          </span>
+                        </span>
+                        <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
+                          {log.count > 1 &&
+                            formatLogTime(log.first) !== time &&
+                            formatLogTime(log.first) + ' – '}
+                          {time}
+                        </span>
+                        <ChevronDown className="size-4 text-muted-foreground group-open:rotate-180" />
+                      </summary>
+                      <pre className="mx-3 mb-3 mt-1 rounded-xl border border-border/50 bg-background/50 p-3 font-mono text-xs leading-relaxed wrap-anywhere whitespace-pre-wrap select-text">
+                        {log.payload}
+                      </pre>
+                    </details>
+                  </div>
+                )
+              }}
             />
           )}
         </LzPanel>

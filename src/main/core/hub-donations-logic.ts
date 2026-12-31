@@ -4,14 +4,26 @@
  * ссылки — только https. Файл можно проверить node-скриптом отдельно от программы.
  */
 
+export interface LevelLook {
+  badge?: DonBadge
+  effect?: 'gradient' | 'shine' | 'pulse'
+  tint?: string
+  frame?: NonNullable<NickEffects['decor']>['frame']
+}
+
 export interface DonLevel {
+  look?: LevelLook
+  halo?: 'off'|'soft'|'bright'
   from: number
   name: string
   /** Ключ набора (gray, violet, gold…) или #rrggbb. */
   color: string
 }
 
+export type PublicLook = {scene:string|null; insignia:string[]}
 export interface DonWallItem {
+  look?: PublicLook
+  personal?: DonStyle
   nick: string
   total: number
   /** Номер уровня; −1 — меньше самого низкого порога. */
@@ -19,6 +31,7 @@ export interface DonWallItem {
 }
 
 export interface DonRecentItem {
+  personal?: DonStyle
   nick: string
   amount: number
   at: number
@@ -38,11 +51,29 @@ export interface DonMethod {
 }
 
 /** Значок у ника на «стене» (Б11). */
-export type DonBadge = 'crown' | 'star' | 'fire' | 'diamond' | 'heart' | 'bolt'
-export const DON_BADGES: readonly DonBadge[] = ['crown', 'star', 'fire', 'diamond', 'heart', 'bolt']
+export type DonBadge = 'crown' | 'star' | 'fire' | 'diamond' | 'heart' | 'bolt' | 'moon' | 'planet' | 'rocket' | 'spark' | 'game' | 'trophy' | 'shield' | 'music' | 'cat' | 'paw' | 'flower' | 'snow'
+export const DON_BADGES: readonly DonBadge[] = ['crown', 'star', 'fire', 'diamond', 'heart', 'bolt', 'moon', 'planet', 'rocket', 'spark', 'game', 'trophy', 'shield', 'music', 'cat', 'paw', 'flower', 'snow']
 
 /** Личный стиль ника поверх цвета уровня (Б11). */
-export interface DonStyle {
+export interface NickEffects {
+  font?: 'serif' | 'mono' | 'rounded' | 'heavy' | 'hand' | 'book' | 'narrow' | 'pixel' | 'poster'
+  effect?: 'gradient' | 'shine' | 'rainbow' | 'aurora' | 'pulse' | 'letters'
+  decor?: {
+    pace?: 'fast' | 'slow'
+    direction?: 'back' | 'down' | 'diagonal'
+    frame?: 'double' | 'dashed' | 'square' | 'plain' | 'glass'
+    halo?: 'soft' | 'bright'
+    spacing?: 'wide' | 'tight'
+    weight?: 'normal' | 'bold'
+    underline?: 'line' | 'dotted'
+    slant?: 'italic'
+    middle?: string
+    letters?: string[]
+  }
+  tint?: string
+}
+
+export interface DonStyle extends NickEffects {
   color?: string
   emoji?: string
   badge?: DonBadge
@@ -50,6 +81,7 @@ export interface DonStyle {
 }
 
 export interface DonCampaignPublic {
+  stages?: {goal:number; cur:string; changed:number}[]
   id: number
   title: string
   goal: number
@@ -73,6 +105,9 @@ export interface DonCampaignPublic {
 }
 
 export interface DonationsPublic {
+  preview?:NonNullable<ReturnType<typeof parseWallPage>>
+  allTimeWall?:boolean
+  cardMinimum?:number
   levels: DonLevel[]
   campaigns: DonCampaignPublic[]
   /** Стили ников: ключ — ник в нижнем регистре. Старый Hub не присылает — пусто. */
@@ -101,6 +136,15 @@ export interface DonCampaignAdmin {
 }
 
 export interface DonItemAdmin {
+  person?: number
+  wallOwner?: number
+  owner?: string
+  original?: string
+  thanks?: string
+  award?:string
+  bonusUsed?:boolean
+  card?: boolean
+  gift?: 'none' | 'sent' | 'used'
   id: number
   camp: number
   nick: string
@@ -114,6 +158,7 @@ export type DonClaimStatus = 'wait' | 'ok' | 'no'
 
 /** Заявка «Я отправил пожертвование» глазами автора (Б8). */
 export interface DonClaimAdmin {
+  don?: number
   id: number
   camp: number
   nick: string
@@ -126,7 +171,8 @@ export interface DonClaimAdmin {
   install: string
 }
 
-export interface DonStyleAdmin {
+export interface DonStyleAdmin extends NickEffects {
+  person?: number
   nick: string
   color: string | null
   emoji: string | null
@@ -135,6 +181,13 @@ export interface DonStyleAdmin {
 }
 
 export interface DonationsAdmin {
+  granted?:Record<string,string[]>
+  ranks?:Record<string,number>
+  cardMinimum?: number
+  editions?: Edition[]
+  accessControl?: boolean
+  levelLooks?: boolean
+  rewards?: boolean
   levels: DonLevel[]
   campaigns: DonCampaignAdmin[]
   donations: DonItemAdmin[]
@@ -172,24 +225,17 @@ export function safeLink(v: unknown): string {
 
 export const isColor = (c: string): boolean => /^[a-z]{3,10}$/.test(c) || /^#[0-9a-f]{6}$/.test(c)
 
-/**
- * Эмодзи (как cleanEmoji в Hub): 1–8 символов, без латинских букв и цифр, пробелов и управляющих символов.
- * null — не подходит.
- */
 export function cleanEmoji(v: unknown): string | null {
   if (typeof v !== 'string') return null
   const t = v.trim()
-  const n = Array.from(t).length
-  if (n < 1 || n > 8) return null
-  if (/[A-Za-z0-9\s]/.test(t) || CTRL_TEST.test(t)) return null
-  return t
+  return t.length <= 32 && /^(?:[0-9#*]\uFE0F?\u20E3|\p{Regional_Indicator}{2}|\u{1F3F4}[\u{E0061}-\u{E007A}]{2,6}\u{E007F}|\p{Extended_Pictographic}\uFE0F?\p{Emoji_Modifier}?(?:\u200D\p{Extended_Pictographic}\uFE0F?\p{Emoji_Modifier}?)*)$/u.test(t) ? t : null
 }
-const CTRL_TEST = new RegExp(CTRL_RE.source)
+
 
 /** Значок способа по ссылке: как угадывает Hub. */
 export function guessMethodIcon(url: string): DonMethodIcon {
   let host = ''
-  let p = ''
+  let p: string
   try {
     const u = new URL(url)
     host = u.hostname.toLowerCase().replace(/^www\./, '')
@@ -265,7 +311,25 @@ export function parseStyle(x: unknown): DonStyle | null {
   const emoji = cleanEmoji(x.emoji)
   if (emoji) st.emoji = emoji
   if (isBadge(x.badge)) st.badge = x.badge
+  if (x.font === 'serif' || x.font === 'mono' || x.font === 'rounded' || x.font === 'heavy' || x.font === 'hand' || x.font === 'book' || x.font === 'narrow' || x.font === 'pixel' || x.font === 'poster') st.font = x.font
+  if (x.effect === 'gradient' || x.effect === 'shine' || x.effect === 'rainbow' || x.effect === 'letters' || x.effect === 'aurora' || x.effect === 'pulse') st.effect = x.effect
+  if (st.effect && typeof x.tint === 'string' && /^#[0-9a-f]{6}$/i.test(x.tint)) st.tint = x.tint
   if (x.glow === true || x.glow === 1) st.glow = true
+  if (isObj(x.decor)) {
+    const d = x.decor
+    const decor: NonNullable<NickEffects['decor']> = {}
+    if (d.pace === 'fast' || d.pace === 'slow') decor.pace = d.pace
+    if (d.direction === 'back' || d.direction === 'down' || d.direction === 'diagonal') decor.direction = d.direction
+    if (d.frame === 'double' || d.frame === 'dashed' || d.frame === 'square' || d.frame === 'plain' || d.frame === 'glass') decor.frame = d.frame
+    if (d.halo === 'soft' || d.halo === 'bright') decor.halo = d.halo
+    if (d.spacing === 'wide' || d.spacing === 'tight') decor.spacing = d.spacing
+    if (d.weight === 'normal' || d.weight === 'bold') decor.weight = d.weight
+    if (d.underline === 'line' || d.underline === 'dotted') decor.underline = d.underline
+    if (d.slant === 'italic') decor.slant = d.slant
+    if (typeof d.middle === 'string' && /^#[0-9a-f]{6}$/i.test(d.middle)) decor.middle = d.middle
+    if (Array.isArray(d.letters)) decor.letters = d.letters.slice(0, 32).map(v => typeof v === 'string' && /^#[0-9a-f]{6}$/i.test(v) ? v : '')
+    if (Object.keys(decor).length) st.decor = decor
+  }
   return Object.keys(st).length ? st : null
 }
 
@@ -284,6 +348,19 @@ export function parseStyles(v: unknown): Record<string, DonStyle> {
   return out
 }
 
+export function parseLevelLook(value: unknown): LevelLook | undefined {
+  if (!isObj(value)) return
+  const look: LevelLook = {}
+  if (isBadge(value.badge)) look.badge = value.badge
+  const frame = value.frame
+  if (frame === 'square' || frame === 'glass' || frame === 'double' || frame === 'dashed' || frame === 'plain') look.frame = frame
+  if (value.effect === 'gradient' || value.effect === 'shine' || value.effect === 'pulse') {
+    look.effect = value.effect
+    if (typeof value.tint === 'string' && /^#[0-9a-f]{6}$/i.test(value.tint)) look.tint = value.tint
+  }
+  return Object.keys(look).length ? look : undefined
+}
+
 export function parseLevels(v: unknown): DonLevel[] {
   const out: DonLevel[] = []
   for (const x of arr(v, 8)) {
@@ -291,7 +368,8 @@ export function parseLevels(v: unknown): DonLevel[] {
     const color = str(x.color, 10).toLowerCase()
     const from = num(x.from, -1)
     if (from <= 0 || !isColor(color)) continue
-    out.push({ from, name: str(x.name, 24), color })
+    const look = parseLevelLook(x.look)
+    out.push({ from, name: str(x.name, 24), color, ...(look ? {look} : {}), ...((x.halo === 'off'||x.halo === 'soft'||x.halo === 'bright') ? {halo:x.halo} : {}) })
   }
   return out.sort((a, b) => a.from - b.from)
 }
@@ -299,6 +377,62 @@ export function parseLevels(v: unknown): DonLevel[] {
 const level = (v: unknown, n: number): number => {
   const i = num(v, -1)
   return Number.isInteger(i) && i >= 0 && i < n ? i : -1
+}
+
+// The raw installation ID never crosses IPC. A wall nickname alone cannot identify a donor.
+export const editionArts = ['comet','summit','beacon','orbit'] as const
+export type EditionArt = typeof editionArts[number]
+export interface EditionDraft {
+  camp:number
+  version:string
+  title:string
+  result:string
+  art:EditionArt
+  size:number
+}
+export type Edition = EditionDraft & { id:number; at:number }
+export type PersonalEdition = Edition & { position:number }
+export function parseEditionDraft(v: unknown):EditionDraft|null {
+  if(!isObj(v)) return null
+  const camp=num(v.camp), size=num(v.size)
+  const title=str(v.title,40).trim(), result=str(v.result,120).trim(), version=str(v.version,18)
+  if(!Number.isSafeInteger(camp)||camp<=0||!Number.isInteger(size)||size<1||size>2000 ||
+    !title||title!==v.title||!result||result!==v.result||version!==v.version||
+    !/^(?:0|[1-9]\d{0,4})(?:\.(?:0|[1-9]\d{0,4})){2}$/.test(version) ||
+    !editionArts.includes(v.art as EditionArt))return null
+  return {camp,size,title,result,version,art:v.art as EditionArt}
+}
+function parseEditions(input:unknown): PersonalEdition[] {
+  return arr(input,30).filter(isObj).flatMap(o=>{
+    const draft=parseEditionDraft(o), id=num(o.id), at=num(o.at), position=num(o.position)
+    if(!draft||!Number.isSafeInteger(id)||id<1||at<=0||!Number.isInteger(position)||position<0||position>draft.size)return []
+    return [{...draft,id,at,position}]
+  })
+}
+export function parseSupporter(x: unknown, install: string) {
+  if (!isObj(x) || !/^[a-f0-9]{32}$/.test(install) || x.owner !== install) return null
+  const levels = parseLevels(x.levels)
+  const names = arr(x.names,24).filter(isObj).map(n => ({
+    id:num(n.id), nick:str(n.nick,32).trim(), style:parseStyle(n.style) ?? undefined
+  })).filter(n=>Number.isSafeInteger(n.id) && n.id>0 && n.nick)
+  const unlocked = x.unlocked===true && names.length>0
+  const stamps = arr(x.stamps,30).filter(isObj).map(s=>({id:num(s.id), title:str(s.title,60),at:num(s.at)})).filter(s=>s.id!==0 && s.id!==-1 && s.title)
+  const messages = arr(x.messages,10).filter(isObj).map(m=>({id:num(m.id),text:str(m.text,500),at:num(m.at)})).filter(m=>m.id>0 && m.text)
+  const campaigns = unlocked ? arr(x.campaigns,3).filter(isObj).map(c=>({
+    id:num(c.id),title:str(c.title,80).trim(),goal:num(c.goal),raised:num(c.raised)
+  })).filter(c=>Number.isSafeInteger(c.id) && c.id>0 && c.title && c.goal>0 && c.raised>=0) : []
+  const p=isObj(x.signature)?x.signature:null
+  const signature=p && Number.isSafeInteger(p.ref) && (p.ref===0 || num(p.ref)>2_000_000_000_000) ?
+    {nick:str(p.nick,32).trim(),ref:num(p.ref),unlimited:p.unlimited===true,style:parseStyle(p.style)??undefined}:undefined
+  return {signature,editions:parseEditions(x.editions).filter(e=>e.position>0),outsideCompetition:x.outsideCompetition===true && x.manual===true && x.rank===0,manual:x.manual===true,privateOnly:x.privateOnly===true, campaigns,serial:num(x.serial),rank:num(x.rank),payments:num(x.payments),awards:arr(x.awards,150).filter((k):k is string=>typeof k==='string' && k.length<32), names:unlocked ? names : [],stamps,messages,unlocked,
+    total:num(x.total),minimum:num(x.minimum),unlimited:x.unlimited===true,bonusId:num(x.bonusId),since:num(x.since),level:level(x.level,levels.length),levels}
+}
+
+export function parseCampaignWall(raw:unknown,nLevels:number):DonWallItem[]{
+  return arr(raw, 60)
+      .filter(isObj)
+      .map((w) => ({ ...parseLook(w.look), personal: parseStyle(w.personal) ?? undefined, nick: str(w.nick, 32), total: num(w.total), level: level(w.level, nLevels) }))
+      .filter((w) => w.nick && w.total > 0)
 }
 
 function parseCampaignPublic(x: unknown, nLevels: number): DonCampaignPublic | null {
@@ -322,19 +456,19 @@ function parseCampaignPublic(x: unknown, nLevels: number): DonCampaignPublic | n
     })(),
     starts: optTime(x.starts),
     ends: optTime(x.ends),
+    stages: arr(x.stages,12).filter(isObj).map(s=>({
+      goal:num(s.goal),cur:str(s.cur,4),changed:num(s.changed)
+    })).filter(s=>s.goal>0 && s.cur && s.changed>0 && s.changed<=8640000000000000),
     raised: Math.max(0, num(x.raised)),
     pct: Math.max(0, num(x.pct)),
     count: Math.max(0, num(x.count)),
     donors: Math.max(0, num(x.donors)),
     byLevel: arr(x.byLevel, nLevels).map((v) => Math.max(0, num(v))),
     below: Math.max(0, num(x.below)),
-    wall: arr(x.wall, 60)
-      .filter(isObj)
-      .map((w) => ({ nick: str(w.nick, 32), total: num(w.total), level: level(w.level, nLevels) }))
-      .filter((w) => w.nick && w.total > 0),
+    wall: parseCampaignWall(x.wall,nLevels),
     recent: arr(x.recent, 8)
       .filter(isObj)
-      .map((r) => ({ nick: str(r.nick, 32), amount: num(r.amount), at: num(r.at), level: level(r.level, nLevels) }))
+      .map((r) => ({ personal: parseStyle(r.personal) ?? undefined, nick: str(r.nick, 32), amount: num(r.amount), at: num(r.at), level: level(r.level, nLevels) }))
       .filter((r) => r.nick && r.amount > 0)
   }
 }
@@ -346,7 +480,8 @@ export function parseDonationsPublic(v: unknown): DonationsPublic | null {
   const campaigns = arr(v.campaigns, 3)
     .map((c) => parseCampaignPublic(c, levels.length))
     .filter((c): c is DonCampaignPublic => Boolean(c))
-  return { levels, campaigns, styles: parseStyles(v.styles), at: num(v.at) }
+  const preview=parseWallPage(v.preview)
+  return { ...(preview?{preview}:{}), ...(v.allTimeWall===true ? {allTimeWall:true} : {}), ...(num(v.cardMinimum)>0 ? {cardMinimum:num(v.cardMinimum)} : {}), levels, campaigns, styles: parseStyles(v.styles), at: num(v.at) }
 }
 
 /** Ответ /admin/donations* → данные для «Админки». */
@@ -381,7 +516,9 @@ export function parseDonationsAdmin(v: unknown): DonationsAdmin {
     }))
   const donations = arr(o.donations, 5000)
     .filter(isObj)
-    .map((d) => ({ id: num(d.id), camp: num(d.camp), nick: str(d.nick, 32), amount: num(d.amount), at: num(d.at), note: str(d.note, 200), level: level(d.level, n) }))
+    .map((d) => ({ id: num(d.id), camp: num(d.camp), nick: str(d.nick, 32), amount: num(d.amount), at: num(d.at), note: str(d.note, 200), level: level(d.level, n),
+      ...(o.rewards === true ? { award:str(d.award,40),bonusUsed:d.bonusUsed===true,card:d.card === true, person:num(d.person), wallOwner:num(d.wallOwner), original: str(d.original, 32), owner: str(d.owner, 6), thanks: str(d.thanks, 500),
+        gift: (d.gift === 'sent' || d.gift === 'used' ? d.gift : 'none') as DonItemAdmin['gift'] } : {}) }))
   const palette: Record<string, string> = {}
   if (isObj(o.palette)) for (const [k, c] of Object.entries(o.palette)) if (/^[a-z]{3,10}$/.test(k) && typeof c === 'string' && /^#[0-9a-f]{6}$/i.test(c)) palette[k] = c.toLowerCase()
   const claims = arr(o.claims, 200)
@@ -395,26 +532,34 @@ export function parseDonationsAdmin(v: unknown): DonationsAdmin {
       note: str(c.note, 200),
       at: num(c.at),
       status: (c.status === 'ok' || c.status === 'no' ? c.status : 'wait') as DonClaimStatus,
+      ...(num(c.don) > 0 ? { don: num(c.don) } : {}),
       install: str(c.install, 32).replace(/[^0-9a-f]/gi, '').slice(0, 6)
     }))
     .filter((c) => c.id > 0)
-  const styles = arr(o.styles, 60)
+  const styles = arr(o.styles, 60_050)
     .filter(isObj)
     .map((x) => {
       const st = parseStyle(x)
-      return { nick: str(x.nick, 32).trim(), color: st?.color ?? null, emoji: st?.emoji ?? null, badge: st?.badge ?? null, glow: st?.glow === true }
+      return { ...st, person:num(x.person), nick: str(x.nick, 32).trim(), color: st?.color ?? null, emoji: st?.emoji ?? null, badge: st?.badge ?? null, glow: st?.glow === true }
     })
     .filter((x) => x.nick)
   return {
     levels,
     campaigns,
     donations,
+    granted:isObj(o.granted) ? Object.fromEntries(Object.entries(o.granted).filter(([id])=>/^\d+$/.test(id)).map(([id,v])=>[id,arr(v,150).filter((k):k is string=>typeof k==='string')])) : {},
+    ranks:isObj(o.ranks)?Object.fromEntries(Object.entries(o.ranks).map(([id,v])=>[id,num(v)])):{},
     maxActive: num(o.maxActive, 3),
     defaultLink: safeLink(o.defaultLink),
     palette,
     claims,
     styles,
     hasClaims: Array.isArray(o.claims),
+    ...(Array.isArray(o.editions) ? {editions:parseEditions(o.editions)} : {}),
+    ...(o.accessControl === true ? { accessControl: true } : {}),
+    ...(o.levelLooks === true ? { levelLooks: true } : {}),
+    ...(o.rewards === true ? { rewards: true } : {}),
+    ...(num(o.cardMinimum)>0 ? {cardMinimum:num(o.cardMinimum)} : {}),
     hasStyles: Array.isArray(o.styles)
   }
 }
@@ -522,4 +667,32 @@ export function claimErrorText(error: string): string {
     default:
       return 'Не удалось отправить заявку. Попробуйте позже.'
   }
+}
+
+// Only the approved public fields may cross from the all-time wall into the renderer.
+function parseLook(v:unknown) {
+  if(!isObj(v)||!Array.isArray(v.insignia))return {}
+  const scene=typeof v.scene==='string' && /^patch:[a-z]{1,20}$/.test(v.scene)?v.scene:null
+  const insignia=v.insignia.slice(0,3).filter((k): k is string=>typeof k==='string'&&/^[a-z0-9:-]{1,48}$/.test(k))
+  return scene||insignia.length ? {look:{scene,insignia}} : {}
+}
+
+export function parseWallPage(data:unknown) {
+  if(!isObj(data)||data.ok!==true||!Array.isArray(data.items))return null
+  return {more:data.more===true,items:arr(data.items,24).filter(isObj).flatMap(row=>{
+    const nick=str(row.nick,32).trim()
+    if(!nick)return []
+    return [{nick,...parseLook(row.look),...(row.team===true?{team:true}:{}),style:parseStyle(row.style)??undefined,
+      ...(num(row.total,-1)>=0?{total:num(row.total)}:{}),
+      ...(Number.isSafeInteger(row.count)&&num(row.count)>0?{count:num(row.count)}:{})}]
+  })}
+}
+
+export function parseWallSettings(data:unknown,install:string){
+  if(!isObj(data)||data.ok!==true||data.owner!==install||!/^[a-f0-9]{32}$/.test(install))return null
+  const choices=arr(data.choices,24).filter(isObj).map(c=>({id:num(c.id),nick:str(c.nick,32).trim()}))
+    .filter(c=>Number.isSafeInteger(c.id)&&(c.id>0||c.id===-1)&&c.nick)
+  if(!choices.length)return null
+  return {choices,canDecorate:data.canDecorate===true,decorated:data.decorated===true,total:num(data.total),count:num(data.count),enabled:data.enabled===true,
+    amounts:data.enabled===true&&data.amounts===true,rounds:data.enabled===true&&data.rounds===true}
 }

@@ -110,7 +110,7 @@ function bundleDir(): string | null {
 /** Файлы bin/ сборки (для выбора подделок в конструкторе). */
 export function listBinFiles(): { tls: string[]; quic: string[]; all: string[] } {
   const dir = path.join(zapretBundleDir(), 'bin')
-  let names: string[] = []
+  let names: string[]
   try {
     names = readdirSync(dir).filter((f) => /\.bin$/i.test(f) && /^[A-Za-z0-9_.-]+$/.test(f))
   } catch {

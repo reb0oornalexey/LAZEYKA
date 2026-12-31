@@ -3,6 +3,8 @@ export type BufferbloatGrade = 'A+' | 'A' | 'B' | 'C' | 'D' | 'F'
 
 export interface BufferbloatResult {
   grade: BufferbloatGrade | null
+  at: number
+  idleSamples: number
   server: string
   viaVpn: boolean
   idleMs: number | null
@@ -11,6 +13,8 @@ export interface BufferbloatResult {
 }
 
 export interface BufferbloatDirection {
+  samples: number
+  issue: 'traffic' | 'short' | 'latency' | null
   latencyMs: number | null
   addedMs: number | null
   mbps: number | null

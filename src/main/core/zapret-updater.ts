@@ -146,7 +146,7 @@ export async function checkZapretUpdate(force = false): Promise<ZapretUpdateInfo
     release = await fetchLatestGithubRelease(REPO)
   } catch (e) {
     // Network/rate-limit failures are non-fatal — UI just stays quiet.
-    throw new Error(`Не удалось проверить обновления: ${e instanceof Error ? e.message : String(e)}`)
+    throw new Error(`Не удалось проверить обновления: ${e instanceof Error ? e.message : String(e)}`, { cause: e })
   }
 
   const latestRaw = release.tag_name ?? release.name ?? ''
@@ -306,14 +306,14 @@ export async function installZapretUpdate(
       appLog('warn', `zapret-updater: ${version}: ${detail} — пробую загрузку через GitHub API`)
       try {
         response = await retryZapretZip(assetUrl, assetId, digest)
-        if (!response.ok) throw new Error(`HTTP ${response.status}`)
+        if (!response.ok) throw new Error(`HTTP ${response.status}`, { cause: error })
       } catch (retryError) {
-        throw new Error(`${detail}. GitHub API: ${retryError instanceof Error ? retryError.message : String(retryError)}`)
+        throw new Error(`${detail}. GitHub API: ${retryError instanceof Error ? retryError.message : String(retryError)}`, { cause: retryError })
       }
     }
     buf = Buffer.from(await response.arrayBuffer())
   } catch (e) {
-    throw new Error(`Не удалось скачать архив: ${e instanceof Error ? e.message : String(e)}`)
+    throw new Error(`Не удалось скачать архив: ${e instanceof Error ? e.message : String(e)}`, { cause: e })
   }
   const result = await installZapretBundle(new Uint8Array(buf), version)
 

@@ -100,22 +100,29 @@ function run(file: string, args: string[], timeout = 8000): Promise<string> {
   })
 }
 
-/** Запущенные приложения, сгруппированные по бандлам. */
-export async function collectRunningMacApps(): Promise<MacAppEntry[]> {
-  const out = await run('/bin/ps', ['-axo', 'comm='])
-  if (!out) return []
-  return groupProcessPaths(out.split('\n'))
+// Keep exact helper paths for scenarios. The picker may group them by bundle,
+// but using the grouped names for matching would lose a manually entered path.
+export async function userMacProcessPaths(): Promise<string[]> {
+  const uid = process.getuid?.()
+  if (uid === undefined) return []
+  const out = await run('/bin/ps', ['-xww', '-U', String(uid), '-o', 'ruid=', '-o', 'comm='])
+  const paths = new Set<string>()
+  for (const line of out.split('\n')) {
+    const row = /^\s*(\d+)\s+(\/.+)$/.exec(line)
+    if (row && Number(row[1]) === uid) paths.add(row[2])
+  }
+  return [...paths]
 }
 
-/** Имена запущенных процессов (последний компонент пути, нижний регистр) — `ps -axo comm=`. */
+/** Запущенные приложения, сгруппированные по бандлам. */
+export async function collectRunningMacApps(): Promise<MacAppEntry[]> {
+  return groupProcessPaths(await userMacProcessPaths())
+}
+
+/** Только процессы текущего пользователя, как в сценариях приложений. */
 export async function listRunningProcessNames(): Promise<string[]> {
-  const out = await run('/bin/ps', ['-axo', 'comm='])
-  const names = new Set<string>()
-  for (const line of out.split('\n')) {
-    const base = path.posix.basename(line.trim())
-    if (base) names.add(base.toLowerCase())
-  }
-  return [...names]
+  const paths = await userMacProcessPaths()
+  return [...new Set(paths.map((file) => path.posix.basename(file).toLowerCase()))]
 }
 
 function filesIn(dir: string): string[] {

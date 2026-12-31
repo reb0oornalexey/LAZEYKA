@@ -21,6 +21,8 @@ export function siteSummary(busy: boolean, r: SiteCheckResult | null, error: str
   if (r.pageError) return { tone: 'error', short: `${r.host}: не открылся` }
   if (r.pageTimedOut) return { tone: 'warn', short: `${r.host}: таймаут загрузки` }
   if ((r.pageStatusCode ?? 0) >= 400) return { tone: 'error', short: `${r.host}: HTTP ${r.pageStatusCode}` }
+  if(r.pageLoadMs==null)return {tone:'warn',short:r.host+' · загрузка не подтверждена'}
+  if(r.pageHosts.some(h=>h.failed||h.hanging))return {tone:'warn',short:r.host+' · часть запросов не завершилась успешно'}
   const tones = r.probes.map((p) => verdictLabel(p).tone)
   const bad = tones.filter((t) => t === 'bad').length
   const warn = tones.filter((t) => t === 'warn').length

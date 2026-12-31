@@ -98,6 +98,7 @@ const NEXT: NextStep[] = [
 export const SupportReportCard: React.FC<{ className?: string }> = ({ className }) => {
   const [kind, setKind] = useState<ReportKind | null>(null)
   const [text, setText] = useState('')
+  const [lines, setLines] = useState(1000)
   const [attach, setAttach] = useState(true)
   const [building, setBuilding] = useState(false)
   const [report, setReport] = useState<BuiltReport | null>(null)
@@ -132,7 +133,7 @@ export const SupportReportCard: React.FC<{ className?: string }> = ({ className 
     setError(null)
     setOfferSave(false)
     try {
-      setReport(await hubBuildReport(attach))
+      setReport(await hubBuildReport(attach, lines))
     } catch (e) {
       toast.error('Не удалось собрать отчёт', { description: msg(e) })
     } finally {
@@ -246,11 +247,21 @@ export const SupportReportCard: React.FC<{ className?: string }> = ({ className 
                   <span className="block text-xs font-semibold text-foreground">Приложить логи и сведения о системе</span>
                   <span className="mt-0.5 block text-[11px] leading-relaxed text-muted-foreground">
                     {attach
-                      ? 'Версия программы, система, провайдер, состояние Zapret, VPN, Telegram-прокси и DNS, итог последней проверки сайта в этом запуске и последние строки журнала (около 400). Адреса, ключи, ссылки подписок и имя пользователя скрыты.'
+                      ? 'Версия программы, система, провайдер, состояние Zapret, VPN, Telegram-прокси и DNS, итог последней проверки сайта в этом запуске и журнал, включая локальную сеть. Адреса, ключи, ссылки подписок и имя пользователя скрыты.'
                       : 'Уйдёт только ваш текст, версия программы, система и провайдер, если программа его уже знает. Без журнала причину найти сложнее.'}
                   </span>
                 </span>
               </label>
+              {attach && (
+                <div className="flex flex-wrap items-center gap-2 text-xs" role="group" aria-label="Строк журнала">
+                  <span>Последние строки</span>
+                  {[400, 1000, 2000].map(n => (
+                    <Button key={n} size="sm" disabled={building} aria-pressed={lines === n}
+                      variant={lines === n ? 'default' : 'outline'} onClick={() => setLines(n)}>{n}</Button>
+                  ))}
+                  <span className="text-muted-foreground">До 1,5 МБ · перед отправкой увидите весь текст</span>
+                </div>
+              )}
 
               <div className="flex flex-wrap items-center gap-2">
                 <Button size="sm" onClick={() => void review()} disabled={!ready || building}>

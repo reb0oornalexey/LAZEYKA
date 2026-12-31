@@ -2,6 +2,7 @@
 set -eu
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
+umask 022
 
 [ "$(id -u)" = 0 ] || exit 1
 case "$#:${1-}:${2-}" in
@@ -17,7 +18,9 @@ case "$#:${1-}:${2-}" in
   *) exit 2 ;;
 esac
 
-unit=lazeyka-zapret.service
+service() {
+  /usr/bin/python3 -I /opt/LAZEYKA/resources/zapret/service.py "$1"
+}
 state=/run/lazeyka-zapret-control
 install -d -m 0755 "$state"
 exec 9>"$state/lock"
@@ -28,26 +31,26 @@ if [ "$1" = lists ] || [ "$1" = game ] || [ "$1" = profile ]; then
 fi
 
 if [ "$1" = stop ]; then
-  systemctl stop "$unit"
+  service stop
   exit
 fi
 
 strategy="$state/strategy"
 previous=$(cat "$strategy" 2>/dev/null || true)
-if systemctl is-active --quiet "$unit"; then
+if service is-active; then
   [ "$previous" != "$2" ] || exit 0
-  systemctl stop "$unit"
+  service stop
 else
   previous=
 fi
 
 printf '%s\n' "$2" > "$strategy"
-if systemctl start "$unit"; then
+if service start; then
   exit 0
 fi
 if [ -n "$previous" ]; then
   printf '%s\n' "$previous" > "$strategy"
-  systemctl start "$unit" || true
+  service start || true
 fi
-journalctl --unit="$unit" --lines=12 --no-pager --output=cat >&2 || true
+[ -d /run/systemd/system ] && journalctl --unit=lazeyka-zapret.service --lines=12 --no-pager --output=cat >&2 || true
 exit 1

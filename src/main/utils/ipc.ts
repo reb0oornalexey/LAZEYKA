@@ -1,3 +1,5 @@
+import { appLog } from './app-logger'
+import { startBlockcheck, stopBlockcheck, blockcheckState, clearBlockcheck } from '../core/zapret-blockcheck'
 import { ipcMain, app, shell, clipboard, BrowserWindow, dialog, desktopCapturer, screen } from 'electron'
 import { generateWarpAndPick, pickWarpEndpoint, checkWarpNode } from '../core/incy-warp'
 import { optimizeRoute } from '../core/route-optimizer'
@@ -17,8 +19,8 @@ import { describePickedPath } from './mac-apps'
 import { safeOpenExternal } from './safe-open'
 import { checkTelegramUrl } from './url-policy'
 import { PickedPathGrant, resolveFileInside } from './path-guard'
-import { themesDir, zapretBundleDir as zapretBundleDirForCheck } from './dirs'
-import { listStrategyFiles, validateStrategyName } from '../core/zapret-strategy'
+import { themesDir, zapretBundleDir } from './dirs'
+import { checkGameFilter } from '../core/game-filter-check'
 import { getAppConfig, patchAppConfig, resetAppSettings } from '../config'
 import { applyTheme, readThemeCss, setNativeTheme } from '../resolve/theme'
 import {
@@ -55,6 +57,7 @@ import { registerDnsProbeIpc } from '../core/dns-probe'
 import { registerMiniIpc } from '../core/mini-window'
 import { registerStreamerIpc } from '../core/streamer'
 import { registerLanIpc } from '../core/lan-hub'
+import { startAchievements, achievementSnapshot } from '../core/activity'
 import { registerHubIpc } from '../core/hub-client'
 import { registerDiagIpc } from '../core/diagnostics'
 import { registerIncyExtraIpc } from '../core/incy-connections'
@@ -82,7 +85,7 @@ import {
   confirmMacDohProfile
 } from '../core/dns-doh'
 import { getRealNetworkSpeed } from './network-stats'
-import { getGameModeStatus, setGameModeWatcher } from '../core/game-mode'
+import { getGameModeStatus, setGameModeWatcher, selectGameFilter } from '../core/game-mode'
 import { pingDiscordVoiceRegions } from '../core/discord-ping'
 import {
   loadIncyNodes,
@@ -93,6 +96,7 @@ import {
   loadIncySubscription,
   saveIncySubscription,
   loadIncySettings,
+  readSingBoxVersion,
   saveIncySettings,
   patchIncySettings,
   reapplyIncyTunnelIfRunning,
@@ -149,6 +153,7 @@ import {
   requireLegacyZapretEngine,
   startZapret,
   stopZapret,
+  withZapretLock,
   restartZapret,
   listStrategies,
   installZapretBundle
@@ -178,9 +183,7 @@ import {
 } from '../core/zapret-iplist'
 import {
   getGameFilterMode,
-  setGameFilterMode,
   getGameFilterSettings,
-  setGameFilterSettings,
   getIpsetFilterSnapshot,
   setIpsetFilterMode,
   updateIpsetList,
@@ -191,7 +194,6 @@ import {
   getZapretWindowsServiceStatus,
   getYoutubeWsSettings,
   setYoutubeWsMode,
-  installZapretWindowsService,
   removeZapretWindowsService,
   checkZapretHostsFile,
   updateZapretHostsFile,
@@ -354,6 +356,8 @@ export function registerIpcMainHandlers(): void {
   registerMiniIpc()
   registerStreamerIpc()
   registerLanIpc()
+  startAchievements()
+  ipcMain.handle('activity:snapshot', h(achievementSnapshot))
   registerHubIpc()
   registerCustomSoundsIpc()
   registerDiagIpc()
@@ -388,7 +392,7 @@ export function registerIpcMainHandlers(): void {
   // ---- Utility ------------------------------------------------------------
   ipcMain.handle('shell:openTelegramLink', h((url) => openTelegramLink(url as string)))
   ipcMain.handle('shell:openExternal', h((url) => safeOpenExternal(url)))
-  ipcMain.handle('clipboard:writeText', h((text) => { clipboard.writeText(text as string) }))
+  ipcMain.handle('clipboard:writeText', h((text) => clipboard.writeText(text as string)))
   ipcMain.handle('clipboard:readText', h(() => clipboard.readText()))
 
   // ---- TG WS Proxy --------------------------------------------------------
@@ -444,6 +448,10 @@ export function registerIpcMainHandlers(): void {
   ipcMain.handle('zapret:dismissUpdate', h((tag) => dismissZapretUpdate(tag as string)))
 
   // ---- Zapret strategy tester --------------------------------------------
+  ipcMain.handle('zapret:blockcheckStart', h(() => startBlockcheck()))
+  ipcMain.handle('zapret:blockcheckStop', h(() => stopBlockcheck()))
+  ipcMain.handle('zapret:blockcheckState', h(() => blockcheckState()))
+  ipcMain.handle('zapret:blockcheckClear', h(() => clearBlockcheck()))
   ipcMain.handle('zapret:runStrategyTest', h((opts) => runStrategyTests((opts ?? {}) as Parameters<typeof runStrategyTests>[0])))
   ipcMain.handle('zapret:stopStrategyTest', h(() => stopStrategyTests()))
   ipcMain.handle('zapret:clearStrategyTestResults', h(() => clearStrategyTestResults()))
@@ -471,16 +479,12 @@ export function registerIpcMainHandlers(): void {
   // GameFilter и IPset читаются при запуске winws — работающий Zapret
   // перезапускаем, иначе переключатель действовал только «когда-нибудь».
   ipcMain.handle('zapret:setGameFilter', h(async (mode) => {
-    const next = await setGameFilterMode(mode as GameFilterMode)
-    if (getZapretStatus().state === 'running') await restartZapret()
-    return next
+    return (await selectGameFilter({ mode: mode as GameFilterMode })).mode
   }))
   ipcMain.handle('zapret:getGameFilterSettings', h(() => getGameFilterSettings()))
-  ipcMain.handle('zapret:setGameFilterSettings', h(async (next) => {
-    const res = await setGameFilterSettings((next ?? {}) as { mode?: GameFilterMode; tcp?: string; udp?: string })
-    if (getZapretStatus().state === 'running') await restartZapret()
-    return res
-  }))
+  ipcMain.handle('zapret:setGameFilterSettings', h((next) =>
+    selectGameFilter((next ?? {}) as { mode?: GameFilterMode; tcp?: string; udp?: string })
+  ))
   ipcMain.handle('zapret:getIpsetFilter', h(() => getIpsetFilterSnapshot()))
   ipcMain.handle('zapret:setIpsetFilter', h(async (mode) => {
     const next = await setIpsetFilterMode(mode as IpsetFilterMode)
@@ -503,13 +507,11 @@ export function registerIpcMainHandlers(): void {
 
   // ---- Zapret Windows Service Manager -----------------------------------
   ipcMain.handle('zapret:getWindowsServiceStatus', h(() => getZapretWindowsServiceStatus()))
-  ipcMain.handle('zapret:installWindowsService', h(async (strategy) => {
-    // Служба запускает winws с правами системы: только стратегия из папки Zapret.
-    const name =
-      (typeof strategy === 'string' && strategy) || (await getAppConfig()).zapret?.activeStrategy || 'general.bat'
-    return installZapretWindowsService(validateStrategyName(name, listStrategyFiles(zapretBundleDirForCheck())))
+  ipcMain.handle('zapret:removeWindowsService', h(async () => {
+    const service = await getZapretWindowsServiceStatus()
+    if (service.running && service.owned) await stopZapret()
+    return withZapretLock(removeZapretWindowsService)
   }))
-  ipcMain.handle('zapret:removeWindowsService', h(() => removeZapretWindowsService()))
 
   // ---- Zapret Hosts File & Tests ----------------------------------------
   ipcMain.handle('zapret:checkHostsFile', h(() => checkZapretHostsFile()))
@@ -550,7 +552,18 @@ export function registerIpcMainHandlers(): void {
   ipcMain.handle('dns:providersInstant', h(() => providersInstant()))
   ipcMain.handle('dns:updateCustom', h((id, input) => updateCustomDnsProvider(String(id), input as any)))
   ipcMain.handle('dns:confirmMacProfile', h((id) => confirmMacDohProfile(String(id))))
-  ipcMain.handle('dns:applySystemDns', h((ip, useIpv6) => applySystemDns(String(ip), useIpv6 === true)))
+  ipcMain.handle('dns:applySystemDns', h(async (ip, useIpv6) => {
+    const action = ip === 'dhcp' ? 'Восстановление DNS' : 'Изменение системного DNS'
+    try {
+      const r = await applySystemDns(String(ip), useIpv6 === true)
+      appLog(r.success || r.needsProfile ? 'info' : 'warn', '[DNS] ' + action +
+        (r.needsProfile ? ' · требуется установка профиля' : r.success ? ' · выполнено' : ' · не удалось применить'))
+      return r
+    } catch (e) {
+      appLog('error','[DNS] ' + action + ' · ошибка системной команды')
+      throw e
+    }
+  }))
   ipcMain.handle('dns:getSystemState', h(() => getSystemDnsState()))
   ipcMain.handle('dns:addCustom', h((input) => addCustomDnsProvider(input as any)))
   ipcMain.handle('dns:removeCustom', h((id) => removeCustomDnsProvider(String(id))))
@@ -568,8 +581,8 @@ export function registerIpcMainHandlers(): void {
 
   // ---- Smart Game Mode ---------------------------------------------------
   ipcMain.handle('gameMode:getStatus', h(() => getGameModeStatus()))
-  ipcMain.handle('gameMode:setEnabled', h((enabled) => {
-    setGameModeWatcher(Boolean(enabled))
+  ipcMain.handle('gameMode:setEnabled', h(async (enabled) => {
+    await setGameModeWatcher(Boolean(enabled))
     return getGameModeStatus()
   }))
 
@@ -650,6 +663,7 @@ export function registerIpcMainHandlers(): void {
   }))
   ipcMain.handle('incy:parseUri', h((uri) => parseIncyUri(String(uri))))
   ipcMain.handle('incy:getStatus', h(() => getIncyStatus()))
+  ipcMain.handle('incy:singBoxVersion', h(() => readSingBoxVersion()))
   ipcMain.handle('incy:getSettings', h(() => loadIncySettings()))
   ipcMain.handle('incy:saveSettings', h((settings) => saveIncySettings(settings as any)))
   ipcMain.handle('incy:patchSettings', h((patch) => patchIncySettings((patch ?? {}) as any)))
@@ -767,6 +781,11 @@ export function registerIpcMainHandlers(): void {
   // IP сервера из оптимизатора → наш список Zapret (тот же, что на вкладке
   // Zapret, list-general.txt). Только IP: без connect, порта и пароля.
   // Работающий Zapret перезапускается, чтобы winws перечитал список.
+  ipcMain.handle('zapret:checkGameFilter', h(async (target) => {
+    if (process.platform !== 'win32') throw new Error('Проверка Game Filter доступна в Windows.')
+    const { zapret } = await getAppConfig()
+    return checkGameFilter(target, zapretBundleDir(), zapret?.activeStrategy, getGameFilterSettings(), getZapretStatus().state === 'running')
+  }))
   ipcMain.handle('zapret:addGameServerIp', h(async (target) => {
     const text = String(target ?? '')
     let ip = extractServerIp(text)
@@ -827,6 +846,10 @@ export function registerIpcMainHandlers(): void {
       const r = await checkSite(String(url ?? ''))
       // Итог попадёт в отчёт для поддержки, если человек его соберёт.
       noteSiteCheck(r)
+      const result = r.pageTimedOut ? 'превышено время ожидания' :
+        r.pageStatusCode ? 'HTTP ' + r.pageStatusCode : 'нет ответа'
+      appLog(r.pageTimedOut || !r.pageStatusCode || r.pageStatusCode >= 400 ? 'warn' : 'info',
+        '[Диагностика] Проверка сайта · ' + result + ' · проверено адресов ' + r.probes.length)
       return r
     })
   )
@@ -926,10 +949,15 @@ export function registerIpcMainHandlers(): void {
     const buf = readFileSync(filePath)
     return `data:image/${ext === 'jpg' ? 'jpeg' : ext};base64,${buf.toString('base64')}`
   }))
-  ipcMain.handle('clipboard:readImage', h(() => {
-    const img = clipboard.readImage()
-    if (img.isEmpty()) return null
-    return img.toDataURL()
+  ipcMain.handle('clipboard:readImage', h(async () => {
+    for (const item of await clipboard.read()) {
+      for (const type of ['image/png', 'image/jpeg', 'image/webp', 'image/bmp'] as const) {
+        if (!item.types.includes(type)) continue
+        const image = await item.getType(type)
+        if (image.size) return `data:${type};base64,${Buffer.from(await image.arrayBuffer()).toString('base64')}`
+      }
+    }
+    return null
   }))
   // Все мониторы в родном разрешении. Раньше снимался только первичный экран
   // миниатюрой 1920×1080: на 4K картинка сжималась вдвое, и мелкий QR-код не
@@ -974,8 +1002,8 @@ export function registerIpcMainHandlers(): void {
   // обновления. Обычный `checkUpdate` этого делать не должен — его дёргает
   // фоновый опрос, и отложенное обновление всплывало бы каждый час.
   ipcMain.handle('app:checkUpdateNow', h(() => checkAppUpdateFromUi()))
-  ipcMain.handle('app:installUpdate', h((url, expectedVersion) =>
-    installAppUpdate(url as string, expectedVersion as string | undefined)
+  ipcMain.handle('app:installUpdate', h((url, expectedVersion, backup, ui) =>
+    installAppUpdate(url as string, expectedVersion as string | undefined, typeof backup === 'boolean' ? backup : undefined, ui)
   ))
   ipcMain.handle('app:cancelUpdateDownload', h(() => cancelAppUpdateDownload()))
   ipcMain.handle('app:dismissUpdate', h((tag, forever) =>
@@ -997,8 +1025,9 @@ export function registerIpcMainHandlers(): void {
   // сохранение последних строк лога и счётчиков трафика.
   // ---- Мастер «Ничего не открывается» --------------------------------------
   ipcMain.handle('rescue:run', h(async () => (await import('../core/rescue')).runRescue()))
+  ipcMain.handle('rescue:group', h(async input => (await import('../core/rescue')).repairBatch(input)))
   ipcMain.handle('rescue:fix', h(async (action, arg) =>
-    (await import('../core/rescue')).rescueFix(String(action), arg == null ? undefined : String(arg))
+    (await import('../core/rescue')).repairSingle(String(action), arg == null ? undefined : String(arg))
   ))
   // ---- Сценарии ----------------------------------------------------------
   ipcMain.handle('scenarios:list', h(async () => (await import('../core/scenarios')).listScenarios()))

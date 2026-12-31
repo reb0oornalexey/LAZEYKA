@@ -1,3 +1,5 @@
+import { attachServiceNotices } from '@renderer/store/service-notices'
+import { useLiteMode, useWindowHidden } from '@renderer/store/lite-mode'
 import { useEffect } from 'react'
 import { useNavigate, useRoutes } from 'react-router-dom'
 import { toast } from 'sonner'
@@ -29,7 +31,39 @@ const App: React.FC = () => {
   const { customTheme } = appConfig || {}
   useAppearanceSync()
   const page = useRoutes(routes)
+  useEffect(attachServiceNotices, [])
+  const features = useLiteMode(s=>s.features)
+  const lite = useLiteMode(s => s.enabled)
+  const hidden = useWindowHidden()
+  useEffect(() => {
+    // Chromium can still consider a shown window occluded. Conversely, with
+    // background throttling disabled, document.hidden can stay false in the tray.
+    let nativeHidden = false
+    const visibility = (): void => useWindowHidden.setState(nativeHidden || document.hidden)
+    const off = window.electron.ipcRenderer.on('window:visibility', (_event, kind) => {
+      if (kind === 'minimize' || kind === 'hide') nativeHidden = true
+      else if (kind === 'restore' || kind === 'show') nativeHidden = false
+      else return
+      visibility()
+    })
+    document.addEventListener('visibilitychange', visibility)
+    visibility()
+    return () => { off(); document.removeEventListener('visibilitychange', visibility) }
+  }, [])
   const navigate = useNavigate()
+  useEffect(() => {
+    const onSearch = (event: KeyboardEvent): void => {
+      if (event.defaultPrevented || event.isComposing || event.altKey || event.shiftKey ||
+        !(event.ctrlKey || event.metaKey) || event.code !== 'KeyK') return
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return
+      event.preventDefault()
+      const field = document.querySelector<HTMLInputElement>('[data-global-query]')
+      if (field) field.select()
+      else navigate('/search')
+    }
+    window.addEventListener('keydown', onSearch)
+    return () => window.removeEventListener('keydown', onSearch)
+  }, [navigate])
   // Е6: при запуске открыть последний раздел, если так выбрано в «Настройках».
   useStartRoute(appConfig?.startPage, Boolean(appConfig))
 
@@ -133,12 +167,12 @@ const App: React.FC = () => {
     window.addEventListener('blur', clearStuckState)
     window.addEventListener('focus', clearStuckState)
     const handleVisibilityIpc = (): void => clearStuckState()
-    window.electron.ipcRenderer.on('window:visibility', handleVisibilityIpc)
+    const detachVisibility = window.electron.ipcRenderer.on('window:visibility', handleVisibilityIpc)
 
     return () => {
       window.removeEventListener('blur', clearStuckState)
       window.removeEventListener('focus', clearStuckState)
-      window.electron.ipcRenderer.removeAllListeners('window:visibility')
+      detachVisibility()
       if (resetTimer) clearTimeout(resetTimer)
     }
   }, [])
@@ -146,9 +180,9 @@ const App: React.FC = () => {
   return (
     // Меню + страница. Фон — сплошной цвет темы; картинка/градиент (если выбраны)
     // — один статичный слой под содержимым.
-    <div className="relative isolate flex w-full h-screen overflow-hidden bg-[color:var(--app-canvas,var(--background))] text-foreground">
-      <AppBackground />
-      <WeatherLayer />
+    <div data-lite={lite} data-reduce-motion={lite && !features.motion} data-no-blur={lite && !features.blur} data-window-hidden={hidden} className="relative isolate flex w-full h-screen overflow-hidden bg-[color:var(--app-canvas,var(--background))] text-foreground">
+      {(!lite || features.background) && <AppBackground />}
+      <WeatherLayer paused={(lite && !features.weather) || hidden} />
       {/* macOS: кнопки окна — родные «светофоры» системы (titleBarStyle: 'hidden'),
           свои поверх них не рисуем — иначе две пары наезжают на логотип. */}
       <AppSidebar />

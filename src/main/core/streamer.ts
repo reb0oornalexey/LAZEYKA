@@ -14,6 +14,7 @@ import path from 'node:path'
 import { BrowserWindow, ipcMain } from 'electron'
 import { dataDir } from '../utils/dirs'
 import { writeFileAtomic } from '../utils/atomic-write'
+import { listRunningProcesses } from '../utils/process-helper'
 import { listRunningProcessNames } from '../utils/mac-apps'
 import { appLog } from '../utils/app-logger'
 import { onServiceStatusChanged } from '../utils/status-bus'
@@ -187,7 +188,12 @@ async function watchOnce(): Promise<void> {
   if (watchBusy || settings.mode !== 'auto') return
   watchBusy = true
   try {
-    const names = process.platform === 'darwin' ? await listRunningProcessNames() : await listWinProcessNames()
+    const names = process.platform === 'linux'
+      ? (await listRunningProcesses()).map(app => app.name)
+      : process.platform === 'darwin' ? await listRunningProcessNames() : await listWinProcessNames()
+    // An empty snapshot also means enumeration failed. Do not reveal private
+    // data during a stream just because a process query timed out.
+    if (!names.length) return
     const program = findStreamProgram(names, process.platform)
     if (settings.mode !== 'auto') return
     if (program !== detectedProgram) {
@@ -418,6 +424,14 @@ export function applyStreamerModeFromScenario(mode: StreamerModeSetting): void {
 /** Сценарии: включить или выключить статус в Discord (это выбор пользователя, значения по умолчанию больше не действуют). */
 export function setDiscordFromScenario(on: boolean): void {
   applyPatch({ discordEnabled: on })
+}
+
+export function reloadStreamerPreferences(): void {
+  loadSettings()
+  syncWatcher()
+  syncDiscord()
+  if (settings.discordEnabled) presence.statusChanged()
+  pushState()
 }
 
 export function registerStreamerIpc(): void {

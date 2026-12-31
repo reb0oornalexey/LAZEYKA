@@ -1,3 +1,4 @@
+import { DonationActions, ThanksForm, type DonationAction } from './donation-actions'
 import React, { useEffect, useMemo, useState } from 'react'
 import { toast } from 'sonner'
 import { Check, CheckCircle2, Clock, HandCoins, Loader2, Pencil, X, XCircle } from 'lucide-react'
@@ -38,8 +39,11 @@ type Act = { claim: DonClaimAdmin; mode: 'amount' | 'reject' } | null
  * ответ с причиной (шаблоны). Владельцу в Telegram приходит сообщение с кнопкой отмены.
  */
 export const ClaimsPanel: React.FC<{ data: DonationsAdmin; onSaved: (d: DonationsAdmin) => void }> = ({ data, onSaved }) => {
+  const [actionPanel, setActionPanel] = useState<DonationAction | null>(null)
   const [busy, setBusy] = useState<number | null>(null)
   const [act, setAct] = useState<Act>(null)
+  const [thanks, setThanks] = useState('')
+  const [grant, setGrant] = useState(false)
   const [amount, setAmount] = useState('')
   const [reason, setReason] = useState('')
   const [reasons, setReasons] = useState<AdminTemplate[]>([])
@@ -60,10 +64,14 @@ export const ClaimsPanel: React.FC<{ data: DonationsAdmin; onSaved: (d: Donation
     return { title: c?.title ?? 'сбор удалён', cur: c?.cur ?? '₽' }
   }
 
-  const decide = async (c: DonClaimAdmin, action: 'ok' | 'no', extra?: { amount?: number; reason?: string }): Promise<void> => {
+  const decide = async (c: DonClaimAdmin, action: 'ok' | 'no', extra?: { amount?: number; reason?: string; grant?: boolean; thanks?: string }): Promise<void> => {
+    if (!data.rewards && (extra?.grant || extra?.thanks)) return
     setBusy(c.id)
     try {
       onSaved(await adminClaimDecide(c.id, action, extra))
+      if (action === 'ok') setShowDone(true)
+      setGrant(false)
+      setThanks('')
       toast.success(action === 'ok' ? 'Подтверждено' : 'Отклонено', {
         description: action === 'ok' ? `${c.nick} добавлен на стену. Человеку ушёл ответ.` : 'Человеку ушёл ответ с причиной.'
       })
@@ -81,6 +89,7 @@ export const ClaimsPanel: React.FC<{ data: DonationsAdmin; onSaved: (d: Donation
 
   const row = (c: DonClaimAdmin): React.ReactNode => {
     const { title, cur } = camp(c.camp)
+    const donation = data.donations.find(d => d.id === c.don)
     const wait = c.status === 'wait'
     return (
       <div key={c.id} className={cn('relative flex flex-wrap items-center gap-x-3 gap-y-2 px-3.5 py-3', wait ? 'bg-st-warn/[0.04]' : '')}>
@@ -100,19 +109,18 @@ export const ClaimsPanel: React.FC<{ data: DonationsAdmin; onSaved: (d: Donation
         </div>
         {wait ? (
           <div className="flex shrink-0 flex-wrap items-center gap-1">
-            <Button size="xs" onClick={() => void decide(c, 'ok')} disabled={busy !== null}>
-              {busy === c.id ? <Loader2 className="animate-spin" /> : <Check />} Подтвердить
-            </Button>
             <Button
               size="xs"
               variant="outline"
               onClick={() => {
+                setThanks('')
+                setGrant(false)
                 setAmount(String(c.amount))
                 setAct({ claim: c, mode: 'amount' })
               }}
               disabled={busy !== null}
             >
-              <Pencil /> Другая сумма
+              <Check /> Подтвердить
             </Button>
             <Button
               size="xs"
@@ -128,10 +136,13 @@ export const ClaimsPanel: React.FC<{ data: DonationsAdmin; onSaved: (d: Donation
             </Button>
           </div>
         ) : (
+          <>
+          {donation && <Button size="xs" variant="outline" onClick={() => setActionPanel({ item: donation, mode: 'reward' })}>Ответ и подарок</Button>}
           <span className={cn('inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-semibold', c.status === 'ok' ? 'bg-st-ok/15 text-st-ok-text' : 'bg-st-err/12 text-st-err-text')}>
             {c.status === 'ok' ? <CheckCircle2 className="size-3" /> : <XCircle className="size-3" />}
             {c.status === 'ok' ? 'подтверждена' : 'отклонена'}
           </span>
+          </>
         )}
       </div>
     )
@@ -161,12 +172,13 @@ export const ClaimsPanel: React.FC<{ data: DonationsAdmin; onSaved: (d: Donation
         </div>
       )}
 
+      {actionPanel && <DonationActions action={actionPanel} data={data} close={() => setActionPanel(null)} saved={onSaved} />}
       <HubModal
         open={Boolean(act)}
         onClose={() => setAct(null)}
         locked={busy !== null}
         icon={act?.mode === 'amount' ? Pencil : X}
-        title={act?.mode === 'amount' ? 'Подтвердить с другой суммой' : 'Отклонить заявку'}
+        title={act?.mode === 'amount' ? 'Подтвердить перевод' : 'Отклонить заявку'}
         subtitle={act ? `${act.claim.nick} — ${money(act.claim.amount, cur)}` : undefined}
         className="max-w-md"
         footer={
@@ -176,8 +188,8 @@ export const ClaimsPanel: React.FC<{ data: DonationsAdmin; onSaved: (d: Donation
                 Отмена
               </Button>
               {act.mode === 'amount' ? (
-                <Button onClick={() => a !== null && void decide(act.claim, 'ok', { amount: a })} disabled={a === null || busy !== null}>
-                  {busy !== null ? <Loader2 className="animate-spin" /> : <Check />} Подтвердить {a !== null ? money(a, cur) : ''}
+                <Button onClick={() => a !== null && void decide(act.claim, 'ok', { amount: a, thanks: thanks.trim(), grant })} disabled={a === null || busy !== null || (!data.rewards && (grant || Boolean(thanks.trim())))}>
+                  {busy !== null ? <Loader2 className="animate-spin" /> : <Check />} {grant ? 'Подтвердить и подарить стиль' : 'Подтвердить'} {a !== null ? money(a, cur) : ''}
                 </Button>
               ) : (
                 <Button variant="destructive" onClick={() => void decide(act.claim, 'no', { reason: reason.trim() })} disabled={busy !== null}>
@@ -189,9 +201,13 @@ export const ClaimsPanel: React.FC<{ data: DonationsAdmin; onSaved: (d: Donation
         }
       >
         {act?.mode === 'amount' ? (
+          <>
           <Field label={`Сумма, ${cur}`} error={amount && a === null ? 'Число больше нуля' : null} help="Если пришло не столько, сколько указал человек. На стену попадёт эта сумма.">
             <input className={cn(inputClass, 'font-mono')} inputMode="decimal" autoFocus value={amount} onChange={(e) => setAmount(e.target.value.slice(0, 14))} />
           </Field>
+          {!data.rewards && <p className="text-xs leading-relaxed text-primary">Ответ и подарок доступны для предпросмотра. До обновления сервера подтвердить перевод можно только без ответа и подарка.</p>}
+          <ThanksForm text={thanks} change={setThanks} grant={grant} toggle={setGrant} />
+          </>
         ) : (
           <>
             {reasons.length > 0 && (

@@ -122,7 +122,7 @@ export const ServiceTile: React.FC<Props> = ({
       )}
 
       {/* Шапка: значок и название — тихо; кнопка питания — главная. */}
-      <div className="flex items-start gap-2.5">
+      <div data-service-heading className="flex items-start gap-2.5">
         <div
           className={cn(
             'mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-[10px] transition-colors duration-300 [&_svg]:size-[18px]',

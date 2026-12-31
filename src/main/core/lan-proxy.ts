@@ -11,6 +11,7 @@
  *
  * Файл не зависит от Electron — его можно поднять в обычном node (так он и проверяется).
  */
+import type { LanObserve, LanTarget } from './lan-diagnostics'
 import dns from 'node:dns'
 import net from 'node:net'
 import os from 'node:os'
@@ -211,6 +212,7 @@ export interface LanProxyOptions {
    */
   isSelfService?: (ip: string, port: number) => boolean
   log?: (message: string) => void
+  observe?: LanObserve
 }
 
 export interface LanProxyStats {
@@ -354,7 +356,9 @@ export class LanProxy {
   private readonly clients = new Set<net.Socket>()
   private readonly upstreams = new Set<net.Socket>()
   private readonly live = new Set<{ c: net.Socket; u: net.Socket }>()
+  private readonly deviceClients = new WeakSet<net.Socket>()
   private readonly deviceMap = new Map<string, { active: number; last: number }>()
+  private dnsGeneration = 0
   private readonly dnsCache = new Map<string, { addr: string; until: number }>()
   private readonly dnsPending = new Map<string, Promise<string | null>>()
   private selfCache: { at: number; list: string[] } | null = null
@@ -429,6 +433,12 @@ export class LanProxy {
     await new Promise<void>((r) => srv.close(() => r()))
   }
 
+  clearDns(): void {
+    this.dnsGeneration++
+    this.dnsCache.clear()
+    this.dnsPending.clear()
+  }
+
   async stop(): Promise<void> {
     const list = [...this.servers.values()]
     this.servers.clear()
@@ -438,7 +448,7 @@ export class LanProxy {
     this.upstreams.clear()
     this.live.clear()
     this.deviceMap.clear()
-    this.dnsCache.clear()
+    this.clearDns()
     await Promise.all(list.map((srv) => new Promise<void>((r) => srv.close(() => r()))))
   }
 
@@ -453,7 +463,9 @@ export class LanProxy {
   stats(): LanProxyStats {
     const now = Date.now()
     const devices: string[] = []
+    let active = 0
     for (const [ip, d] of this.deviceMap) {
+      active += d.active
       if (d.active > 0 || now - d.last < DEVICE_TTL_MS) devices.push(ip)
       else this.deviceMap.delete(ip)
     }
@@ -463,7 +475,7 @@ export class LanProxy {
       from += p.c.bytesRead
       to += p.c.bytesWritten
     }
-    return { active: this.clients.size, total: this.totalConn, devices, bytesFromClients: from, bytesToClients: to }
+    return { active, total: this.totalConn, devices, bytesFromClients: from, bytesToClients: to }
   }
 
   // ---- соединение ----
@@ -503,19 +515,20 @@ export class LanProxy {
     sock.setTimeout(HANDSHAKE_MS)
     sock.on('timeout', () => sock.destroy())
     this.clients.add(sock)
-    this.totalConn++
-    const dev = this.deviceMap.get(ip) ?? { active: 0, last: 0 }
-    dev.active++
-    dev.last = Date.now()
-    this.deviceMap.set(ip, dev)
-    sock.on('close', () => {
-      this.clients.delete(sock)
-      const d = this.deviceMap.get(ip)
-      if (d) {
-        d.active = Math.max(0, d.active - 1)
-        d.last = Date.now()
-      }
-    })
+    sock.on('close', () => this.clients.delete(sock))
+    // Проверка с ПК проходит через тот же порт. Её трафик не относится к устройствам.
+    if (!this.selfAddresses().includes(ip)) {
+      this.deviceClients.add(sock)
+      this.totalConn++
+      const dev = this.deviceMap.get(ip) ?? { active: 0, last: 0 }
+      dev.active++
+      dev.last = Date.now()
+      this.deviceMap.set(ip, dev)
+      sock.once('close', () => {
+        dev.active--
+        dev.last = Date.now()
+      })
+    }
     this.handle(sock, ip).catch(() => sock.destroy())
   }
 
@@ -538,8 +551,9 @@ export class LanProxy {
     if (hit && hit.until > Date.now()) return Promise.resolve(hit.addr)
     let p = this.dnsPending.get(key)
     if (!p) {
+      const generation = this.dnsGeneration
       p = (async (): Promise<string | null> => {
-        let addr: string | null = null
+        let addr: string | null
         try {
           addr = (await dns.promises.lookup(host, { family: 4 })).address
         } catch {
@@ -549,12 +563,14 @@ export class LanProxy {
             addr = null
           }
         }
-        if (addr) {
+        if (addr && generation === this.dnsGeneration) {
           if (this.dnsCache.size > 1000) this.dnsCache.clear()
           this.dnsCache.set(key, { addr, until: Date.now() + DNS_TTL_MS })
         }
         return addr
-      })().finally(() => this.dnsPending.delete(key))
+      })().finally(() => {
+        if (this.dnsPending.get(key) === p) this.dnsPending.delete(key)
+      })
       this.dnsPending.set(key, p)
     }
     return p
@@ -564,10 +580,29 @@ export class LanProxy {
    * Открыть исходящее соединение. Адрес проверяется ПОСЛЕ разрешения имени.
    * Соединение обычное (без привязки к адаптеру): его видит Zapret, а при включённом VPN в режиме TUN оно идёт через VPN.
    */
-  private async dial(host: string, port: number): Promise<DialResult> {
-    const addr = net.isIP(host) ? host : await this.resolveName(host)
-    if (!addr) return { code: 'unreachable' }
-    if (!this.selfService(addr, port) && this.targetForbidden(addr)) return { code: 'forbidden' }
+  private async dial(host: string, port: number, ip: string): Promise<DialResult> {
+    const generation = this.dnsGeneration
+    const literal = net.isIP(host)
+    const target: LanTarget = literal ? 'ip'
+      : /(^|\.)googlevideo\.com\.?$/i.test(host) ? 'video'
+      : /(^|\.)(youtube\.com|youtu\.be|ytimg\.com|youtubei\.googleapis\.com)\.?$/i.test(host) ? 'youtube'
+      : 'other'
+    const addr = literal ? host : await this.resolveName(host)
+    if (!this.servers.size) return { code: 'unreachable' }
+    const self = !!addr && this.selfService(addr, port)
+    const local = this.selfAddresses().includes(ip)
+    if (!addr) {
+      if (generation === this.dnsGeneration) this.opts.observe?.(local, target, 'dns')
+      return { code: 'unreachable' }
+    }
+    const result = await this.connectAddress(addr, port, self)
+    if (!self && generation === this.dnsGeneration)
+      this.opts.observe?.(local, target, 'code' in result ? result.code : 'connected')
+    return result
+  }
+
+  private connectAddress(addr: string, port: number, self: boolean): Promise<DialResult> {
+    if (!self && this.targetForbidden(addr)) return Promise.resolve({ code: 'forbidden' })
     return new Promise<DialResult>((resolve) => {
       const up = net.connect({ host: addr, port, highWaterMark: STREAM_HWM, noDelay: true } as net.NetConnectOpts)
       this.upstreams.add(up)
@@ -596,14 +631,15 @@ export class LanProxy {
   private relay(client: net.Socket, up: net.Socket, initial: Buffer): void {
     if (client.destroyed) return void up.destroy()
     const pair = { c: client, u: up }
-    this.live.add(pair)
+    if (this.deviceClients.has(client)) this.live.add(pair)
     let closed = false
     const end = (): void => {
       if (closed) return
       closed = true
-      this.live.delete(pair)
-      this.bytesFrom += client.bytesRead
-      this.bytesTo += client.bytesWritten
+      if (this.live.delete(pair)) {
+        this.bytesFrom += client.bytesRead
+        this.bytesTo += client.bytesWritten
+      }
       client.destroy()
       up.destroy()
     }
@@ -643,6 +679,7 @@ export class LanProxy {
       const cred = parseBasicAuth(hv('proxy-authorization'))
       if (!cred) return reply(407, 'Proxy Authentication Required', 'Proxy-Authenticate: Basic realm="LAZEYKA"\r\n')
       if (!this.authOk(cred.user, cred.pass)) {
+        this.opts.observe?.(this.selfAddresses().includes(ip), 'other', 'auth')
         this.guard.fail(ip)
         return reply(407, 'Proxy Authentication Required', 'Proxy-Authenticate: Basic realm="LAZEYKA"\r\n')
       }
@@ -651,7 +688,7 @@ export class LanProxy {
     if (head.method === 'CONNECT') {
       const hp = parseHostPort(head.target, 443)
       if (!hp) return reply(400, 'Bad Request')
-      const r = await this.dial(hp.host, hp.port)
+      const r = await this.dial(hp.host, hp.port, ip)
       if ('code' in r) return reply(r.code === 'forbidden' ? 403 : r.code === 'timeout' ? 504 : 502, r.code === 'forbidden' ? 'Forbidden' : 'Bad Gateway')
       const rest = reader.detach()
       sock.write('HTTP/1.1 200 Connection Established\r\n\r\n')
@@ -676,6 +713,7 @@ export class LanProxy {
       if (url.pathname === PHONE_PROXY_CHECK_PATH) {
         const origin = hv('origin')
         if (!origin || !this.isControlOrigin(origin)) return reply(403, 'Forbidden')
+        this.opts.observe?.(this.selfAddresses().includes(ip), 'other', 'browser')
         const body = '{"proxy":"lazeyka"}'
         sock.end(
           `HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: ${origin}\r\nAccess-Control-Allow-Credentials: true\r\nVary: Origin\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n${body}`
@@ -683,6 +721,7 @@ export class LanProxy {
         return
       }
       if (url.pathname !== '/') return reply(404, 'Not Found')
+      this.opts.observe?.(this.selfAddresses().includes(ip), 'other', 'browser')
       const body = 'LAZEYKA: браузер подключён к прокси компьютера. Теперь откройте YouTube в этом же браузере.'
       sock.end(
         `HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(body)}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n${body}`
@@ -691,7 +730,7 @@ export class LanProxy {
     }
     const port = url.port ? Number(url.port) : 80
     const hostname = url.hostname.startsWith('[') ? url.hostname.slice(1, -1) : url.hostname
-    const r = await this.dial(hostname, port)
+    const r = await this.dial(hostname, port, ip)
     if ('code' in r) return reply(r.code === 'forbidden' ? 403 : r.code === 'timeout' ? 504 : 502, r.code === 'forbidden' ? 'Forbidden' : 'Bad Gateway')
     const drop = new Set(['proxy-authorization', 'proxy-connection', 'connection', 'keep-alive', 'host'])
     const lines = [`${head.method} ${url.pathname || '/'}${url.search} HTTP/1.1`, `Host: ${url.host}`]
@@ -723,6 +762,7 @@ export class LanProxy {
       const up = await readUserPass()
       if (!up) return void sock.destroy()
       if (!this.authOk(up.u.toString('utf8'), up.p.toString('utf8'))) {
+        this.opts.observe?.(this.selfAddresses().includes(ip), 'other', 'auth')
         this.guard.fail(ip)
         return void sock.end(Buffer.from([1, 1]))
       }
@@ -763,7 +803,7 @@ export class LanProxy {
     const pb = await reader.take(2)
     if (!pb) return void sock.destroy()
     if (rh[1] !== 1) return refuse(7)
-    const r = await this.dial(host, pb.readUInt16BE(0))
+    const r = await this.dial(host, pb.readUInt16BE(0), ip)
     if ('code' in r) return refuse(r.code === 'forbidden' ? 2 : r.code === 'refused' ? 5 : r.code === 'timeout' ? 6 : 4)
     const rest = reader.detach()
     sock.write(Buffer.from([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]))

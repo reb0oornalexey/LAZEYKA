@@ -34,6 +34,7 @@ interface HubStore {
   /** Свои заявки «Я отправил пожертвование», новые сверху. */
   claims: LocalClaim[]
   /** Ник для заявок с прошлого раза. */
+  supporter: HubInbox['supporter']
   claimNick: string
 
   gallery: GalleryView | null
@@ -83,6 +84,7 @@ export const useHubStore = create<HubStore>((set, get) => ({
   unread: 0,
   loaded: false,
   claims: [],
+  supporter: null,
   claimNick: '',
   gallery: null,
   galleryLoading: false,
@@ -107,6 +109,7 @@ export const useHubStore = create<HubStore>((set, get) => ({
       unread: v.unread,
       loaded: true,
       claims: Array.isArray(v.claims) ? v.claims : [],
+      supporter: v.supporter ?? null,
       claimNick: typeof v.claimNick === 'string' ? v.claimNick : ''
     })
     // Список «на проверке» приходит вместе с тем же опросом: подтягиваем его.
@@ -263,6 +266,7 @@ const KIND_TITLE: Record<HubNote['kind'], string> = {
   announce: 'Объявление',
   warn: 'Предупреждение',
   ban: 'Отправка отключена',
+  don_style: 'Оформление ника',
   don_ok: 'Пожертвование подтверждено',
   don_no: 'Заявка отклонена'
 }

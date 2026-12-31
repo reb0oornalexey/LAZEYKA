@@ -1,3 +1,4 @@
+import { downloadMessage } from '@renderer/utils/download-advice'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useLocation } from 'react-router-dom'
 import { toast } from 'sonner'
@@ -172,7 +173,10 @@ const TelegramPage: React.FC = () => {
       if (fresh.hasUpdate && fresh.assetUrl) setUpdateDialogOpen(true)
       else toast.success('Установлена последняя версия TgWsProxy', { description: formatInstalledVersion(fresh.installed) })
     } catch (e) {
-      toast.error('Не удалось проверить обновления', { description: e instanceof Error ? e.message : String(e) })
+      toast.error('Не удалось проверить обновления', {
+        description: downloadMessage(e), duration: 10000,
+        action: { label: 'Повторить', onClick: () => void handleCheckUpdate() }
+      })
     } finally {
       setCheckingUpdate(false)
     }

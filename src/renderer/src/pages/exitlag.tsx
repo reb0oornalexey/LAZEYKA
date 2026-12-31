@@ -282,17 +282,18 @@ export default function ExitLagPage(): React.ReactElement {
   const connecting = status.state === 'connecting'
   const applying = isPerAppEnabled && (isConnected || connecting) && !exitLagRunning
   const nodeName = activeNode && isConnected ? cleanServerName(activeNode.name) : null
+  const scenarioCount = status.scenarioRuleCount ?? 0
   const heroTone: LzTone = togglingCore || connecting || applying
     ? 'busy'
     : status.state === 'error'
       ? 'error'
       : exitLagRunning
-        ? appCount === 0 && mode === 'proxy_only'
+        ? appCount === 0 && !scenarioCount && mode === 'proxy_only'
           ? 'warn'
           : 'on'
         : 'off'
   const heroTitle = exitLagRunning
-    ? appCount === 0 && mode === 'proxy_only'
+    ? appCount === 0 && !scenarioCount && mode === 'proxy_only'
       ? 'Список пуст'
       : 'ExitLag работает'
     : applying
@@ -303,11 +304,13 @@ export default function ExitLagPage(): React.ReactElement {
           ? 'VPN работает для всего компьютера'
           : 'ExitLag выключен'
   const heroText = exitLagRunning
-    ? appCount === 0 && mode === 'proxy_only'
+    ? appCount === 0 && !scenarioCount && mode === 'proxy_only'
       ? 'В режиме «только выбранные» через VPN сейчас не идёт ничего. Добавьте игры в список ниже.'
       : mode === 'bypass_only'
         ? `Весь компьютер идёт через VPN, кроме ${appCount} ${appWord} из списка.`
-        : `Через VPN идут только ${status.exitLagApps?.length ?? appCount} ${appWord} из списка. Остальной трафик идёт напрямую.`
+        : scenarioCount
+          ? 'Через VPN идут приложения из списка и сценариев. Правил сценариев — ' + scenarioCount + '. Остальной трафик идёт напрямую.'
+          : `Через VPN идут только ${status.exitLagApps?.length ?? appCount} ${appWord} из списка. Остальной трафик идёт напрямую.`
     : applying
       ? 'Туннель переподключается с новыми правилами. Голосовые чаты на пару секунд переподключатся.'
       : isPerAppEnabled

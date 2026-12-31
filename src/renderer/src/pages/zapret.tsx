@@ -1,3 +1,7 @@
+import { SwitchRow } from '@renderer/components/settings/setting-row'
+import { TwitchBrandIcon, SteamBrandIcon } from '@renderer/components/service-icons'
+import { strongestFile, strategyPlan } from '../../../shared/strategy-check'
+import { downloadMessage } from '@renderer/utils/download-advice'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { toast } from 'sonner'
@@ -24,16 +28,19 @@ import {
 } from '@renderer/utils/ipc'
 import { isAutopickRunning, labAutopickStart } from '@renderer/utils/zapret-lab-api'
 import { useAppConfig } from '@renderer/hooks/use-app-config'
+import { HubModal } from '@renderer/components/hub/modal'
 import { Button } from '@renderer/components/ui/button'
 import ZapretIcon from '@renderer/components/zapret-icon'
 import { cn, formatInstalledVersion, POWER_ON_BANNER_STYLE } from '@renderer/lib/utils'
 import { Segmented } from '@renderer/components/lz'
+import { blockcheckRunning, type BlockcheckHint } from '../../../shared/blockcheck2'
+import { BlockcheckImport, readBlockcheck, useBlockcheck } from '@renderer/components/zapret/blockcheck-import'
 import { ZapretConsole } from '@renderer/components/zapret/zapret-console'
 import { LinuxZapretLists } from '@renderer/components/zapret/linux-lists'
 import { LinuxGameFilterCard } from '@renderer/components/zapret/linux-game-filter'
 import { LinuxZapretBuilder } from '@renderer/components/zapret/linux-builder'
 import { Zapret2Builder } from '@renderer/components/zapret/zapret2-builder'
-import { refreshZapretMeta } from '@renderer/components/zapret/zapret-meta'
+import { refreshGameMode, refreshZapretMeta } from '@renderer/components/zapret/zapret-meta'
 import { useTourTab } from '@renderer/lib/tour-focus'
 import ComponentUpdateDialog from '@renderer/components/component-update-dialog'
 import BasePage from '@renderer/components/base/base-page'
@@ -54,7 +61,7 @@ const TABS: { id: ZapretTab; label: string; icon: React.ComponentType<{ classNam
   { id: 'strategies', label: 'Стратегии', icon: ZapretIcon, hint: 'Каталог: встроенные и свои стратегии, проверка и автоподбор' },
   { id: 'builder', label: 'Конструктор', icon: Hammer, hint: 'Собрать свою стратегию из понятных блоков', win: true },
   { id: 'lists', label: 'Списки', icon: ListChecks, hint: 'Сайты и IP-адреса, которые обрабатывает Zapret' },
-  { id: 'settings', label: 'Настройки', icon: Settings2, hint: 'Служба, Game Filter, IPset, автопилот и игровой режим' }
+  { id: 'settings', label: 'Настройки', icon: Settings2, hint: 'Проверки, Game Filter, IPset, автопилот и игровой режим' }
 ]
 
 const CUSTOM_PREFIX = 'general (LZ '
@@ -86,6 +93,11 @@ const Zapret: React.FC = () => {
   // На macOS конструктора нет — запомненная вкладка «Конструктор» открывает каталог.
   const [engine, setEngine] = useState<'winws.exe' | 'winws2.exe'>()
   const isZapret2 = engine === 'winws2.exe'
+  const [blockcheckOpen, setBlockcheckOpen] = useState(false)
+  const [confirmScores, setConfirmScores] = useState<'all' | 'clear' | 'update' | null>(null)
+  const blockcheck = useBlockcheck(isZapret2)
+  const scanning = isZapret2 && blockcheckRunning(blockcheck)
+  const [blockcheckHints,setBlockcheckHints] = useState(readBlockcheck)
   const [zapret2Base, setZapret2Base] = useState<string>()
   const tab: ZapretTab =
     isMac && tabState === 'builder' ? 'strategies' : tabState
@@ -116,8 +128,22 @@ const Zapret: React.FC = () => {
   const testProgress = useZapretTestStore((s) => s.progress)
   const testReport = useZapretTestStore((s) => s.report)
   const isTestRunning = useZapretTestStore((s) => s.isRunning)
+  const [changingSites, setChangingSites] = useState(false)
+  const required = strategyPlan(zapret?.requiredSites).keys
+  async function setPriority(key: 'steam' | 'twitch', on: boolean): Promise<void> {
+    if (!zapret || changingSites || isTestRunning) return
+    setChangingSites(true)
+    try {
+      const requiredSites = on ? [...required, key] : required.filter(k => k !== key)
+      await patchAppConfig({ zapret: { ...zapret, requiredSites } })
+      const report = await zapretGetStrategyTestResults()
+      useZapretTestStore.getState().set({ report, progress: null })
+    } catch {
+      toast.error('Не удалось обновить набор проверок')
+    } finally { setChangingSites(false) }
+  }
   const isTestStopping = useZapretTestStore((s) => s.stopping)
-  const labBusy = isTestRunning || picking || checking
+  const labBusy = scanning || isTestRunning || picking || checking
   const [catalogAutopickRunning, setCatalogAutopickRunning] = useState(false)
 
   const refreshStrategies = (): void => {
@@ -133,25 +159,32 @@ const Zapret: React.FC = () => {
 
   const runCheckUpdate = async (force = false): Promise<void> => {
     // Баннер просто не появится, если запрос не удался (лимит, нет сети).
-    const info = await zapretCheckUpdate(force).catch(() => null)
+    const info = await zapretCheckUpdate(force).catch((error: unknown) => {
+      if (force) toast.error('Не удалось проверить обновления Zapret', {
+        description: downloadMessage(error), duration: 10000,
+        action: { label: 'Повторить', onClick: () => void runCheckUpdate(true) }
+      })
+      return null
+    })
     setUpdateInfo(info)
-    if (force) {
-      if (!info) toast.error('Не удалось проверить обновления Zapret')
-      else if (info.hasUpdate) toast.info(`Доступна новая версия Zapret — v${info.latest}`)
+    if (force && info) {
+      if (info.hasUpdate) toast.info(`Доступна новая версия Zapret — v${info.latest}`)
       else toast.success('У вас последняя версия Zapret')
     }
   }
 
-  const startTest = (resume = false, file?: string, autoSelect = false): void => {
+  const startTest = (resume = false, file?: string, autoSelect = false, blockcheck?: BlockcheckHint[], recheckAll = false): void => {
     if (useZapretTestStore.getState().isRunning) return
     useZapretTestStore.getState().set({ isRunning: true, progress: { phase: 'starting', strategy: file } })
     if (autoSelect) setCatalogAutopickRunning(true)
-    zapretRunStrategyTest({ resume, file, autoSelect }).then((report) => {
-      if (!autoSelect || report.partial || useZapretTestStore.getState().progress?.phase === 'error') return
+    zapretRunStrategyTest({ resume, file, autoSelect, blockcheck, recheckAll }).then((report) => {
+      const phase = useZapretTestStore.getState().progress?.phase
+      if (!autoSelect || phase === 'stopped' || phase === 'error') return
       if (isZapret2) {
         refreshStrategies()
         return
       }
+      if (report.partial) return
       if (report.bestStrategy) {
         toast.success(`Подобрана стратегия «${displayName(report.bestStrategy)}»`)
         refreshStrategies()
@@ -176,7 +209,12 @@ const Zapret: React.FC = () => {
   const stopTest = (): void => {
     if (!isTestRunning || isTestStopping) return
     useZapretTestStore.getState().set({ stopping: true })
-    zapretStopStrategyTest().catch(() => useZapretTestStore.getState().set({ stopping: false }))
+    zapretStopStrategyTest().catch(() => false).then((accepted) => {
+      if (!accepted) {
+        useZapretTestStore.getState().set({ stopping: false })
+        if (useZapretTestStore.getState().isRunning) toast.info('Остановка не подтверждена. Проверка может уже завершаться.')
+      }
+    })
   }
 
   const resetTestResults = async (): Promise<void> => {
@@ -271,9 +309,13 @@ const Zapret: React.FC = () => {
   }
 
   const startAutopick = (): void => {
+    if (isZapret2 && testReport && testReport.bundleVersion !== zapret?.installedVersion) {
+      setConfirmScores('update')
+      return
+    }
     if (isZapret2) {
       setAutopickOpen(true)
-      startTest(false, undefined, true)
+      startTest(false, undefined, true, blockcheckHints.length ? blockcheckHints : undefined)
       return
     }
     if (isLinux) {
@@ -299,7 +341,7 @@ const Zapret: React.FC = () => {
         : 'Стратегии Flowseal для Linux и проверка сайтов'
     } : t), [])
 
-  const busyReason = isTestRunning
+  const busyReason = scanning ? 'Идёт Blockcheck 2. Ход проверки в настройках Zapret' : isTestRunning
     ? 'Идёт проверка стратегий — подождите или остановите её'
     : picking
       ? 'Идёт автоподбор — подождите или остановите его'
@@ -341,9 +383,13 @@ const Zapret: React.FC = () => {
 
   useEffect(() => {
     void refreshZapretMeta()
+    return window.electron.ipcRenderer.on('gameMode:changed', () => void refreshGameMode())
   }, [])
 
   const ownName = active && active.startsWith(CUSTOM_PREFIX) && active.endsWith(').bat') ? active.slice(CUSTOM_PREFIX.length, -').bat'.length) : null
+  const bestMeasured = isZapret2 && testReport && testReport.bundleVersion === zapret?.installedVersion
+    ? strongestFile(testReport.results, strategies.map(s => s.file), active) : undefined
+  const bestScore = bestMeasured ? testReport?.results[bestMeasured] : undefined
   const activeScore = (active && testReport?.results?.[active]) || null
   const version = (isLinux ? localVersion : zapret?.installedVersion ?? updateInfo?.installed ?? localVersion) ?? null
 
@@ -397,8 +443,31 @@ const Zapret: React.FC = () => {
         onLater={dismissUpdate}
         onClose={() => setUpdateDialogOpen(false)}
       />
+      <HubModal open={!!confirmScores} onClose={() => setConfirmScores(null)}
+        title={confirmScores === 'clear' ? 'Сбросить все баллы?' : confirmScores === 'update' ? 'Сборка Zapret изменилась' : 'Перепроверить все стратегии?'}
+        subtitle={`Стратегий в каталоге · ${strategies.length}`} icon={ListChecks} className="max-w-md"
+        footer={<>
+          <Button size="sm" variant="ghost" onClick={() => setConfirmScores(null)}>Отмена</Button>
+          <Button size="sm" disabled={labBusy} onClick={() => {
+            setConfirmScores(null)
+            if (confirmScores === 'clear') void resetTestResults()
+            else if (confirmScores === 'update') {
+              setAutopickOpen(true)
+              startTest(false, undefined, true, blockcheckHints.length ? blockcheckHints : undefined)
+            } else startTest(false, undefined, false, undefined, true)
+          }}>{confirmScores === 'clear' ? 'Сбросить баллы' : 'Да, проверить все'}</Button>
+        </>}>
+        <p className="text-sm leading-relaxed">
+          {confirmScores === 'clear' ? 'Удалим сохранённые оценки и историю подбора. Ваши стратегии останутся в каталоге.'
+            : confirmScores === 'update' ? 'Оценки получены на другой версии. Для подбора в новой сборке потребуется проверить каталог заново. Это займёт несколько минут.'
+            : 'Обновим оценки по очереди. На время проверки связь может прерываться. Если остановить проверку, у остальных стратегий останутся прежние баллы.'}
+        </p>
+      </HubModal>
       {hasWindowsBuilder && <ZapretAutopickDialog
-        version2={isZapret2 ? { progress: testProgress, stop: stopTest, restart: startAutopick } : undefined} />}
+        version2={isZapret2 ? { progress: testProgress, stopping: isTestStopping, stop: stopTest, restart: startAutopick,
+          openBlockcheck: () => { setTab('settings'); setBlockcheckOpen(true) },
+          choose: file => void pickStrategy(file),
+          enabled: status.state === 'running' } : undefined} />}
       <div className={cn('mx-auto flex w-full max-w-[1080px] flex-col lz-page-gap lz-page-x pb-5', tab === 'strategies' && 'h-full')}>
         <ZapretConsole
           status={status}
@@ -412,7 +481,7 @@ const Zapret: React.FC = () => {
           picking={picking || catalogAutopickRunning}
           catalogAutopick={isLinux || isZapret2}
           testRunning={isTestRunning}
-          checking={checking}
+          checking={checking || scanning}
           version={version}
           update={showBanner && updateInfo?.latest ? { latest: updateInfo.latest } : null}
           onToggle={() => void toggle()}
@@ -421,6 +490,10 @@ const Zapret: React.FC = () => {
             setFocusSignal((n) => n + 1)
           }}
           onAutopick={startAutopick}
+          improvement={bestScore && bestScore.score < 1 ? bestScore : undefined}
+          pickSummary={isZapret2 && !labBusy ? bestScore?.score === 1
+            ? 'Все проверки уже пройдены' : bestScore ? 'Сохранённые баллы останутся' : 'Проверить все и улучшить' : undefined}
+          blockcheckCount={isZapret2 ? blockcheckHints.length : 0}
           onVersions={() => setUpdateDialogOpen(true)}
           onSettings={() => setTab('settings')}
         />
@@ -439,6 +512,7 @@ const Zapret: React.FC = () => {
 
         {tab === 'strategies' && (
           <ZapretCatalog
+            blockcheckBusy={scanning}
             strategies={strategies}
             active={active}
             isMac={!hasWindowsBuilder}
@@ -451,16 +525,19 @@ const Zapret: React.FC = () => {
             testRunning={isTestRunning}
             testStopping={isTestStopping}
             onPick={(f) => void pickStrategy(f)}
-            onStartTest={startTest}
+            onStartTest={(resume,file) => {
+              if (testReport && !file && !resume) setConfirmScores('all')
+              else startTest(resume,file)
+            }}
             onStopTest={stopTest}
-            onResetTest={() => void resetTestResults()}
+            onResetTest={() => setConfirmScores('clear')}
             onChanged={refreshStrategies}
             focusSignal={focusSignal}
           />
         )}
 
         {tab === 'builder' && hasWindowsBuilder && (isZapret2 ? (
-          <Zapret2Builder key={version} disabled={cardsDisabled} initialBase={zapret2Base} onSaved={refreshStrategies} />
+          <Zapret2Builder key={version + '-' + zapret2Base} disabled={cardsDisabled} initialBase={zapret2Base} onSaved={refreshStrategies} />
         ) : <ZapretBuilder disabled={isTestRunning || picking} disabledReason={busyReason} onSaved={refreshStrategies} />)}
         {tab === 'builder' && isLinux &&
           <LinuxZapretBuilder strategies={strategies} disabled={cardsDisabled} onChanged={refreshStrategies} />}
@@ -472,7 +549,7 @@ const Zapret: React.FC = () => {
         {tab === 'settings' && (
           <div className="grid items-start gap-3 lg:grid-cols-2">
             {isLinux ? (<>
-              <section className="rounded-2xl border border-border/70 bg-card p-5">
+              <section data-tour="zapret-linux-service" className="rounded-2xl border border-border/70 bg-card p-5">
                 <h2 className="text-sm font-semibold">Системная служба Linux</h2>
                 <p className="mt-2 text-sm text-muted-foreground">
                   Zapret обрабатывает исходящий трафик этого компьютера. Для управления службой Linux может запросить подтверждение администратора.
@@ -492,6 +569,32 @@ const Zapret: React.FC = () => {
               </>
             ) : (
               <ZapretServiceSettingsCard
+                blockcheck={isZapret2 && <>
+                  <SwitchRow id="zapret-required-twitch" title="Учитывать Twitch" icon={<TwitchBrandIcon />}
+                    desc="Главная Twitch должна открыться, чтобы подбор принял стратегию. Трансляция не проверяется."
+                    checked={required.includes('twitch')} disabled={cardsDisabled || changingSites || !zapret}
+                    onChange={v => void setPriority('twitch', v)} />
+                  <SwitchRow id="zapret-required-steam" title="Учитывать Steam" icon={<SteamBrandIcon />}
+                    desc="Требовать ответ магазина Steam. Игровые серверы не проверяются. У каждого набора проверок своя история."
+                    checked={required.includes('steam')} disabled={cardsDisabled || changingSites || !zapret}
+                    onChange={v => void setPriority('steam', v)} />
+                  <BlockcheckImport
+                    state={blockcheck}
+                    open={blockcheckOpen}
+                    setOpen={setBlockcheckOpen}
+                    saved={blockcheckHints}
+                    onChange={setBlockcheckHints}
+                    disabled={labBusy || pending !== null || installing || catalogAutopickRunning}
+                    onStart={(hints) => {
+                      if (testReport && testReport.bundleVersion !== zapret?.installedVersion) {
+                        setConfirmScores('update')
+                        return
+                      }
+                      setAutopickOpen(true)
+                      startTest(false, undefined, true, hints)
+                    }}
+                  />
+                </>}
                 focusFilters={focusFiltersRef.current}
                 disabled={cardsDisabled}
                 disabledReason={busyReason}

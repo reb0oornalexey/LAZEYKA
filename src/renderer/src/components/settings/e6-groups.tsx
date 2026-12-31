@@ -21,6 +21,7 @@ import {
   Trash2,
   Waypoints
 } from 'lucide-react'
+import { Switch } from '@renderer/components/ui/switch'
 import { Button } from '@renderer/components/ui/button'
 import { Segmented } from '@renderer/components/lz'
 import { POWER_ON_BANNER_STYLE } from '@renderer/lib/utils'
@@ -32,7 +33,7 @@ import {
   formatBytes,
   getCacheInfo,
   getUpdateRoute,
-  listProfileBackups,
+  listProfileBackups, createProfileBackup, previewProfileBackup, type BackupPreview, type OptionalModule,
   resetWindowBounds,
   restoreProfileBackup,
   type CacheItem,
@@ -311,6 +312,19 @@ export const NotifyGroup: React.FC<CfgProps> = ({ cfg, onPatch }) => {
       </SettingsGroup>
 
       <SettingsGroup
+        title="Уведомления компонентов"
+        sub="Колокольчик и системные уведомления"
+        hint="Одинаковые события за минуту объединяются. Отключение компонента не очищает журнал. Ответы поддержки сохраняются отдельно."
+      >
+        <Rows>
+          {([['zapret', 'Zapret'], ['tgws', 'Telegram'], ['incy', 'INCY Proxy'], ['dns', 'DNS'], ['games', 'Игровой режим']] as const).map(([id, title]) =>
+            <SwitchRow key={id} id={'notice-' + id} icon={<MessageSquareText />} title={title}
+              checked={cfg?.notifyComponents?.[id] !== false}
+              onChange={value => onPatch({ notifyComponents: { ...cfg?.notifyComponents, [id]: value } })} />
+          )}
+        </Rows>
+      </SettingsGroup>
+      <SettingsGroup
         data-tour="settings-sub-reminder"
         title="Подписка VPN"
         hint="Напоминание приходит по данным, которые подписка INCY и так присылает при обычном обновлении: дата окончания и остаток трафика. Отдельных запросов нет. Не чаще раза в сутки."
@@ -374,7 +388,7 @@ export const LogDaysRow: React.FC<CfgProps> = ({ cfg, onPatch }) => {
       id="maxLogDays"
       icon={<FileClock />}
       title="Хранить логи"
-      hint="Сколько дней хранить файлы логов. Пригодится, когда автор просит лог за прошлую неделю. Более старые файлы удаляются сразу после изменения и при запуске. 30 дней занимают больше места на диске."
+      hint="Журнал пишется на этом компьютере, даже когда окно скрыто в трее или список на паузе. При лимите 50 МБ в день последние 2 МБ отведены для предупреждений и ошибок. Файлы старше выбранного срока удаляются при смене настройки и при запуске."
       desc={`Логи старше ${d} дн. удаляются`}
       control={
         <Segmented
@@ -472,7 +486,11 @@ function fmtDate(at: number): string {
 /** Группа «Копии перед обновлением». */
 export const BackupsGroup: React.FC<CfgProps> = ({ cfg, onPatch }) => {
   const [list, setList] = useState<ProfileBackup[] | null>(null)
-  const [confirm, setConfirm] = useState<string | null>(null)
+  const [preview,setPreview]=useState<(BackupPreview & {id:string})|null>(null)
+  const [selected, setSelected] = useState<OptionalModule[]>([])
+  const dialog=React.useRef<HTMLDialogElement>(null)
+  const limit=cfg?.backupLimit??3
+  useEffect(()=>{if(preview)dialog.current?.showModal()},[preview])
   const [busy, setBusy] = useState(false)
   useEffect(() => {
     listProfileBackups()
@@ -483,20 +501,21 @@ export const BackupsGroup: React.FC<CfgProps> = ({ cfg, onPatch }) => {
   const restore = async (id: string): Promise<void> => {
     setBusy(true)
     try {
-      const r = await restoreProfileBackup(id)
+      if(!preview)throw new Error("Сравнение устарело")
+      const r = await restoreProfileBackup(id,preview,selected)
       toast.success(r.message || 'Настройки восстановлены', { style: POWER_ON_BANNER_STYLE })
       setTimeout(() => window.location.reload(), 800)
     } catch (e) {
       toast.error('Не удалось восстановить', { description: e instanceof Error ? e.message : String(e) })
       setBusy(false)
-      setConfirm(null)
+      setPreview(null)
     }
   }
   return (
     <SettingsGroup
       data-tour="settings-update-backups"
       title="Копии перед обновлением"
-      hint="Когда вы устанавливаете новую версию LAZEYKA, рядом с настройками сохраняется профиль .lazeyka — тот же, что даёт «Сохранить профиль в файл», без ключей и паролей. Хранятся последние 3. Если после обновления что-то не так — восстановите настройки отсюда."
+      hint="Сохраняются настройки профиля, виджеты главной, лёгкий режим, списки и выбор UDP-файлов Zapret. Для текущей учётной записи шифруются сценарии, подписки и узлы с ключами, настройки INCY, память маршрутов, свои стратегии Zapret 1 и параметры конструктора Zapret 2, исключения доменов, свои DNS и их порядок, настройки «Перед каткой», мини-окна, осадков, стримера и локальной сети. В Windows сохраняются базовый режим Game Filter, игровые порты и запасной список IPset, если он доступен. Временное переключение фильтра для игры в копию не попадает. Пароль локального прокси, ключ пульта, правила брандмауэра, секрет Telegram и установщик в копию не входят."
       sub={list?.length ? `Сохранено копий: ${list.length}` : 'Копий пока нет'}
     >
       <Rows>
@@ -504,12 +523,24 @@ export const BackupsGroup: React.FC<CfgProps> = ({ cfg, onPatch }) => {
           id="backupBeforeUpdate"
           icon={<AlarmClock />}
           title="Сохранять копию настроек перед обновлением"
-          hint="Маленький файл пишется только в момент установки новой версии, в фоне ничего не происходит. Хранятся 3 последние копии, более старые удаляются."
-          desc="Последние 3 копии в папке данных программы"
+          hint="Если запись не удалась, установка остановится. В окне обновления можно изменить выбор для одной установки."
+          desc="Локально · данные INCY и сценарии зашифрованы"
           checked={on}
           onChange={(v) => onPatch({ backupBeforeUpdate: v })}
         />
-        {list && list.length > 0 && <SubHead>Сохранённые копии</SubHead>}
+        <SettingRow id="backupLimit" icon={<ArchiveRestore/>} title="Сколько копий хранить"
+          desc="Старые копии удаляются только после проверки новой"
+          control={<select data-backup-limit aria-label="Сколько копий хранить" className="rounded-xl border border-border bg-background px-3 py-1 text-sm" value={limit}
+            onChange={e=>onPatch({backupLimit:Number(e.target.value)})}>{Array.from({length:30},(_,i)=><option key={i+1} value={i+1}>{i+1}</option>)}</select>}/>
+        <div className="flex items-center justify-between gap-2 px-3 py-2">
+          <SubHead>Сохранённые копии</SubHead>
+          <Button size="sm" variant="outline" data-backup-create disabled={busy} onClick={async()=>{
+            setBusy(true)
+            try{setList(await createProfileBackup());toast.success('Копия сохранена и проверена')}
+            catch(err){toast.error(err instanceof Error?err.message:'Ошибка сохранения')}
+            finally{setBusy(false)}
+          }}>Создать копию</Button>
+        </div>
         {(list ?? []).map((b) => (
           <SettingRow
             key={b.id}
@@ -517,27 +548,66 @@ export const BackupsGroup: React.FC<CfgProps> = ({ cfg, onPatch }) => {
             icon={<ArchiveRestore />}
             title={fmtDate(b.at)}
             desc={`Версия ${b.from}${b.to ? ` → ${b.to}` : ''} · ${formatBytes(b.bytes)}`}
-            control={
-              confirm === b.id ? (
-                <>
-                  <span className="text-[12.5px] font-semibold text-foreground">Заменить текущие настройки?</span>
-                  <Button size="sm" disabled={busy} onClick={() => void restore(b.id)} className="gap-1.5">
-                    {busy && <Loader2 className="size-3.5 animate-spin" />}
-                    Восстановить
-                  </Button>
-                  <Button size="sm" variant="ghost" disabled={busy} onClick={() => setConfirm(null)}>
-                    Отмена
-                  </Button>
-                </>
-              ) : (
-                <Button size="sm" variant="outline" onClick={() => setConfirm(b.id)}>
-                  Восстановить
-                </Button>
-              )
-            }
+            control={<Button size="sm" variant="outline" data-backup-preview disabled={busy} onClick={async()=>{
+              setBusy(true)
+              try{setSelected([]);setPreview({...await previewProfileBackup(b.id),id:b.id})}
+              catch(error){toast.error(error instanceof Error ? error.message : 'Не удалось прочитать или проверить копию')}
+              finally{setBusy(false)}
+            }}>Сравнить</Button>}
           />
         ))}
       </Rows>
+      {preview && <dialog ref={dialog} data-backup-comparison aria-label="Сравнение профиля" onClose={()=>setPreview(null)} onCancel={e=>{if(busy)e.preventDefault()}}
+        className="fixed m-auto w-[680px] max-w-[92vw] max-h-[88vh] overflow-hidden open:flex flex-col rounded-3xl border border-border bg-popover p-0 text-popover-foreground backdrop:bg-black/60">
+        <div className="shrink-0 px-5 pt-4 pb-3 border-b border-border">
+        <h3 className="font-bold text-lg">Восстановление профиля</h3>
+        <p className="mt-1 text-xs text-muted-foreground">Изменений {preview.changes.length + selected.length} · Списков Zapret в копии {preview.lists}</p>
+        </div>
+        <div data-backup-scroll className="min-h-0 overflow-y-auto overscroll-contain px-5 pb-3">
+        {preview.changes.length?<table className="mb-3 w-full table-fixed text-left text-xs [overflow-wrap:anywhere]">
+          <thead className="sticky top-0 bg-popover"><tr className="text-muted-foreground"><th className="w-[36%] py-2">Параметр</th><th className="w-[29%]">Сейчас</th><th>После восстановления</th></tr></thead>
+          <tbody>{preview.changes.map(c=><tr key={c.name+'-'+c.before+'-'+c.after} className="border-t border-border"><td className="py-2 pr-3">{c.name}</td><td className="pr-3">{c.before}</td><td className="text-primary">{c.after}</td></tr>)}</tbody>
+        </table>:!preview.optional?.length && <p className="py-5 text-sm">В сохранённых параметрах отличий нет.</p>}
+        {!!preview.optional?.length && (
+          <section aria-label="Восстановить по выбору" className="my-3 space-y-2">
+            <h4 className="text-sm font-semibold">Восстановить по выбору</h4>
+            {preview.optional.map(item => (
+              <div key={item.key} className="rounded-2xl border border-border bg-foreground/[0.03] p-3 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor={'restore-'+item.key} className="font-semibold">{item.name}</label>
+                  <Switch id={'restore-'+item.key} data-restore-option={item.key}
+                    aria-label={'Восстановить · '+item.name}
+                    checked={selected.includes(item.key)} disabled={busy || item.blocked}
+                    onCheckedChange={on => setSelected(prev => on ? [...prev,item.key] : prev.filter(key => key!==item.key))}/>
+                </div>
+                <div className="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
+                  <span className="text-muted-foreground">Сейчас</span><span>{item.before}</span>
+                  <span className="text-muted-foreground">В копии</span><span className={selected.includes(item.key)?'text-primary':''}>{item.after}</span>
+                </div>
+                <p className="mt-2 text-muted-foreground">{item.key==='zapret2'
+                  ? 'Добавятся только недостающие стратегии, которые можно точно повторить на установленной сборке Zapret 2. Совпадающие имена пропускаются. На время автоподбора восстановление недоступно.'
+                  : item.blocked
+                  ? 'Локальная сеть занята. Чтобы вернуть её настройки, выключите её и откройте сравнение заново.'
+                  : item.key==='lan'
+                    ? 'При следующем включении сети будут действовать порты и разрешения из копии. Автозапуск, ключ пульта, пароль и брандмауэр не изменятся.'
+                    : 'Изменения вступят в силу сразу. Проверьте, какие данные будут видны на трансляции и в статусе Discord.'}</p>
+              </div>
+            ))}
+          </section>
+        )}
+        {preview.changes.some(c=>['Память маршрутов','Zapret 1 · свои стратегии','INCY · настройки и маршруты'].includes(c.name)) && <p className="mb-2 text-xs text-muted-foreground">Из копии добавятся только недостающие записи памяти маршрутов, правила и профили маршрутизации INCY, стратегии Zapret 1. При совпадении сохранятся текущие записи.</p>}
+        {preview.changes.some(c=>c.name==='Сценарии') && <p className="mb-2 text-xs text-muted-foreground">Сценарии из копии заменят свои текущие версии. Остальные сохранятся. {Boolean(preview.watches) && <>Автозапуск по приложениям может сработать сразу. Сценариев с автозапуском — {preview.watches}. </>}{Boolean(preview.hotkeys) && <>Горячих клавиш — {preview.hotkeys}.</>}</p>}
+        <p className="text-xs text-muted-foreground">{preview.ui ? 'Восстановятся также расположение виджетов и лёгкий режим.' : 'В этой копии нет настроек виджетов и лёгкого режима. Они останутся текущими.'} Версия приложения не изменится.</p>
+        {preview.changes.some(c=>c.name.startsWith('DNS ·')) && <p className="mt-2 text-xs text-muted-foreground">Восстановятся сохранённые серверы и их порядок. Добавленные позже серверы сохранятся. Системный DNS не изменится.</p>}
+        {preview.changes.some(c=>c.name==='INCY · исключения доменов') && <p className="mt-2 text-xs text-muted-foreground">Правила с одинаковым ID обновятся. Новые исключения сохранятся. Для применения к активному VPN потребуется переподключение.</p>}
+        {preview.changes.some(c=>c.name==='Осадки') && <p className="mt-2 text-xs text-muted-foreground">Пауза осадков сохранится до включения или следующего запуска приложения.</p>}
+        {preview.changes.some(c=>c.name.startsWith('INCY ·') && c.name!=='INCY · исключения доменов') && <p className="mt-2 text-xs text-muted-foreground">Совпадающие по ID подписки и узлы INCY заменятся вместе с ключами. Остальные сохранятся. Автоподключение и пароль локального прокси останутся текущими. Для применения к активному VPN потребуется переподключение.</p>}
+        </div>
+        <div className="flex shrink-0 justify-end gap-2 border-t border-border px-5 py-3">
+          <Button variant="ghost" size="sm" disabled={busy} onClick={()=>dialog.current?.close()}>Закрыть</Button>
+          <Button disabled={busy||(!preview.changes.length && !selected.length)} size="sm" onClick={()=>void restore(preview.id)}>{busy&&<Loader2 className="size-4 animate-spin"/>}Восстановить</Button>
+        </div>
+      </dialog>}
     </SettingsGroup>
   )
 }

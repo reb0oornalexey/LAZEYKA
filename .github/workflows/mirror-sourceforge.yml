@@ -89,6 +89,15 @@ jobs:
             echo "$repo $tag"
           }
           dl Flowseal/zapret-discord-youtube 'zapret-discord-youtube*.zip'
+          zapret_repo=Flowseal/zapret-discord-youtube
+          preview_tags=$(gh release list -R "$zapret_repo" --limit 20 --json tagName,isDraft,isPrerelease \
+            --jq '.[] | select(.isPrerelease and (.isDraft | not)) | .tagName')
+          while IFS= read -r tag; do
+            [[ "$tag" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ && "$tag" != *..* ]] || continue
+            mkdir -p "out/$zapret_repo/$tag"
+            gh release download "$tag" --repo "$zapret_repo" -D "out/$zapret_repo/$tag" -p 'zapret-discord-youtube*.zip' --skip-existing ||
+              echo "::warning::Не получен ZIP предварительного релиза Zapret $tag"
+          done <<< "$preview_tags"
           dl Flowseal/zapret-mac-discord-youtube '*.zip' '*.tar.gz'
           dl Leadaxe/sing-box-lx '*windows-amd64.zip' '*darwin-*.tar.gz' 'SHA256SUMS'
           dl XTLS/Xray-core 'Xray-windows-64.zip' 'Xray-macos-*.zip'

@@ -1,3 +1,6 @@
+import LxSettings from '@renderer/components/incy/lx-settings'
+import { singBoxFeatures } from '../../../shared/incy-lx'
+import { downloadMessage } from '@renderer/utils/download-advice'
 import { appLabel } from '@renderer/utils/per-app'
 import { Hint } from '@renderer/components/prematch/hint'
 import ConnectionsPanel from '@renderer/components/incy/connections-panel'
@@ -18,6 +21,7 @@ import { SpeedTile } from '@renderer/components/incy/speed-tile'
 import { VelvetOffer } from '@renderer/components/incy/velvet-offer'
 import { SignalBars, ProtocolTag, subUsage, daysText, gb } from '@renderer/components/incy/signal'
 import { LzPanel, LzSectionHead, Segmented, StatChip, EmptyState, type LzTone, type SegmentedItem } from '@renderer/components/lz'
+import { useLiteMode, useWindowHidden } from '@renderer/store/lite-mode'
 import TrafficChip from '@renderer/components/home/traffic-chip'
 import { useLiveTraffic } from '@renderer/components/home/use-live-traffic'
 import {
@@ -91,6 +95,7 @@ import {
   incyClearManualNodes,
   incyGetSubscription,
   incyGetSettings,
+  incySingBoxVersion,
   incyPatchSettings,
   incyImportInput,
   incyGetSubscriptions,
@@ -113,6 +118,7 @@ import {
   incyCaptureRoutingProfile,
   incyGeoCategories,
   incyCheckGeoUpdate,
+  incyInstallGeoUpdate,
   dialogPickImageFile,
   dialogPickWireGuardConf,
   clipboardReadImage,
@@ -857,14 +863,41 @@ const GeoCategoriesCard: React.FC<{
 }> = ({ settings, onUpdate }) => {
   const [catalog, setCatalog] = useState<GeoCategoryInfo[]>([])
   const [geo, setGeo] = useState<GeoUpdateInfo | null>(null)
+  const [geoBusy, setGeoBusy] = useState(true)
+  const [geoError, setGeoError] = useState('')
   const [expanded, setExpanded] = useState(false)
 
   useEffect(() => {
+    let active = true
     void incyGeoCategories().then(setCatalog).catch(() => {})
-    // Cheap and cached upstream; tells the user whether these lists are even
-    // on disk, which is the difference between "switched off" and "missing".
-    void incyCheckGeoUpdate().then(setGeo).catch(() => {})
+    void incyCheckGeoUpdate().then(info => {
+      if (active) setGeo(info)
+    }).catch(error => {
+      if (active) setGeoError(downloadMessage(error))
+    }).finally(() => { if (active) setGeoBusy(false) })
+    return () => { active = false }
   }, [])
+
+  const installDatabases = async (): Promise<void> => {
+    if (geoBusy) return
+    setGeoBusy(true)
+    setGeoError('')
+    try {
+      const result = await incyInstallGeoUpdate()
+      if (result.failed.length) {
+        setGeoError(result.failed.map(f => f.fileName + ' — ' + downloadMessage(f.error)).join(' '))
+      } else if (result.updated.every(item => item.tag)) {
+        toast.success('Гео-базы загружены. Изменения вступят в силу при следующем подключении.')
+      } else {
+        setGeoError('Файлы загружены, но GitHub не подтвердил версию. Повторите обновление позже.')
+      }
+      setGeo(await incyCheckGeoUpdate())
+    } catch (error) {
+      setGeoError(downloadMessage(error))
+    } finally {
+      setGeoBusy(false)
+    }
+  }
 
   const overrides = settings.geoCategoryOverrides ?? {}
   const enabled = (id: string): boolean => overrides[id] !== false
@@ -902,14 +935,18 @@ const GeoCategoriesCard: React.FC<{
       </CardHeader>
 
       <CardContent className={cn('space-y-3', !geoOn && 'opacity-50 pointer-events-none')}>
-        {geo?.missing && (
-          <div className="flex items-start gap-2 p-2.5 rounded-lg border border-st-warn/40 bg-st-warn/10 text-[11px] text-st-warn-text">
-            <HelpCircle className="h-3.5 w-3.5 mt-px shrink-0" />
-            <span>
-              Файлы баз пока не скачаны — правила ниже не применяются. Они загрузятся сами при
-              следующей проверке обновлений.
-            </span>
-          </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button size="sm" variant="outline" disabled={!geoOn || geoBusy} onClick={() => void installDatabases()}>
+            <RefreshCw className={cn('size-3.5', geoBusy && 'animate-spin')} />
+            {geoBusy ? 'Проверяем базы…' : geoError ? 'Повторить загрузку баз' : 'Обновить гео-базы'}
+          </Button>
+          {geo && !geo.ready && <span className="text-xs text-st-warn-text">Для правил нужны обе базы с подтверждённой версией.</span>}
+        </div>
+        {geoError && <p className="text-xs text-st-warn-text" role="status">{geoError}</p>}
+        {!geoError && geo?.databases.some(d => d.checkError) && (
+          <p className="text-xs text-st-warn-text" role="status">
+            Не удалось проверить {geo.databases.filter(d => d.checkError).map(d => d.fileName).join(', ')}. {downloadMessage(geo.databases.find(d => d.checkError)?.checkError)}
+          </p>
         )}
 
         {geo?.databases.map((d) => (
@@ -1350,12 +1387,17 @@ const ServerRow = memo(function ServerRow({
 function useElapsedSeconds(): number {
   const [started] = useState(() => Date.now())
   const [sec, setSec] = useState(0)
+  const hidden = useWindowHidden()
   useEffect(() => {
-    const id = setInterval(() => {
-      setSec(Math.floor((Date.now() - started) / 1000))
-    }, 250)
-    return () => clearInterval(id)
-  }, [started])
+    if (hidden) return
+    const tick = (): void => setSec(Math.floor((Date.now() - started) / 1000))
+    const first = setTimeout(tick, 0)
+    const id = setInterval(tick, 1000)
+    return () => {
+      clearTimeout(first)
+      clearInterval(id)
+    }
+  }, [started, hidden])
   return sec
 }
 
@@ -1411,6 +1453,13 @@ export default function IncyPage(): React.ReactElement {
   const [collapsedSubs, setCollapsedSubs] = useState<Set<string>>(new Set())
   const [removingSub, setRemovingSub] = useState<IncySubscription | null>(null)
   const [settings, setSettings] = useState<IncySettings | null>(null)
+  const [singVersion, setSingVersion] = useState<string>()
+  useEffect(() => {
+    if (activeTab !== 'settings') return
+    let alive = true
+    void incySingBoxVersion().then(v => { if (alive) setSingVersion(v) }).catch(() => undefined)
+    return () => { alive = false }
+  }, [activeTab])
   const storeStatus = useIncyStore((s) => s.status)
   const [status, setStatus] = useState<IncyStatus>(storeStatus)
   const [stats, setStats] = useState<IncyStats | null>(null)
@@ -1469,7 +1518,7 @@ export default function IncyPage(): React.ReactElement {
    * проверка идёт), берём наш. Иначе выбор/подключение во время проверки «сбрасывал» все пинги.
    */
   const pingMemoRef = useRef<Map<string, { latencyMs: number | null; at: number }>>(new Map())
-  const withPingMemo = (list: IncyNode[]): IncyNode[] => {
+  const withPingMemo = React.useCallback((list: IncyNode[]): IncyNode[] => {
     const memo = pingMemoRef.current
     if (memo.size === 0) return list
     const now = Date.now()
@@ -1482,7 +1531,7 @@ export default function IncyPage(): React.ReactElement {
       return { ...n, latencyMs: r.latencyMs, latencyAt: r.at }
     })
     return changed ? out : list
-  }
+  }, [])
   const reloadLists = async (): Promise<void> => {
     const [n, subs, cur] = await Promise.all([incyGetNodes(), incyGetSubscriptions(), incyGetSubscription()])
     setNodes(withPingMemo(n))
@@ -1526,7 +1575,7 @@ export default function IncyPage(): React.ReactElement {
     void ops.start('ping', scope)
   }
 
-  const loadData = async (): Promise<void> => {
+  const loadData = React.useCallback(async (): Promise<void> => {
     try {
       const [n, s, sub, subs, st, stData] = await Promise.all([
         incyGetNodes(),
@@ -1546,16 +1595,18 @@ export default function IncyPage(): React.ReactElement {
       setStatus(st)
       setStats(stData)
     } catch { /* ignore */ }
-  }
+  }, [withPingMemo])
 
   // Подписки обновились в фоне (при запуске / по расписанию) — перечитать.
   useEffect(() => {
     const onChanged = (): void => void loadData()
-    window.electron.ipcRenderer.on('incy:nodesChanged', onChanged)
+    const offNodes = window.electron.ipcRenderer.on('incy:nodesChanged', onChanged)
+    const offData = window.electron.ipcRenderer.on('incy:dataChanged', onChanged)
     return () => {
-      window.electron.ipcRenderer.removeAllListeners('incy:nodesChanged')
+      offNodes()
+      offData()
     }
-  }, [])
+  }, [loadData])
 
   // Провайдер перенёс подписку на новый адрес (заголовок new-url / new-domain).
   useEffect(() => {
@@ -1567,23 +1618,33 @@ export default function IncyPage(): React.ReactElement {
     return () => {
       offMoved()
     }
-  }, [])
+  }, [loadData])
 
+  const hidden = useWindowHidden()
+  const showTraffic = useLiteMode(s => !s.enabled || s.features.traffic)
   useEffect(() => {
     void loadData()
-    const timer = setInterval(() => {
-      if (document.visibilityState === 'hidden') return
-      // Also refresh while stopped when the Statistics tab is open: the totals
-      // and the weekly chart are persisted, so they are worth showing (and
-      // updating after a reset) even with the tunnel down.
-      // Цифры видны только на вкладке «Статистика» — только тогда и спрашиваем.
-      // Пульт на «Главной» показывает трафик сессии — пока VPN подключён.
-      if (activeTab === 'stats' || (activeTab === 'main' && status.state === 'running')) {
-        void incyGetStats().then(setStats).catch(() => {})
-      }
-    }, 3000)
-    return () => clearInterval(timer)
-  }, [activeTab, status.state])
+  }, [activeTab, status.state, loadData])
+
+  // Only live session totals and the statistics page need periodic reads.
+  const pollStats = activeTab === 'stats' || (activeTab === 'main' && status.state === 'running')
+  useEffect(() => {
+    if (hidden || !pollStats) return
+    let disposed = false
+    let timer: ReturnType<typeof setTimeout>
+    const poll = async (): Promise<void> => {
+      try {
+        const next = await incyGetStats()
+        if (!disposed) setStats(next)
+      } catch { /* Keep the last reading. */ }
+      if (!disposed) timer = setTimeout(poll, 3000)
+    }
+    timer = setTimeout(poll, 3000)
+    return () => {
+      disposed = true
+      clearTimeout(timer)
+    }
+  }, [hidden, pollStats])
 
   // "Монитор памяти": the main process measures the cores' RSS and pushes it
   // here every 5 s while the switch is on and a tunnel is up.
@@ -1602,18 +1663,6 @@ export default function IncyPage(): React.ReactElement {
     if (status.state !== 'running' || !settings?.memoryMonitor) setCoreMemory(null)
   }, [status.state, settings?.memoryMonitor])
 
-  // A `lazeyka://import/…` or `lazeyka://routing/…` link changes data behind
-  // the UI's back. The main process announces it; without this the new servers
-  // would only appear after switching tabs.
-  useEffect(() => {
-    window.electron.ipcRenderer.on('incy:dataChanged', () => {
-      void loadData()
-    })
-    return () => {
-      window.electron.ipcRenderer.removeAllListeners('incy:dataChanged')
-    }
-  }, [])
-
   /**
    * Read the clipboard and import whatever is in it, in one press.
    *
@@ -1623,7 +1672,7 @@ export default function IncyPage(): React.ReactElement {
    * field, so nothing is lost and the user can fix it by hand.
    */
   const handlePasteImport = async (): Promise<void> => {
-    let text = ''
+    let text: string
     try {
       text = (await navigator.clipboard.readText()).trim()
     } catch {
@@ -2190,7 +2239,7 @@ export default function IncyPage(): React.ReactElement {
   }, [status.state])
 
   // Живая скорость сети для пульта — только пока VPN подключён и открыта «Главная».
-  const liveTraffic = useLiveTraffic(isConnected && activeTab === 'main')
+  const liveTraffic = useLiveTraffic(showTraffic && !hidden && isConnected && activeTab === 'main')
   const [chain, setChain] = useState<ChainInfo | null>(null)
   const [chainChecking, setChainChecking] = useState(false)
   const checkChainTraffic = async (): Promise<void> => {
@@ -2405,7 +2454,9 @@ export default function IncyPage(): React.ReactElement {
                     <BusyHint disconnecting={pendingAction === 'disconnect'} /> <BusySeconds />
                   </BusyLine>
                 ) : isConnected ? (
-                  status.exitLagActive ? (
+                  status.vpnDiagnostic ? (
+                    <span>{status.activeAdapter && ('TUN ' + (status.activeAdapter === 'dual' ? 'IPv4 + IPv6' : 'IPv4') + '. ')}{status.vpnDiagnostic}</span>
+                  ) : status.exitLagActive ? (
                     'Режим ExitLag: через VPN идут только выбранные приложения, остальное — напрямую.'
                   ) : (
                     <>
@@ -2424,7 +2475,7 @@ export default function IncyPage(): React.ReactElement {
                 ) : hasError ? (
                   <>
                     <span className="text-st-err-text">{status.lastError || 'Сервер не ответил.'}</span>{' '}
-                    Нажмите на клавишу, чтобы попробовать снова, или смените узел.
+                    Подробности доступны в логах INCY.
                   </>
                 ) : nodes.length ? (
                   'Нажмите на клавишу, чтобы подключиться к выбранному узлу. Режим и маршрут можно поменять и потом.'
@@ -2538,7 +2589,7 @@ export default function IncyPage(): React.ReactElement {
                         title={coreMemory.perProcess.map((p) => `${p.name.replace('.exe', '')}: ${formatBytes(p.bytes)}`).join('\n')}
                       />
                     )}
-                    <TrafficChip t={liveTraffic} active={isConnected} className="min-w-[260px] flex-1" />
+                    {showTraffic && <TrafficChip t={liveTraffic} active={isConnected} className="min-w-[260px] flex-1" />}
                   </div>
                 )
               }
@@ -3265,7 +3316,8 @@ export default function IncyPage(): React.ReactElement {
         {/* TAB 3: SETTINGS (Full INCY Options) */}
         {activeTab === 'settings' && settings && (
           <div className="space-y-4">
-            {platform === 'win32' && <IncyCoreUpdates />}
+            {platform === 'win32' && <IncyCoreUpdates onVersion={setSingVersion} />}
+            <LxSettings version={singVersion} settings={settings} node={activeOrSelectedNode} onUpdate={handleUpdateSettings} />
             <NodeChainCard
               onChanged={loadData}
               exitKey={status.activeNodeId || status.selectedNodeId || null}
@@ -3667,6 +3719,12 @@ export default function IncyPage(): React.ReactElement {
                 </div>
 
                 {/* Preferred IP */}
+                <label data-tour="incy-autodiagnostic" className="flex items-center justify-between gap-3 text-sm py-2">
+                  <span>Автодиагностика VPN
+                    <span className="block text-xs text-muted-foreground">После подключения проверять HTTPS через локальный прокси на www.gstatic.com. Узел при этом не меняется.</span>
+                  </span>
+                  <Switch checked={settings.autoDiagnostic !== false} onCheckedChange={(v) => handleUpdateSettings({ autoDiagnostic: v })} />
+                </label>
                 <div data-tour="incy-preferred-ip" className="space-y-1.5 pt-2 border-t border-border/50">
                   <Label className="text-xs font-semibold">
                     Предпочтительный IP{' '}
@@ -4042,33 +4100,60 @@ export default function IncyPage(): React.ReactElement {
                   </p>
                 </div>
 
+                {platform === 'win32' && (
+                  <div data-tour="incy-tun-address" className="space-y-1.5 pt-2 border-t border-border/50">
+                    <Label className="text-sm">Адреса адаптера TUN</Label>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {([['auto', 'Автоматически'], ['ipv4', 'Только IPv4'], ['dual', 'IPv4 + IPv6']] as const).map(([v, label]) => (
+                        <Button key={v} size="sm" aria-pressed={(settings.tunAdapter ?? 'auto') === v}
+                          variant={(settings.tunAdapter ?? 'auto') === v ? 'default' : 'outline'}
+                          onClick={() => handleUpdateSettings({ tunAdapter: v })}>{label}</Button>
+                      ))}
+                    </div>
+                    <p className="text-xs text-muted-foreground">
+                      {settings.tunAdapter === 'ipv4'
+                        ? 'Режим для сетей без внешнего IPv6. Локальный ::1 может стать недоступен. В сети с IPv6 выберите автоматический режим.'
+                        : settings.tunAdapter === 'dual'
+                          ? 'Windows должна назначить оба адреса. Автоматический повтор отключён.'
+                          : 'Если IPv6 недоступен, TUN сразу использует IPv4. При ошибке назначения IPv6 возможен один повтор с учётом настроек защиты.'}
+                    </p>
+                  </div>
+                )}
                 <div data-tour="incy-tun-stack" className="space-y-1.5 pt-2 border-t border-border/50">
                   <Label className="text-sm">Сетевой стек TUN</Label>
-                  <div className="grid grid-cols-3 gap-1.5">
-                    {([
-                      { v: 'mixed', l: 'Смешанный' },
-                      { v: 'system', l: 'Системный' },
-                      { v: 'gvisor', l: 'gVisor' }
-                    ] as const).map((o) => (
-                      <Button
-                        key={o.v}
-                        size="sm"
-                        variant={(settings.tunStack ?? 'mixed') === o.v ? 'default' : 'outline'}
-                        onClick={() => handleUpdateSettings({ tunStack: o.v })}
-                        className="text-xs h-7"
-                      >
-                        {o.l}
-                      </Button>
-                    ))}
-                  </div>
-                  <p className="text-[11px] text-muted-foreground">
-                    {(settings.tunStack ?? 'mixed') === 'mixed'
-                      ? 'Рекомендуется. TCP через стек Windows (быстрее), UDP через gVisor (стабильнее).'
-                      : settings.tunStack === 'system'
-                        ? 'Всё через стек Windows: быстрее всего, но сторонний брандмауэр или антивирус может мешать.'
-                        : 'Всё внутри приложения: больше нагрузка на процессор, зато работает там, где другие варианты не заработали.'}{' '}
-                    Только для режима TUN.
-                  </p>
+                  {singBoxFeatures(singVersion).nativeTun ? (
+                    <p className="text-xs text-muted-foreground">
+                      Используется встроенный стек sing-tun. При возврате на ядро 1.14 восстановится ваш прежний выбор.
+                    </p>
+                  ) : (
+                    <>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {([
+                          { v: 'mixed', l: 'Смешанный' },
+                          { v: 'system', l: 'Системный' },
+                          { v: 'gvisor', l: 'gVisor' }
+                        ] as const).map((o) => (
+                          <Button
+                            key={o.v}
+                            size="sm"
+                            variant={(settings.tunStack ?? 'mixed') === o.v ? 'default' : 'outline'}
+                            onClick={() => handleUpdateSettings({ tunStack: o.v })}
+                            className="text-xs h-7"
+                          >
+                            {o.l}
+                          </Button>
+                        ))}
+                      </div>
+                      <p className="text-[11px] text-muted-foreground">
+                        {(settings.tunStack ?? 'mixed') === 'mixed'
+                          ? 'Рекомендуется. TCP через стек Windows (быстрее), UDP через gVisor (стабильнее).'
+                          : settings.tunStack === 'system'
+                            ? 'Всё через стек Windows: быстрее всего, но сторонний брандмауэр или антивирус может мешать.'
+                            : 'Всё внутри приложения: больше нагрузка на процессор, зато работает там, где другие варианты не заработали.'}{' '}
+                        Только для режима TUN.
+                      </p>
+                    </>
+                  )}
                 </div>
 
                 <MtuPicker settings={settings} onUpdate={handleUpdateSettings} />

@@ -2,8 +2,8 @@ import { useEffect, useRef } from 'react'
 import { useWeather } from '@renderer/lib/weather-store'
 import type { WeatherState } from '../../../../shared/weather'
 
-export function WeatherLayer(): React.JSX.Element | null {
-  const active = useWeather((state) => state.active && state.settings.scope === 'app')
+export function WeatherLayer({ paused }: { paused: boolean }): React.JSX.Element | null {
+  const active = useWeather((state) => !paused && state.active && state.settings.scope === 'app')
   const canvas = useRef<HTMLCanvasElement>(null)
 
   useEffect(() => {

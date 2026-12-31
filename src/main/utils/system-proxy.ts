@@ -51,7 +51,7 @@ function toAsciiMask(entry: string): string {
   const m = /^(\*\.)?(.+)$/.exec(entry.trim())
   if (!m) return entry
   const [, star = '', host] = m
-  if (!/[^\x00-\x7f]/.test(host)) return entry.trim()
+  if (!/[\u0080-\uFFFF]/.test(host)) return entry.trim()
   return star + (domainToASCII(host) || host)
 }
 

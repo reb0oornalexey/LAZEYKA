@@ -14,9 +14,9 @@ import {
   RotateCcw,
   Save,
   Square,
-  Youtube,
   Cloud
 } from 'lucide-react'
+import { YouTubeBrandIcon } from '@renderer/components/service-icons'
 import { Button } from '@renderer/components/ui/button'
 import { Input } from '@renderer/components/ui/input'
 import { Switch } from '@renderer/components/ui/switch'
@@ -340,7 +340,7 @@ const ZapretBuilder: React.FC<Props> = ({ disabled, disabledReason, onSaved }) =
   const blocks: { key: 'quic' | 'discordVoice' | 'cloudflare' | 'game'; icon: React.ReactNode; title: string; text: string; on: boolean; set: (v: boolean) => void }[] = [
     {
       key: 'quic',
-      icon: <Youtube />,
+      icon: <YouTubeBrandIcon />,
       title: 'QUIC и YouTube',
       text: 'UDP 443 — быстрый протокол YouTube и Google в браузере: подделка перед первым пакетом.',
       on: model.quic.enabled,

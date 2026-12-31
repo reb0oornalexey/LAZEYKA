@@ -14,6 +14,6 @@ interface LazeykaIpcRenderer {
 declare global {
   interface Window {
     electron: { ipcRenderer: LazeykaIpcRenderer }
-    api: { platform: NodeJS.Platform }
+    api: { platform: NodeJS.Platform; arch: string }
   }
 }

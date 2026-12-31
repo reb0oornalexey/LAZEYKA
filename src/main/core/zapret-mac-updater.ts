@@ -81,7 +81,7 @@ export async function checkMacUpdate(force = false): Promise<MacUpdateInfo> {
   try {
     release = await fetchLatestGithubRelease(ZAPRET_MAC_REPO)
   } catch (e) {
-    throw new Error(`Не удалось проверить обновления: ${e instanceof Error ? e.message : String(e)}`)
+    throw new Error(`Не удалось проверить обновления: ${e instanceof Error ? e.message : String(e)}`, { cause: e })
   }
   const tag = release.tag_name ?? release.name ?? ''
   const latest = tag.replace(/^v/i, '').trim() || undefined
@@ -157,7 +157,7 @@ export async function installMacUpdate(
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
     buf = Buffer.from(await res.arrayBuffer())
   } catch (e) {
-    throw new Error(`Не удалось скачать архив: ${e instanceof Error ? e.message : String(e)}`)
+    throw new Error(`Не удалось скачать архив: ${e instanceof Error ? e.message : String(e)}`, { cause: e })
   }
   const digest = await expectedDigest(tag)
   if (digest && createHash('sha256').update(buf).digest('hex') !== digest) {

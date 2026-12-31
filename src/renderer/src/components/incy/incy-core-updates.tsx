@@ -1,3 +1,4 @@
+import { downloadMessage } from '@renderer/utils/download-advice'
 import { useEffect, useState } from 'react'
 import { Cpu, Download, History, RefreshCw, Workflow } from 'lucide-react'
 import { toast } from 'sonner'
@@ -15,7 +16,7 @@ import {
 
 const CORES = [{ id: 'sing-box', label: 'sing-box' }, { id: 'xray', label: 'Xray' }] as const
 
-export default function IncyCoreUpdates(): React.JSX.Element {
+export default function IncyCoreUpdates({ onVersion }: { onVersion: (version: string) => void }): React.JSX.Element {
   const [states, setStates] = useState<IncyCoreUpdate[]>([])
   const [checking, setChecking] = useState(false)
   const [error, setError] = useState<string>()
@@ -26,9 +27,12 @@ export default function IncyCoreUpdates(): React.JSX.Element {
     setChecking(true)
     setError(undefined)
     try {
-      setStates(await incyCheckCoreUpdates())
+      const next = await incyCheckCoreUpdates()
+      setStates(next)
+      const version = next.find(core => core.id === 'sing-box')?.installed
+      if (version) onVersion(version)
     } catch (error) {
-      setError(error instanceof Error ? error.message : String(error))
+      setError(downloadMessage(error))
     } finally {
       setChecking(false)
     }
@@ -74,6 +78,7 @@ export default function IncyCoreUpdates(): React.JSX.Element {
                 <>
                   {state.installed ? `Версия ${state.installed}` : state.present ? 'Версия не определена' : 'Ядро отсутствует'}
                   {update && <span className="ml-1.5 text-primary">→ {state.latest}</span>}
+                  {state.checkError && <span className="block text-st-warn-text">Проверка не удалась. {downloadMessage(state.checkError)}</span>}
                   {state.pinned && <span className="ml-1.5">Версия закреплена</span>}
                 </>
               ) : undefined}

@@ -26,21 +26,14 @@ fs.cpSync(path.join(rootDir, 'out'), path.join(stagingDir, 'out'), { recursive: 
 // js-yaml, crypto-js, axios, ws, is-cidr and is-ip — none of which appear in
 // a single import anywhere in src/. They were copied into every app.asar for
 // nothing.
-const prodPackages = [
-  '@electron-toolkit',
-  'adm-zip',
-  'yaml',
-  'electron-window-state'
-]
+const prodPackages = ['@electron-toolkit/utils', 'adm-zip', 'yaml']
 
 const stagingNm = path.join(stagingDir, 'node_modules')
 fs.mkdirSync(stagingNm, { recursive: true })
 
 for (const pkg of prodPackages) {
   const srcPkg = path.join(rootDir, 'node_modules', pkg)
-  if (fs.existsSync(srcPkg)) {
-    fs.cpSync(srcPkg, path.join(stagingNm, pkg), { recursive: true, dereference: true })
-  }
+  fs.cpSync(srcPkg, path.join(stagingNm, pkg), { recursive: true, dereference: true })
 }
 
 // 4. Pack into app.asar

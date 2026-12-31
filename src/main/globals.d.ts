@@ -6,3 +6,4 @@
  *  so every installer (and every dev rebuild) gets its own value. The TG WS
  *  secret regeneration logic in `src/main/config/app.ts` keys off this. */
 declare const __BUILD_ID__: string
+declare const __WINTUN_SHA256__: string

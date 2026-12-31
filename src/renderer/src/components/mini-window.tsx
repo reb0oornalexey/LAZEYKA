@@ -309,7 +309,7 @@ export default function MiniWindow(): React.ReactElement {
           <span className="flex items-center justify-between">
             <span className="font-semibold tabular-nums">{last == null ? 'нет ответа' : `${Math.round(last)} мс`}</span>
             <span className={cn('tabular-nums', lossPct > 0 ? 'text-st-warn-text' : 'text-muted-foreground')}>
-              потери {lossPct < 10 && lossPct > 0 ? lossPct.toFixed(1) : Math.round(lossPct)}%
+              без ответа {samples.length===lost?'—':(lossPct < 10 && lossPct > 0 ? lossPct.toFixed(1) : Math.round(lossPct))+'%'}
             </span>
           </span>
         ) : (

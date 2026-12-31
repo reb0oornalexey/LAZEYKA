@@ -1,3 +1,4 @@
+import { useWindowHidden } from '@renderer/store/lite-mode'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { CircleHelp, Eye, EyeOff, Loader2, MonitorSmartphone, Network, Pencil } from 'lucide-react'
 import { QRCodeSVG } from 'qrcode.react'
@@ -43,14 +44,13 @@ export function HotspotCard({ platform, state }: { platform: string; state: LanS
   }, [platform, read])
 
   // Число клиентов обновляется раз в 8 секунд, только пока раздача включена и окно видно.
+  const hidden = useWindowHidden()
   const on = info?.on ?? false
   useEffect(() => {
-    if (!on) return
-    const t = setInterval(() => {
-      if (document.visibilityState === 'visible' && !busy) void read()
-    }, 8000)
+    if (!on || hidden || busy) return
+    const t = setInterval(() => void read(), 8000)
     return () => clearInterval(t)
-  }, [on, busy, read])
+  }, [on, hidden, busy, read])
 
   const run = async (arg: { on?: boolean; ssid?: string; password?: string }): Promise<void> => {
     setBusy(true)

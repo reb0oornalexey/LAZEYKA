@@ -1,3 +1,10 @@
+import { trackActivity } from './activity'
+import { applySingBoxSchema } from './incy-core-compat'
+import { applyLxProfile, lxRoot } from './incy-lx-profile'
+import { currentReading, samePingTarget } from './incy-measurements'
+import { watchedVpnMatchers, recordVpnPatterns } from './scenario-watch'
+import { inspectWindowsIpv6 } from './incy-ipv6'
+import { canRetryV4, diagnoseStart } from './incy-diagnostics'
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { emitServiceStatusChanged } from '../utils/status-bus'
 import { writeFileAtomic } from '../utils/atomic-write'
@@ -9,7 +16,7 @@ import os from 'node:os'
 import dns from 'node:dns'
 import { randomBytes } from 'node:crypto'
 import { domainToASCII } from 'node:url'
-import { ChildProcess, spawn } from 'node:child_process'
+import { ChildProcess, execFile, spawn } from 'node:child_process'
 import { BrowserWindow } from 'electron'
 import {
   binName,
@@ -29,6 +36,7 @@ import {
   chainEligibility,
   buildChainOutbounds,
   setChainSession,
+  getChainSession,
   type IncyTopology
 } from './incy-topology'
 import { buildXrayConfig } from './incy-xray'
@@ -69,7 +77,8 @@ import {
   type IncyStatsSnapshot
 } from './incy-stats'
 import { getHwidHeaders } from './incy-hwid'
-import { showSystemNotification } from '../utils/notifications'
+import { componentNotifier } from '../utils/notifications'
+const showSystemNotification = componentNotifier('incy')
 import { isMacTelegramEntry, macEntriesRegex, normalizeMacPerAppList } from '../utils/mac-apps'
 import { getAllBypassDomains } from './split-tunneling'
 import { adapterDnsForTunnel } from './dns-doh'
@@ -87,7 +96,8 @@ import { hasLinuxTun, LINUX_TUN_NAME, LINUX_TUN_TABLE, startLinuxTun } from './i
 import { logToFile } from '../utils/file-logger'
 import { registerChild, unregisterChild, registeredPids } from '../utils/child-registry'
 import { getAppConfig } from '../config'
-import { httpViaCore, physicalSourceIp, tcpRtt, icmpRtt, socksConnect } from './core-probe'
+import { bestResponsive } from './node-quality'
+import { probeNodeQuality, httpViaCore, physicalSourceIp, tcpRtt, icmpRtt, socksConnect } from './core-probe'
 import tls from 'node:tls'
 import {
   MacServiceRequiredError,
@@ -104,7 +114,7 @@ export interface IncyNode {
   id: string
   name: string
   description?: string
-  protocol: 'vless' | 'vmess' | 'trojan' | 'shadowsocks' | 'hysteria2' | 'wireguard'
+  protocol: 'vless' | 'vmess' | 'trojan' | 'shadowsocks' | 'hysteria2' | 'wireguard' | 'masque' | 'group'
   server: string
   port: number
   uuid?: string
@@ -405,6 +415,8 @@ export interface IncySettings {
   /** Сам переподключаться, если VPN оборвался не по команде пользователя. */
   reconnectOnDrop?: boolean
   /** Сетевой стек TUN sing-box: mixed (по умолчанию), system или gvisor. */
+  autoDiagnostic?: boolean
+  tunAdapter?: 'auto' | 'ipv4' | 'dual'
   tunStack?: 'mixed' | 'system' | 'gvisor'
   /** MTU TUN-адаптера; 0 — значение sing-box по умолчанию. */
   tunMtu?: number
@@ -435,6 +447,8 @@ export interface IncySettings {
   xudpConcurrency: number
   xudpProxy443: 'reject' | 'allow'
   sniffing: boolean
+  lxOptions?: import('../../shared/incy-lx').LxOptions
+  wireguardFastFail?: boolean
   perAppProxy: boolean
   perAppMode?: 'proxy_only' | 'bypass_only'
   perAppProcesses?: string[]
@@ -450,7 +464,7 @@ export interface IncySettings {
   routeAutoConnectBest?: boolean
   /** Автопереключение: узел рвёт соединения / DNS молчит → переход на рабочий узел. */
   autoFailover?: boolean
-  /** Оптимизатор: добавлять IP игрового сервера в список Zapret (по умолчанию — да). */
+  /** Добавлять IP сервера при вставке только по явному выбору пользователя. */
   optimizerAddToZapret?: boolean
   /** Узлы, запрещённые для автовыбора (ключ «имя|сервер:порт» — переживает обновление подписки). */
   autoSelectExcludedKeys?: string[]
@@ -505,6 +519,8 @@ export const DEFAULT_INCY_SETTINGS: IncySettings = {
   autoConnect: false,
   killSwitch: false,
   reconnectOnDrop: true,
+  autoDiagnostic: true,
+  tunAdapter: 'auto',
   tunStack: 'mixed',
   tunMtu: 0,
   ignoreProviderSettings: false,
@@ -548,6 +564,7 @@ export const DEFAULT_INCY_SETTINGS: IncySettings = {
   xudpConcurrency: 16,
   xudpProxy443: 'reject',
   sniffing: true,
+  wireguardFastFail: false,
   perAppProxy: false,
   perAppMode: 'proxy_only',
   perAppProcesses: [],
@@ -585,6 +602,8 @@ export interface IncyStatus {
   state: 'stopped' | 'running' | 'connecting' | 'error'
   coreTopology?: 'SINGBOX_ONLY' | 'XRAY_ONLY' | 'CHAINED'
   /** VPN оборвался, Kill Switch держит закрытым трафик, шедший через VPN. */
+  vpnDiagnostic?: string
+  activeAdapter?: 'ipv4' | 'dual'
   killSwitchActive?: boolean
   /** VPN оборвался, идёт автоматическое переподключение. */
   recovering?: boolean
@@ -607,6 +626,7 @@ export interface IncyStatus {
   exitLagActive?: boolean
   /** Приложения, которые в этой сессии идут через туннель (ExitLag). */
   exitLagApps?: string[]
+  scenarioRuleCount?: number
 }
 
 let child: ChildProcess | null = null
@@ -631,6 +651,12 @@ export function broadcastStatus(next?: Partial<IncyStatus>): IncyStatus {
   if (next) {
     queueMicrotask(emitServiceStatusChanged)
     currentStatus = { ...currentStatus, ...next }
+    trackActivity('incy',currentStatus.state==='running')
+    trackActivity('exitlag',currentStatus.state==='running' && !!currentStatus.exitLagActive)
+    if (next.state && next.state !== 'running') {
+      currentStatus.vpnDiagnostic = undefined
+      currentStatus.activeAdapter = undefined
+    }
     // Любое состояние, кроме «работает»/«подключается», закрывает сессию
     // ExitLag — иначе индикатор в сайдбаре остался бы гореть после обрыва.
     // Рабочее подключение снимает флаги Kill Switch / переподключения.
@@ -646,6 +672,7 @@ export function broadcastStatus(next?: Partial<IncyStatus>): IncyStatus {
     if (next.state && next.state !== 'running' && next.state !== 'connecting') {
       currentStatus.exitLagActive = false
       currentStatus.exitLagApps = []
+      currentStatus.scenarioRuleCount = recordVpnPatterns([])
       exitLagLogTagging = false
     }
   }
@@ -784,8 +811,6 @@ export function appendLog(line: string, customSource?: CoreSource): void {
     recentLines.set(key, { at: now, skipped: 0 })
     if (seen && seen.skipped > 0) text = `${clean}  (+${seen.skipped} таких же строк скрыто)`
   }
-  ringLogs.push(`[${ts}] ${text}`)
-  if (ringLogs.length > MAX_LOG_LINES) ringLogs.shift()
 
   // Обрыв соединения со стороны локального приложения (вкладку закрыли,
   // клиент отменил запрос) sing-box пишет с уровнем ERROR, хотя это штатная
@@ -818,8 +843,10 @@ export function appendLog(line: string, customSource?: CoreSource): void {
     payload: text
   }
 
-  logToFile(entry)
-  broadcastLogEntry(entry)
+  const safe = logToFile(entry)
+  ringLogs.push(`[${ts}] ${safe.payload}`)
+  if (ringLogs.length > MAX_LOG_LINES) ringLogs.shift()
+  broadcastLogEntry(safe)
 }
 
 export function getIncyLogs(): string[] {
@@ -960,6 +987,8 @@ const TUNNEL_SETTING_KEYS: ReadonlySet<string> = new Set([
   'chainEntryNodeId',
   'connectionMode',
   'sniffing',
+  'lxOptions',
+  'wireguardFastFail',
   'hijackDns',
   'blockUdp',
   'extraBypassAddresses',
@@ -970,6 +999,7 @@ const TUNNEL_SETTING_KEYS: ReadonlySet<string> = new Set([
   'preferredIp',
   'verboseCoreLog',
   'idleTimeoutSec',
+  'tunAdapter',
   'tunStack',
   'tunMtu',
   // Раньше смена этих настроек сохранялась, но до переподключения вручную не
@@ -1018,6 +1048,36 @@ let sessionTunnelSig: string | null = null
  * соединения (голос в TeamSpeak/Discord, игра) не рвутся.
  */
 let sessionHotExitLag = false
+let watchedVpnPatterns: string[] = []
+let watchRulesPending = false
+
+export function setWatchedVpnApps(apps: string[]): void {
+  const next = watchedVpnMatchers(apps, process.platform)
+  if (JSON.stringify(next) === JSON.stringify(watchedVpnPatterns)) return
+  watchedVpnPatterns = next
+  if (isConnecting) {
+    watchRulesPending = true
+    return
+  }
+  refreshWatchedVpnRules()
+}
+
+function refreshWatchedVpnRules(): void {
+  watchRulesPending = false
+  if (currentStatus.state !== 'running') return
+  if (!sessionHotExitLag) {
+    appendLog('Сценарии · правила приложений доступны при следующем подключении TUN.')
+    return
+  }
+  try {
+    const rs = buildExitLagRuleSets(loadIncySettings())
+    // Only the VPN set changed. Never reapply tunnel settings or overwrite the direct set.
+    writeFileAtomic(exitLagRuleSetPath('vpn'), JSON.stringify({ version: 2, rules: rs.vpn }, null, 1))
+    broadcastStatus({ scenarioRuleCount: recordVpnPatterns(rs.scenarioPatterns) })
+  } catch {
+    appendLog('Сценарии · не удалось обновить правила приложений. Переподключите VPN вручную.')
+  }
+}
 /**
  * В сессии есть сервер `system-dns` (DNS сетевого адаптера пользователя) для
  * трафика мимо VPN в режиме ExitLag. Если ExitLag включили на лету в сессии
@@ -1034,7 +1094,7 @@ let sessionMode: 'tun' | 'system_proxy' | 'only_proxy' | null = null
 const PER_APP_KEYS = ['perAppProxy', 'perAppMode', 'perAppProcesses']
 
 /** Режим подключения, который выберет connect для этих настроек (ExitLag всегда поднимает TUN). */
-function effectiveConnectionMode(s: IncySettings): 'tun' | 'system_proxy' | 'only_proxy' {
+export function effectiveConnectionMode(s: IncySettings): 'tun' | 'system_proxy' | 'only_proxy' {
   const list = normalizePerAppList(s.perAppProcesses)
   const whitelist = Boolean(s.perAppProxy) && s.perAppMode !== 'bypass_only'
   const perAppActive = whitelist || (Boolean(s.perAppProxy) && list.length > 0)
@@ -1092,13 +1152,14 @@ function exitLagRuleSetPath(kind: 'vpn' | 'direct'): string {
  *  - exitlag-vpn    → outbound proxy (приложения из белого списка);
  *  - exitlag-direct → outbound direct (всё остальное в белом списке, либо
  *    приложения-исключения в режиме «Все, кроме выбранных»).
- * ExitLag выключен — оба файла ничего не ловят, работает route.final.
+ * Без ExitLag правила сценариев продолжают работать, остальное обрабатывает route.final.
  */
 function buildExitLagRuleSets(s: IncySettings): {
   vpn: Record<string, unknown>[]
   direct: Record<string, unknown>[]
   whitelist: boolean
   list: string[]
+  scenarioPatterns: string[]
 } {
   const list = normalizePerAppList(s.perAppProcesses)
   const whitelist = Boolean(s.perAppProxy) && s.perAppMode !== 'bypass_only'
@@ -1111,8 +1172,12 @@ function buildExitLagRuleSets(s: IncySettings): {
   }
   // Всё, что не из списка (и пакеты, чей процесс не определился, и ping), —
   // напрямую. Подробности — exitLagRuleSetRules.
-  const rules = exitLagRuleSetRules({ perAppProxy: Boolean(s.perAppProxy), whitelist, processRegexes: regexes })
-  return { ...rules, whitelist: Boolean(s.perAppProxy) && whitelist, list }
+  const scenarioPatterns = s.perAppProxy && !whitelist ? [] : watchedVpnPatterns
+  const rules = exitLagRuleSetRules({
+    perAppProxy: Boolean(s.perAppProxy), whitelist, processRegexes: regexes,
+    scenarioPatterns
+  })
+  return { ...rules, scenarioPatterns, whitelist: Boolean(s.perAppProxy) && whitelist, list }
 }
 
 function writeExitLagRuleSets(s: IncySettings): ReturnType<typeof buildExitLagRuleSets> {
@@ -1121,6 +1186,7 @@ function writeExitLagRuleSets(s: IncySettings): ReturnType<typeof buildExitLagRu
   // version 3 понимают sing-box 1.11+; 1.10 — версию 2 (поля те же).
   writeFileAtomic(exitLagRuleSetPath('vpn'), JSON.stringify({ version: 2, rules: rs.vpn }, null, 1))
   writeFileAtomic(exitLagRuleSetPath('direct'), JSON.stringify({ version: 2, rules: rs.direct }, null, 1))
+  currentStatus.scenarioRuleCount = recordVpnPatterns(rs.scenarioPatterns)
   return rs
 }
 
@@ -1132,6 +1198,8 @@ function hotApplyExitLag(s: IncySettings): void {
   sessionTunnelSig = tunnelSig(s, true)
   if (!s.perAppProxy) {
     appendLog('ExitLag выключен на лету — весь трафик снова идёт через VPN, туннель не переподключался.')
+  } else if (rs.whitelist && rs.scenarioPatterns.length) {
+    appendLog('ExitLag · приложений в списке ' + rs.list.length + ' · правил сценариев ' + rs.scenarioPatterns.length, 'exitlag')
   } else if (rs.whitelist) {
     appendLog(
       rs.list.length > 0
@@ -1197,13 +1265,15 @@ export function isNodeAllowedForAuto(n: IncyNode, s: IncySettings): boolean {
 const failedNodeUntil = new Map<string, number>()
 let failoverRunning = false
 let lastFailoverAt = 0
+// Continue from the next exit if none of the last three could be confirmed.
+let nextChainCandidate: { entry: string; from: string; id: string } | null = null
 
 /**
  * Переключиться на рабочий узел. Кандидаты — только разрешённые правилами
- * автовыбора. Сначала быстрый замер задержки, затем трём лучшим — настоящий
- * запрос через узел: переходим на первый, через который трафик реально идёт.
+ * автовыбора. Сравниваем долю ответов, медиану и размах трёх запросов.
+ * В цепочке проверяем выходы только через вход, без прямого TCP-замера.
  */
-async function runFailover(reason: string, force = false): Promise<void> {
+async function runFailover(reason: string, force = false): Promise<string | undefined> {
   const s = loadIncySettings()
   if ((!s.autoFailover && !force) || failoverRunning || isConnecting) return
   if (currentStatus.state !== 'running' || !currentStatus.activeNodeId) return
@@ -1211,71 +1281,132 @@ async function runFailover(reason: string, force = false): Promise<void> {
   failoverRunning = true
   lastFailoverAt = Date.now()
   const from = currentStatus.activeNodeId
+  const epoch = connectEpoch
+  const generation = childGeneration
+  const selected = currentStatus.selectedNodeId
+  const valid = (): boolean =>
+    epoch === connectEpoch && generation === childGeneration && !isConnecting &&
+    currentStatus.state === 'running' && currentStatus.activeNodeId === from &&
+    currentStatus.selectedNodeId === selected
+  const url = validPingUrl(s.pingTestUrl) ? s.pingTestUrl.trim() : PING_TEST_URL_DEFAULT
   try {
     const nodes = loadIncyNodes()
     const fromNode = nodes.find((n) => n.id === from)
     const fromName = fromNode?.name ?? from
-    // Сначала проверяем сам узел: DNS-таймауты бывают и у провайдера
-    // (local-dns ходит напрямую). Раньше исправный узел помечался сломанным,
-    // туннель рвался, и так по кругу каждые две минуты.
+    const entry = s.chainEntryNodeId ? nodes.find(n => n.id === s.chainEntryNodeId) : undefined
+    const session = getChainSession()
+    const skip = (message: string): string => {
+      appendLog('Автопереключение отменено. ' + message)
+      return message
+    }
+    if (s.routingMode === 'direct') return skip('Выбран прямой маршрут без VPN.')
+    if (tunnelOutdated())
+      return skip('Настройки подключения изменились. Примените их перед проверкой.')
+    if (s.chainEntryNodeId && (!entry || !session?.applied ||
+      session.entryNodeId !== entry.id || session.exitNodeId !== from))
+      return skip('Активная цепочка не совпадает с выбранной. Проверьте узел входа.')
+    type Chain = NonNullable<Parameters<typeof probeNodeQuality>[3]>
+    const route = (n: IncyNode): Chain | null | undefined => {
+      if (!entry) return undefined
+      const topology = planTopology(n, { ...s, connectionMode: effectiveConnectionMode(s) }, isXrayAvailable())
+      const verdict = chainEligibility(n, entry, topology, s)
+      if (!verdict.ok || !verdict.core || (verdict.core === 'xray' && !topology.needsXray)) return null
+      return { entry, core: verdict.core }
+    }
+
+    // One successful control response is enough to avoid breaking a working
+    // session. A failed local probe launch is not evidence of an outage.
     if (fromNode) {
-      const alive = await httpViaCore(fromNode, s.pingTestUrl || 'https://www.gstatic.com/generate_204', 'HEAD', 6000)
-      if (alive != null) {
-        appendLog(`Автопереключение отменено: «${fromName}» отвечает (${alive} мс), сбой не в узле (${reason}).`)
-        return
-      }
+      const chain = route(fromNode)
+      if (chain === null) return skip('Не удалось воспроизвести текущую цепочку.')
+      const current = await probeNodeQuality(fromNode, url, valid, chain, 'availability')
+      if (!valid()) return
+      if (!current.sent) return skip('Не удалось запустить проверку текущего маршрута.')
+      if (current.received)
+        return skip('«' + fromName + '» отвечает' + (entry ? ' через входной узел' : '') +
+          ' (' + current.received + ' из ' + current.sent + '). Сбой не подтверждён (' + reason + ').')
     }
-    // Ключ по имени/адресу, а не по id: id меняются при обновлении подписки.
-    if (fromNode) failedNodeUntil.set(nodeAutoKey(fromNode), Date.now() + 10 * 60_000)
     const now = Date.now()
-    const candidates = nodes.filter(
-      (n) =>
-        n.id !== from &&
-        isNodeAllowedForAuto(n, s) &&
-        // Цепочка узлов: failover меняет только узел-выход, вход не трогаем.
-        n.id !== (s.chainEntryNodeId || '') &&
-        (failedNodeUntil.get(nodeAutoKey(n)) ?? 0) < now
+    const candidates = nodes.filter(n =>
+      n.id !== from && n.id !== entry?.id && isNodeAllowedForAuto(n, s) &&
+      (failedNodeUntil.get(nodeAutoKey(n)) ?? 0) < now
     )
-    if (candidates.length === 0) {
-      appendLog('ВНИМАНИЕ: автопереключение — нет подходящих узлов (проверьте правила автовыбора).')
-      return
-    }
-    appendLog(`Автопереключение: ${reason}. Ищу рабочий узел среди ${candidates.length}…`)
-    const lat: (number | null)[] = new Array(candidates.length).fill(null)
-    let next = 0
-    await Promise.all(
-      Array.from({ length: Math.min(8, candidates.length) }, async () => {
-        while (next < candidates.length) {
-          const i = next++
-          lat[i] = await pingIncyNode(candidates[i], 1500, { protocol: 'tcp' }).catch(() => null)
+    const ranked: { n: IncyNode; chain?: Chain }[] = []
+    let following: IncyNode | undefined
+    if (entry) {
+      // An exit may only be reachable from the entry. Exclude incompatible
+      // protocols before taking the three available probe slots.
+      const cursor = nextChainCandidate
+      const start = cursor && cursor.entry === entry.id && cursor.from === from
+        ? Math.max(0, candidates.findIndex(n => n.id === cursor.id))
+        : 0
+      for (let i = 0; i < candidates.length; i++) {
+        const n = candidates[(start + i) % candidates.length]
+        const chain = route(n)
+        if (!chain) continue
+        if (ranked.length === 3) {
+          following = n
+          break
         }
-      })
-    )
-    const ranked = candidates
-      .map((n, i) => ({ n, ms: lat[i] }))
-      .filter((x) => x.ms != null)
-      .sort((a, b) => a.ms! - b.ms!)
-      .slice(0, 3)
-    for (const { n } of ranked) {
-      const ok = await httpViaCore(n, s.pingTestUrl || 'https://www.gstatic.com/generate_204', 'HEAD', 6000)
-      if (ok == null) {
-        failedNodeUntil.set(nodeAutoKey(n), Date.now() + 10 * 60_000)
-        continue
+        ranked.push({ n, chain })
       }
-      appendLog(`Автопереключение: «${fromName}» → «${n.name}» (ответ через узел за ${ok} мс).`)
+    } else {
+      const lat: (number | null)[] = new Array(candidates.length).fill(null)
+      let next = 0
+      await Promise.all(
+        Array.from({ length: Math.min(8, candidates.length) }, async () => {
+          while (valid() && next < candidates.length) {
+            const i = next++
+            lat[i] = await pingIncyNode(candidates[i], 1500, { protocol: 'tcp' }).catch(() => null)
+          }
+        })
+      )
+      if (!valid()) return
+      const missingRoute = !lat.some(ms => ms != null)
+      ranked.push(...candidates.map((n, i) => ({ n, ms: lat[i] }))
+        .filter(x => x.ms != null || isUdpOnlyNode(x.n) || missingRoute)
+        .sort((a, b) => (a.ms ?? Infinity) - (b.ms ?? Infinity))
+        .slice(0, 3))
+    }
+    if (!ranked.length)
+      return skip('Нет подходящих узлов. Проверьте правила автовыбора и совместимость цепочки.')
+    appendLog('Автопереключение · ' + reason + '. Проверяю запасные узлы' +
+      (entry ? ' через входной сервер' : '') + ' · ' + ranked.length)
+    const measured = await Promise.all(ranked.map(async ({ n, chain }) => ({
+      n, quality: await probeNodeQuality(n, url, valid, chain)
+    })))
+    if (!valid()) return
+    const latest = loadIncySettings()
+    if ((!force && !latest.autoFailover) || latest.selectedNodeId !== s.selectedNodeId ||
+      latest.chainEntryNodeId !== s.chainEntryNodeId || latest.pingTestUrl !== s.pingTestUrl ||
+      tunnelSig(latest) !== tunnelSig(s)) return
+    const currentNodes = loadIncyNodes()
+    const unchanged = (node: IncyNode): boolean => {
+      const current = currentNodes.find(item => item.id === node.id)
+      return Boolean(current && samePingTarget(current, node))
+    }
+    if ((entry && !unchanged(entry)) || (fromNode && !unchanged(fromNode))) return
+    const best = bestResponsive(measured.filter(({ n }) => isNodeAllowedForAuto(n, latest) && unchanged(n)))
+    nextChainCandidate = !best && entry && following ? { entry: entry.id, from, id: following.id } : null
+    if (best) {
+      const { n, quality } = best
+      appendLog('Автопереключение · HTTP HEAD · ответов '+quality.received+'/'+quality.sent+
+        ' · медиана '+quality.medianMs+' мс · размах '+quality.spreadMs+' мс.')
       selectIncyNode(n.id)
       await connectIncyNode(n.id)
       // Уведомляем только о состоявшейся замене.
       if (currentStatus.state === 'running' && currentStatus.activeNodeId === n.id) {
+        if (fromNode) failedNodeUntil.set(nodeAutoKey(fromNode), Date.now() + 10 * 60_000)
         showSystemNotification('LAZEYKA — узел заменён', `«${fromName}» перестал работать. Подключено: «${n.name}».`, undefined, 'errors')
       } else {
         appendLog(`Автопереключение: подключиться к «${n.name}» не удалось.`)
       }
       return
     }
-    appendLog('ВНИМАНИЕ: автопереключение — ни один из лучших узлов не пропустил трафик. Остаёмся на текущем.')
+    return skip('Недостаточно подтверждённых ответов от запасных узлов. Остаёмся на текущем.')
   } catch (e) {
     appendLog(`Автопереключение не удалось: ${e instanceof Error ? e.message : String(e)}`)
+    return 'Не удалось проверить запасные узлы. Подробности в журнале INCY.'
   } finally {
     failoverRunning = false
   }
@@ -1340,8 +1471,11 @@ async function healthTick(): Promise<void> {
   // С логином на прокси-порт проверять нечем — остаются признаки из лога.
   if (s.socksAuth) return
   healthBusy = true
+  const epoch=connectEpoch
+  const generation=childGeneration
   try {
-    if (await incyTunnelAlive()) {
+    const alive=await incyTunnelAlive()
+    if(epoch!==connectEpoch||generation!==childGeneration||alive===null||alive) {
       healthFails = 0
       return
     }
@@ -1367,7 +1501,8 @@ export async function incyTunnelAlive(): Promise<boolean | null> {
 /** «Мастер»: перейти на рабочий узел сейчас, даже если автопереключение выключено. */
 export async function forceIncyFailover(): Promise<string> {
   const from = currentStatus.activeNodeId
-  await runFailover('проверка из мастера «Ничего не открывается»', true)
+  const skipped = await runFailover('проверка из мастера «Ничего не открывается»', true)
+  if (skipped) throw new Error(skipped)
   if (currentStatus.activeNodeId && currentStatus.activeNodeId !== from) {
     const n = loadIncyNodes().find((x) => x.id === currentStatus.activeNodeId)
     return `Подключено к «${n?.name ?? currentStatus.activeNodeId}»`
@@ -1376,7 +1511,35 @@ export async function forceIncyFailover(): Promise<string> {
 }
 
 /** Запускается при подключении; сам ничего не делает, пока автопереключение выключено. */
+async function diagnoseConnected(epoch: number, generation: number): Promise<void> {
+  const valid = (): boolean => epoch === connectEpoch && generation === childGeneration &&
+    currentStatus.state === 'running'
+  if (!valid()) return
+  const settings = loadIncySettings()
+  const mode = lastSession?.mode
+  const prefix = currentStatus.vpnDiagnostic || ''
+  const report = (message: string): void => {
+    if (!valid()) return
+    appendLog('Диагностика INCY (' + mode + '): ' + message)
+    broadcastStatus({ vpnDiagnostic: [prefix, message].filter(Boolean).join(' ') })
+  }
+  if (currentStatus.exitLagActive && !currentStatus.exitLagApps?.length && !currentStatus.scenarioRuleCount) {
+    return report('Список ExitLag пуст. Добавьте приложение или выключите выборочную маршрутизацию.')
+  }
+  if (settings.routingMode === 'direct') return report('Включён прямой маршрут. Для VPN измените маршрутизацию.')
+  if (settings.socksAuth || currentStatus.exitLagActive || settings.autoDiagnostic === false) return
+  const ok = await incyTunnelAlive()
+  if (!valid()) return
+  if (ok === false) report('Не удалось проверить HTTPS через локальный прокси. Откройте мастер «Ничего не открывается» для проверки узла и DNS.')
+  else if (ok) {
+    appendLog('Диагностика INCY (' + mode + '): проверка HTTPS через локальный прокси прошла.')
+    if (mode === 'only_proxy') report('Прокси отвечает. Укажите его адрес и порт в нужном приложении.')
+    if (mode === 'system_proxy') report('Прокси отвечает. Убедитесь, что приложение использует системный прокси.')
+  }
+}
+
 function ensureHealthWatch(): void {
+  void diagnoseConnected(connectEpoch, childGeneration).catch(() => undefined)
   healthFails = 0
   if (healthTimer) return
   healthTimer = setInterval(() => void healthTick(), HEALTH_INTERVAL_MS)
@@ -1480,37 +1643,19 @@ export function loadIncyNodes(): IncyNode[] {
         n0.protocol === 'vmess' && !n0.network && n0.rawJson && typeof n0.rawJson === 'object'
           ? { ...n0, ...vmessFieldsFromJson(n0.rawJson) }
           : n0
-      const at = typeof n.latencyAt === 'number' ? n.latencyAt : 0
-      const fresh = at >= PROCESS_STARTED_AT && now - at < LATENCY_TTL_MS
-      const hasLatency = n.latencyMs === null || validIncyLatency(n.latencyMs)
-      return fresh && hasLatency ? n : { ...n, latencyMs: null, latencyAt: undefined }
+      return currentReading(n, PROCESS_STARTED_AT, now, LATENCY_TTL_MS)
     })
   } catch {
     return []
   }
 }
 
-function validIncyLatency(ms: unknown): ms is number {
-  return typeof ms === 'number' && Number.isFinite(ms) && ms >= 0
-}
-
 export function saveIncyNodes(nodes: IncyNode[]): void {
   const file = incyConfigFile()
   mkdirSync(path.dirname(file), { recursive: true })
-  // Stamp every non-null reading so `loadIncyNodes` can tell fresh from stale.
-  //
-  // Stamping unconditionally is safe precisely because `loadIncyNodes` already
-  // cleared anything stale: a latency that is still non-null in memory was
-  // necessarily measured during this run, so "now" is an honest timestamp for
-  // it. It also means a re-ping in a long session refreshes the clock, which a
-  // stamp-only-if-missing rule would not.
+  // Saving one result must not extend other nodes' 15-minute window.
   const now = Date.now()
-  // Неудачный замер («нет ответа») тоже хранит время — иначе после
-  // сохранения упавший сервер снова выглядел бы непроверенным.
-  const stamped = nodes.map((n) => {
-    if (validIncyLatency(n.latencyMs)) return { ...n, latencyAt: now }
-    return { ...n, latencyMs: null, latencyAt: n.latencyMs === null && n.latencyAt ? now : undefined }
-  })
+  const stamped = nodes.map(n => currentReading(n, PROCESS_STARTED_AT, now, LATENCY_TTL_MS))
   writeFileAtomic(file, JSON.stringify(stamped, null, 2))
 }
 
@@ -1521,11 +1666,17 @@ export function saveIncyNodes(nodes: IncyNode[]): void {
  * эти 20–30 секунд успевала обновиться подписка, новые узлы затирались
  * старыми, а выбранный узел указывал на исчезнувший id («Узел не найден»).
  */
-export function saveIncyLatencies(results: { id: string; latencyMs: number | null }[]): IncyNode[] {
+export function saveIncyLatencies(
+  results: { id: string; latencyMs: number | null }[],
+  baseline?: ReadonlyMap<string, IncyNode>
+): IncyNode[] {
   const byId = new Map(results.map((r) => [r.id, r.latencyMs]))
-  const nodes = loadIncyNodes().map((n) =>
-    byId.has(n.id) ? { ...n, latencyMs: byId.get(n.id) ?? null, latencyAt: Date.now() } : n
-  )
+  const nodes = loadIncyNodes().map((n) => {
+    if (!byId.has(n.id)) return n
+    const original = baseline?.get(n.id)
+    if (baseline && (!original || !samePingTarget(original, n))) return n
+    return { ...n, latencyMs: byId.get(n.id) ?? null, latencyAt: Date.now() }
+  })
   saveIncyNodes(nodes)
   emitServiceStatusChanged()
   return nodes
@@ -2010,6 +2161,8 @@ const NON_DIALING_OUTBOUNDS = new Set([
  * still parses.
  */
 function pickProviderOutbound(item: any): any | null {
+  const root = lxRoot(item)
+  if (root) return root
   const list: any[] = Array.isArray(item?.outbounds) ? item.outbounds : []
   if (!list.length) {
     // Some providers ship a bare outbound object instead of a full config.
@@ -2031,6 +2184,7 @@ function outboundDialect(o: any): 'sing-box' | 'xray' | undefined {
 }
 
 function parseJsonConfigItem(item: any, idx: number): IncyNode | null {
+  if (!item || typeof item !== 'object') return null
   const name = item.remarks || item.name || item.tag || `Узел #${idx + 1}`
   const desc = item.meta?.serverDescription || item.serverDescription || ''
   const proxyOut = pickProviderOutbound(item)
@@ -2059,10 +2213,10 @@ function parseJsonConfigItem(item: any, idx: number): IncyNode | null {
     fingerprint = proxyOut.streamSettings?.tlsSettings?.fingerprint || proxyOut.tls?.utls?.fingerprint || 'chrome'
   } else if (proxyOut.protocol === 'vless' || proxyOut.type === 'vless') {
     protocol = 'vless'
-    const vnext = proxyOut.settings?.vnext?.[0]
+    const vnext = proxyOut.settings?.vnext?.[0] ?? proxyOut.settings
     server = vnext?.address || proxyOut.server || ''
     port = vnext?.port || proxyOut.server_port || 443
-    const user = vnext?.users?.[0]
+    const user = vnext?.users?.[0] ?? vnext
     uuid = user?.id || proxyOut.uuid || ''
     flow = user?.flow || proxyOut.flow || ''
 
@@ -2070,7 +2224,7 @@ function parseJsonConfigItem(item: any, idx: number): IncyNode | null {
     if (stream.security === 'reality' || proxyOut.tls?.reality) {
       security = 'reality'
       sni = stream.realitySettings?.serverName || proxyOut.tls?.server_name || ''
-      publicKey = stream.realitySettings?.publicKey || proxyOut.tls?.reality?.public_key || ''
+      publicKey = stream.realitySettings?.publicKey || stream.realitySettings?.password || proxyOut.tls?.reality?.public_key || ''
       shortId = stream.realitySettings?.shortId || proxyOut.tls?.reality?.short_id || ''
       fingerprint = stream.realitySettings?.fingerprint || proxyOut.tls?.utls?.fingerprint || 'chrome'
     } else if (stream.security === 'tls' || proxyOut.tls?.enabled) {
@@ -2080,28 +2234,34 @@ function parseJsonConfigItem(item: any, idx: number): IncyNode | null {
     }
   } else if (proxyOut.protocol === 'shadowsocks' || proxyOut.type === 'shadowsocks') {
     protocol = 'shadowsocks'
-    server = proxyOut.settings?.address || proxyOut.server || ''
-    port = proxyOut.settings?.port || proxyOut.server_port || 8388
-    password = proxyOut.settings?.password || proxyOut.password || ''
-    method = proxyOut.settings?.method || proxyOut.method || 'aes-128-gcm'
+    const endpoint = proxyOut.settings?.servers?.[0] ?? proxyOut.settings
+    server = endpoint?.address || proxyOut.server || ''
+    port = endpoint?.port || proxyOut.server_port || 8388
+    password = endpoint?.password || proxyOut.password || ''
+    method = endpoint?.method || proxyOut.method || 'aes-128-gcm'
   } else if (proxyOut.protocol === 'trojan' || proxyOut.type === 'trojan') {
     protocol = 'trojan'
-    server = proxyOut.settings?.address || proxyOut.server || ''
-    port = proxyOut.settings?.port || proxyOut.server_port || 443
-    password = proxyOut.settings?.password || proxyOut.password || ''
+    const endpoint = proxyOut.settings?.servers?.[0] ?? proxyOut.settings
+    server = endpoint?.address || proxyOut.server || ''
+    port = endpoint?.port || proxyOut.server_port || 443
+    password = endpoint?.password || proxyOut.password || ''
     sni = proxyOut.streamSettings?.tlsSettings?.serverName || proxyOut.tls?.server_name || ''
     security = 'tls'
   } else if (proxyOut.protocol === 'vmess' || proxyOut.type === 'vmess') {
     protocol = 'vmess'
-    const vnext = proxyOut.settings?.vnext?.[0]
+    const vnext = proxyOut.settings?.vnext?.[0] ?? proxyOut.settings
     server = vnext?.address || proxyOut.server || ''
     port = vnext?.port || proxyOut.server_port || 443
-    uuid = vnext?.users?.[0]?.id || proxyOut.uuid || ''
+    uuid = vnext?.users?.[0]?.id || vnext?.id || proxyOut.uuid || ''
     const stream = proxyOut.streamSettings || {}
     if (stream.security === 'tls' || proxyOut.tls?.enabled) {
       security = 'tls'
       sni = stream.tlsSettings?.serverName || proxyOut.tls?.server_name || ''
     }
+  } else if (proxyOut.type === 'urltest' || proxyOut.type === 'selector' || proxyOut.type === 'masque-client' || proxyOut.type === 'masque') {
+    protocol = proxyOut.type.startsWith('masque') ? 'masque' : 'group'
+    server = proxyOut.server || ''
+    port = proxyOut.server_port || 443
   } else if (proxyOut.protocol === 'wireguard' || proxyOut.type === 'wireguard') {
     protocol = 'wireguard'
     server = proxyOut.server || proxyOut.peers?.[0]?.address || ''
@@ -2232,7 +2392,7 @@ async function importProviderRouting(
 ): Promise<void> {
   const src = parseRoutingHeader(headers)
   if (!src) return
-  let raw: Record<string, unknown> | null = null
+  let raw: Record<string, unknown> | null
   if (src.kind === 'inline') {
     raw = src.profile
   } else {
@@ -2251,7 +2411,7 @@ async function importProviderRouting(
 }
 
 export async function fetchIncySubscription(subUrl: string): Promise<{ subscription: IncySubscription; nodes: IncyNode[] }> {
-  appendLog(`Загрузка подписки: ${subUrl}`)
+  appendLog(`Загрузка подписки`)
 
   // Идентификатор устройства для подписок с ограничением по числу устройств.
   const buildHwid = async (): Promise<Record<string, string>> => {
@@ -2393,8 +2553,8 @@ export async function fetchIncySubscription(subUrl: string): Promise<{ subscript
     // Check if decoded is JSON
     try {
       const parsedJson = JSON.parse(content)
-      if (Array.isArray(parsedJson)) {
-        nodes = parsedJson.map((it, idx) => parseJsonConfigItem(it, idx)).filter(Boolean) as IncyNode[]
+      if (parsedJson && typeof parsedJson === 'object') {
+        nodes = (Array.isArray(parsedJson) ? parsedJson : [parsedJson]).map((it, idx) => parseJsonConfigItem(it, idx)).filter(Boolean) as IncyNode[]
       }
     } catch { /* not json */ }
 
@@ -2543,15 +2703,17 @@ export async function refreshIncySubscription(subscriptionId?: string): Promise<
 
   // Carry over latency measurements for endpoints we already know.
   const previous = loadIncyNodes()
-  const latencyByIdentity = new Map<string, number | null>()
+  const latencyByIdentity = new Map<string, IncyNode>()
   for (const p of previous) {
-    if (p.latencyMs !== null) latencyByIdentity.set(`${nodeIdentity(p)}|${p.name}`, p.latencyMs)
+    if (p.subscriptionId === current.id && p.latencyAt) latencyByIdentity.set(`${nodeIdentity(p)}|${p.name}`, p)
   }
-  const fresh = nodes.map((n) => ({
-    ...n,
-    subscriptionId: current.id,
-    latencyMs: n.latencyMs ?? latencyByIdentity.get(`${nodeIdentity(n)}|${n.name}`) ?? null
-  }))
+  const fresh = nodes.map((n) => {
+    const next = { ...n, subscriptionId: current.id }
+    const old = latencyByIdentity.get(`${nodeIdentity(n)}|${n.name}`)
+    return old && samePingTarget(old, next)
+      ? { ...next, latencyMs: old.latencyMs, latencyAt: old.latencyAt }
+      : next
+  })
 
   // Заменяются только узлы ЭТОЙ подписки. Раньше список перезаписывался
   // целиком — с одной подпиской разницы не было, а с несколькими это стирало
@@ -3158,6 +3320,18 @@ export function toDomainSuffixes(list: string[]): string[] {
   return [...out]
 }
 
+/** Общая нормализация правил для конфигурации ядра и диагностики. */
+export function customDomainSuffix(value: string): string | undefined {
+  if (value.includes(':') || value.includes('/')) {
+    try {
+      value = new URL(/^[a-z]+:\/\//i.test(value) ? value : 'http://' + value).hostname
+    } catch {
+      return undefined
+    }
+  }
+  return toDomainSuffixes([value])[0]
+}
+
 /**
  * Список приложений ExitLag → уникальные имена `.exe` в исходном регистре.
  * Принимает и полный путь, и имя без расширения.
@@ -3292,13 +3466,17 @@ export function buildWireGuardEndpoint(node: IncyNode): any {
     tag: 'proxy',
     address: addressList,
     private_key: privateKey,
-    peers: [
+    ...Object.fromEntries(['profile', 'on_demand', 'udp_timeout', 'udp_mapping', 'udp_filtering',
+      'udp_nat_max', 'detour'].filter(k => raw[k] !== undefined).map(k => [k, structuredClone(raw[k])])),
+    peers: peersSrc.length > 1 ? structuredClone(peersSrc) : [
       {
         address: serverIp,
         port: serverPort,
         public_key: peerPubKey,
         ...(psk ? { pre_shared_key: psk } : {}),
-        allowed_ips: ['0.0.0.0/0', '::/0'],
+        ...(p0.tag ? { tag: p0.tag } : {}),
+        ...(p0.allowed_ips !== undefined ? { allowed_ips: structuredClone(p0.allowed_ips) } :
+          p0.tag ? {} : { allowed_ips: ['0.0.0.0/0', '::/0'] }),
         ...(Array.isArray(reserved) && reserved.length === 3 ? { reserved } : {}),
         ...(keepalive !== null && keepalive !== 0 ? { persistent_keepalive_interval: keepalive } : {})
       }
@@ -3359,6 +3537,8 @@ function reuseProviderOutbound(node: IncyNode, settings: IncySettings): any {
     return buildWireGuardEndpoint(node)
   }
 
+  // A standalone outbound may carry subscription metadata and root LX hints.
+  for (const key of ['lx', 'remarks', 'meta', 'serverDescription', 'name']) delete clone[key]
   clone.tag = 'proxy'
 
   // No `domain_strategy` here — see the note on domainStrategyFor(). Forcing
@@ -3593,40 +3773,25 @@ export function buildSingBoxOutbound(node: IncyNode, settings: IncySettings): an
  * Кешируется по пути к файлу: ядро в пределах сессии не меняется, а спавнить
  * процесс на каждое подключение незачем.
  */
-const coreVersionCache = new Map<string, { mtimeMs: number; size: number; version: string }>()
+const coreVersionCache = new Map<string, { mtimeMs: number; size: number; version: Promise<string> }>()
 
-function readSingBoxVersion(bin: string): Promise<string> {
+export function readSingBoxVersion(bin = incyBinaryPath()): Promise<string> {
   const file = statSync(bin, { throwIfNoEntry: false })
+  if (!file) return Promise.resolve('неизвестна')
   const cached = coreVersionCache.get(bin)
-  if (file && cached?.mtimeMs === file.mtimeMs && cached.size === file.size) {
-    return Promise.resolve(cached.version)
-  }
-  return new Promise((resolve) => {
-    let out = ''
-    let settled = false
-    const finish = (v: string): void => {
-      if (settled) return
-      settled = true
-      if (file && v !== 'неизвестна') {
-        coreVersionCache.set(bin, { mtimeMs: file.mtimeMs, size: file.size, version: v })
-      }
-      resolve(v)
-    }
-    try {
-      const p = spawn(bin, ['version'], { windowsHide: true })
-      p.stdout?.on('data', (b) => { out += b.toString() })
-      p.stderr?.on('data', (b) => { out += b.toString() })
-      p.on('exit', () => {
-        // Первая строка вида «sing-box version 1.13.19».
-        const m = out.match(/version\s+(\d+\.\d+\.\d+\S*)/i)
-        finish(m ? m[1] : 'неизвестна')
-      })
-      p.on('error', () => finish('неизвестна'))
-      setTimeout(() => finish('неизвестна'), 4000)
-    } catch {
-      finish('неизвестна')
-    }
+  if (cached?.mtimeMs === file.mtimeMs && cached.size === file.size) return cached.version
+  // Concurrent node measurements share one local version request.
+  const version = new Promise<string>((resolve) => {
+    execFile(bin, ['version'], { windowsHide: true, timeout: 4000, encoding: 'utf8' }, (error, stdout) => {
+      const match = !error && /sing-box version\s+v?(\d+\.\d+\.\d+[\w.-]*)/i.exec(stdout)
+      resolve(match ? match[1] : 'неизвестна')
+    })
+  }).catch(() => 'неизвестна')
+  coreVersionCache.set(bin, { mtimeMs: file.mtimeMs, size: file.size, version })
+  void version.then(v => {
+    if (v === 'неизвестна' && coreVersionCache.get(bin)?.version === version) coreVersionCache.delete(bin)
   })
+  return version
 }
 
 export function validateCoreConfig(
@@ -3637,16 +3802,18 @@ export function validateCoreConfig(
   return new Promise((resolve) => {
     let out = ''
     let settled = false
+    let timer: ReturnType<typeof setTimeout> | undefined
     const finish = (ok: boolean, reason?: string): void => {
       if (settled) return
       settled = true
+      clearTimeout(timer)
       resolve({ ok, reason })
     }
     try {
       const p = spawn(bin, args, { windowsHide: true, env })
       p.stdout?.on('data', (b) => { out += b.toString() })
       p.stderr?.on('data', (b) => { out += b.toString() })
-      p.on('exit', (code) => {
+      p.on('close', (code) => {
         if (code === 0) return finish(true)
         const clean = out
           // Reuses the module-level pattern rather than a local copy: the
@@ -3655,15 +3822,19 @@ export function validateCoreConfig(
           .replace(ANSI_ESCAPE, '')
           .split(/\r?\n/)
           .map((l) => l.trim())
-          .filter(Boolean)
+          .filter(l => !!l && !/Reading config:|^A unified platform/i.test(l))
+          .map(l => l.split(dataDir()).join('<профиль>'))
           .slice(-2)
           .join(' | ')
         finish(false, clean || `код выхода ${code}`)
       })
-      p.on('error', () => finish(true))
-      setTimeout(() => finish(true), 8000)
+      p.on('error', () => finish(false, 'Не удалось запустить проверку ядра.'))
+      timer = setTimeout(() => {
+        p.kill()
+        finish(false, 'Ядро не завершило проверку за 8 секунд.')
+      }, 8000)
     } catch {
-      finish(true)
+      finish(false, 'Не удалось запустить проверку ядра.')
     }
   })
 }
@@ -3678,6 +3849,16 @@ let isConnecting = false
  * подключения гасило старый процесс, а подключение затем запускало новое ядро.
  */
 let connectEpoch = 0
+/** Both connect and disconnect invalidate a pending sleep restoration, even if the status is unchanged. */
+export function incyCommandEpoch(): number {
+  return connectEpoch
+}
+/** A pending start may still be reading the core version before publishing "connecting". */
+export function incyIdleForRepair(): boolean {
+  return !isConnecting && !recovery && !currentStatus.recovering &&
+    !currentStatus.killSwitchActive && !killSwitchBlockerAlive() &&
+    (currentStatus.state === 'stopped' || currentStatus.state === 'error')
+}
 /** Увеличивается только отключением — по нему восстановление после обрыва понимает, что его отменили. */
 let disconnectEpoch = 0
 /** Идущее подключение — новое после отменённого ждёт, пока то не свернётся. */
@@ -3825,6 +4006,7 @@ async function startKillSwitchBlocker(): Promise<boolean> {
     } catch {
       continue
     }
+    if (existsSync(bin)) applySingBoxSchema(candidate, await readSingBoxVersion(bin))
     writeFileSync(ksFile, JSON.stringify(candidate, null, 2), { encoding: 'utf-8', mode: 0o600 })
     const verdict = existsSync(bin) ? await validateCoreConfig(bin, ['check', '-c', ksFile]) : { ok: true }
     if (verdict.ok) {
@@ -4123,11 +4305,74 @@ export async function connectIncyNode(nodeId?: string): Promise<IncyStatus> {
     return await run
   } finally {
     if (connectInFlight === run) connectInFlight = null
+    if (watchRulesPending && !isConnecting) refreshWatchedVpnRules()
   }
 }
 
 async function connectIncyNodeImpl(nodeId: string | undefined, myEpoch: number): Promise<IncyStatus> {
   const cancelled = (): boolean => myEpoch !== connectEpoch
+  try {
+    try {
+      return await startIncyAttempt(nodeId, myEpoch, false)
+    } catch (error) {
+      if (!(error instanceof RetryTunV4) || cancelled()) throw error
+      appendLog('Диагностика TUN: Windows отклонила адрес IPv6. Одна повторная попытка по IPv4.')
+      return await startIncyAttempt(error.nodeId, myEpoch, true)
+    }
+  } catch (error) {
+    if (cancelled()) return await unwindCancelledConnect()
+    if (currentStatus.state === 'running') throw error
+    await stopRunningChild()
+    if (cancelled()) return getIncyStatus()
+    if (!killSwitchBlockerAlive()) await clearSystemProxy().catch(() => void 0)
+    if (cancelled()) return getIncyStatus()
+    const detail = error instanceof Error ? error.message : String(error)
+    const message = diagnoseStart(detail) || detail
+    appendLog('Диагностика запуска INCY: ' + message)
+    broadcastStatus({ state: 'error', activeNodeId: null, lastError: message })
+    throw new Error(message, { cause: error })
+  } finally {
+    isConnecting = false
+    // Отменённое подключение уже свернуло всё само; статус пишет disconnectIncy.
+    if (!cancelled()) {
+      // Ручное подключение не удалось, а блокировка Kill Switch всё ещё стоит и
+      // повторных попыток никто не ведёт — снимаем её, иначе интернет остался бы
+      // закрытым без видимой причины (как и раньше, когда ручное подключение
+      // снимало блокировку сразу). Из автоматического восстановления блокировка
+      // остаётся: следующую попытку назначит handleTunnelDrop.
+      if (!connectFromRecovery && !recovery && currentStatus.state !== 'running' && killSwitchBlockerAlive()) {
+        await stopKillSwitchBlocker()
+        broadcastStatus({ killSwitchActive: false })
+      }
+      // Never leave the UI stuck on "connecting". Every handled failure path
+      // broadcasts its own error, but an unexpected throw would otherwise leave
+      // a spinner running forever with no way back.
+      if (currentStatus.state === 'connecting') {
+        broadcastStatus({
+          state: 'error',
+          activeNodeId: null,
+          lastError: currentStatus.lastError || 'Подключение прервалось на неизвестном шаге'
+        })
+      }
+    }
+  }
+}
+
+class RetryTunV4 extends Error {
+  nodeId: string
+  constructor(nodeId: string) {
+    super('TUN IPv4')
+    this.nodeId = nodeId
+  }
+}
+
+async function startIncyAttempt(nodeId: string | undefined, myEpoch: number, retry: boolean): Promise<IncyStatus> {
+  const cancelled = (): boolean => myEpoch !== connectEpoch
+  let startupLog = ''
+  let starting = true
+  const capture = (text: string): void => {
+    if (starting) startupLog = (startupLog + text).slice(-16384)
+  }
   try {
     // Ручное (или повторное) подключение отменяет ожидание переподключения.
     // Блокировка Kill Switch при этом остаётся до запуска нового ядра
@@ -4139,6 +4384,7 @@ async function connectIncyNodeImpl(nodeId: string | undefined, myEpoch: number):
     }
     const nodes = loadIncyNodes()
     const settings = loadIncySettings()
+    if (retry && settings.selectedNodeId !== nodeId) throw new Error('Сервер изменился. Повтор TUN отменён.')
     const targetId = nodeId || currentStatus.selectedNodeId || settings.selectedNodeId || nodes[0]?.id
     const target = nodes.find((n) => n.id === targetId)
     if (!target) throw new Error('Узел не найден. Выберите сервер из списка.')
@@ -4153,12 +4399,12 @@ async function connectIncyNodeImpl(nodeId: string | undefined, myEpoch: number):
     // лежит в runtime/ и имеет приоритет над вшитым в сборку. Без этой строки
     // расхождение «у меня работает, у него нет» неразрешимо.
     let coreMinor = 13
+    const version = await readSingBoxVersion(bin)
     {
-      const version = await readSingBoxVersion(bin)
       if (cancelled()) return await unwindCancelledConnect()
       const vm = /1\.(\d+)\./.exec(String(version))
       if (vm) coreMinor = Number(vm[1])
-      const fromRuntime = bin.startsWith(incyRuntimeDir())
+      const fromRuntime = process.platform === 'win32' ? path.basename(path.dirname(bin)) === 'LAZEYKA-INCY' : bin.startsWith(incyRuntimeDir())
       appendLog(
         `Ядро sing-box ${version} (${fromRuntime ? 'скачано автообновлением' : 'из комплекта'}: ${bin})`
       )
@@ -4430,7 +4676,31 @@ async function connectIncyNodeImpl(nodeId: string | undefined, myEpoch: number):
     const inbounds: any[] = [mixedInbound]
     // IPv6 у адаптера: на Mac всегда; на Windows — если в системе IPv6 включён
     // (иначе адрес без стека мог бы помешать созданию адаптера).
-    const tunV6 = process.platform === 'darwin' || hostHasIpv6()
+    const windowsTun = process.platform === 'win32' && mode === 'tun'
+    const adapter = windowsTun ? settings.tunAdapter ?? 'auto' : 'auto'
+    const requiresV6 = settings.preferredIp === 'IPV6' ||
+      [nodeServerHost(target), chain && nodeServerHost(chain.entry)].some(h => h && net.isIPv6(h)) ||
+      (resolvedServerIps.length > 0 && resolvedServerIps.every(ip => net.isIPv6(ip)))
+    const ipv6 = windowsTun ? await inspectWindowsIpv6() : null
+    if (cancelled()) return await unwindCancelledConnect()
+    if (ipv6) appendLog(ipv6.summary)
+    const preflightV4 = adapter === 'auto' && ipv6?.ipv4Only === true
+    if (adapter === 'dual' && ipv6?.disabled && !ipv6.external) {
+      throw new Error('В Windows отключён IPv6. Выберите автоматический режим адресов адаптера TUN.')
+    }
+    const v4Only = retry || preflightV4 || adapter === 'ipv4'
+    if (retry && (!windowsTun || adapter !== 'auto' || settings.killSwitch || isPerAppActive ||
+      settings.selectedNodeId !== target.id || hostHasGlobalIpv6())) {
+      throw new Error('Параметры сети изменились. Повторный запуск TUN отменён.')
+    }
+    if (windowsTun && v4Only && requiresV6) {
+      throw new Error('Для выбранного сервера или DNS нужен IPv6. Выберите двухстековый TUN или другой узел.')
+    }
+    if (windowsTun && v4Only && hostHasGlobalIpv6()) {
+      throw new Error('В сети доступен IPv6. Выберите автоматический TUN, чтобы трафик IPv6 не обходил VPN.')
+    }
+    const tunV6 = process.platform === 'darwin' || (!v4Only && (adapter === 'dual' || (ipv6?.external ?? hostHasIpv6())))
+    if (windowsTun) appendLog('Адаптер TUN: ' + (tunV6 ? 'IPv4 + IPv6' : 'IPv4') + (retry ? ' (повтор)' : ''))
     // ExitLag: у компьютера настоящий IPv6 — IPv6 программ НЕ из списка идёт
     // напрямую, как без VPN, и их DNS отдаёт AAAA (см. exitlag-routing.ts).
     // Без глобального IPv6 — прежнее «IPv6 → отказ» для всех.
@@ -4902,19 +5172,9 @@ async function connectIncyNodeImpl(nodeId: string | undefined, myEpoch: number):
           (prefix === undefined || (/^\d{1,3}$/.test(prefix) && Number(prefix) <= (net.isIPv6(ipPart) ? 128 : 32)))
         if (isCidr) {
           config.route.rules.push({ ip_cidr: [value], ...base })
-        } else if (value.includes(':') || value.includes('/')) {
-          // URL вместо домена (`https://site.ru/...`) — берём из него хост.
-          let host = ''
-          try {
-            host = new URL(/^[a-z]+:\/\//i.test(value) ? value : `http://${value}`).hostname
-          } catch {
-            host = ''
-          }
-          const suffix = toDomainSuffixes([host])
-          if (suffix.length > 0) config.route.rules.push({ domain_suffix: suffix, ...base })
         } else {
-          const suffix = toDomainSuffixes([value])
-          if (suffix.length > 0) config.route.rules.push({ domain_suffix: suffix, ...base })
+          const suffix = customDomainSuffix(value)
+          if (suffix) config.route.rules.push({ domain_suffix: [suffix], ...base })
         }
       }
     }
@@ -5287,11 +5547,14 @@ async function connectIncyNodeImpl(nodeId: string | undefined, myEpoch: number):
       xrayChild = spawnedXray
       registerChild(spawnedXray.pid, xrayBin)
 
+      let xrayStarting = true
       spawnedXray.stdout?.on('data', (data) => {
         const text = data.toString().trim()
+        if (xrayStarting) capture(data.toString())
         if (text) appendLog(`[xray] ${text}`)
       })
       spawnedXray.stderr?.on('data', (data) => {
+        if (xrayStarting) capture(data.toString())
         const text = data.toString().trim()
         if (text) appendLog(`[xray:ERR] ${text}`)
       })
@@ -5306,6 +5569,7 @@ async function connectIncyNodeImpl(nodeId: string | undefined, myEpoch: number):
         if (generation !== childGeneration) return
         appendLog(`Xray остановлен (код ${code})`)
         xrayChild = null
+        if (xrayStarting) return
         // Losing Xray kills the tunnel in every topology that uses it.
         onCoreDied(`Xray завершился, код ${code}`)
       })
@@ -5314,7 +5578,10 @@ async function connectIncyNodeImpl(nodeId: string | undefined, myEpoch: number):
       await new Promise((r) => setTimeout(r, 600))
       if (cancelled()) return await unwindCancelledConnect()
       if (generation !== childGeneration) return getIncyStatus()
+      xrayStarting = false
       if (!xrayChild || spawnedXray.exitCode !== null) {
+        const advice = diagnoseStart(startupLog)
+        if (advice) throw new Error(advice)
         const detail = ringLogs.slice(-3).join(' | ')
         const message =
           'Xray завершился сразу после запуска. Проверьте параметры узла и вкладку «Логи».' +
@@ -5355,6 +5622,7 @@ async function connectIncyNodeImpl(nodeId: string | undefined, myEpoch: number):
         selectedNodeId: target.id,
         connectedAt: Date.now(),
         exitLagActive: false,
+        scenarioRuleCount: recordVpnPatterns([]),
         exitLagApps: []
       })
       if (tunnelOutdated()) scheduleTunnelReapply()
@@ -5367,6 +5635,8 @@ async function connectIncyNodeImpl(nodeId: string | undefined, myEpoch: number):
       return okStatus
     }
 
+    if (!topology.chained) applyLxProfile(config, target, settings, version)
+    applySingBoxSchema(config, version)
     const cfgFile = incyRuntimeConfigFile()
     writeFileSync(cfgFile, JSON.stringify(config, null, 2), 'utf-8')
 
@@ -5446,7 +5716,8 @@ async function connectIncyNodeImpl(nodeId: string | undefined, myEpoch: number):
           matches: /endpoint/i,
           note: 'Переключение WireGuard на устаревшую схему outbounds для старых версий sing-box.',
           apply: () => {
-            if (config.endpoints && config.endpoints.length > 0) {
+            if (coreMinor <= 10 && config.endpoints?.length === 1 && config.endpoints[0].type === 'wireguard' &&
+                config.endpoints[0].peers?.length === 1) {
               config.outbounds.unshift(...config.endpoints.map(wireGuardEndpointToLegacyOutbound))
               delete config.endpoints
             }
@@ -5600,22 +5871,26 @@ async function connectIncyNodeImpl(nodeId: string | undefined, myEpoch: number):
     // 2. Spawn sing-box.exe (generation was claimed before Xray started)
     await releaseKillSwitchBeforeSpawn()
     if (cancelled()) return await unwindCancelledConnect()
+    if (generation !== childGeneration) throw new Error('Xray остановился до запуска TUN.')
     const spawned = spawn(bin, ['run', '-c', cfgFile], { windowsHide: true })
     registerChild(spawned.pid, bin)
     child = spawned
 
     spawned.stdout?.on('data', (data) => {
+      capture(data.toString())
       const text = data.toString().trim()
       if (text) appendLog(text)
     })
 
     spawned.stderr?.on('data', (data) => {
+      capture(data.toString())
       const text = data.toString().trim()
       if (text) appendLog(text)
     })
 
     spawned.on('error', (err) => {
       if (generation !== childGeneration) return
+      capture(err.message)
       appendLog(`Ошибка процесса: ${err.message}`)
       broadcastStatus({ state: 'error', activeNodeId: null, lastError: err.message })
       clearSystemProxy().catch(() => void 0)
@@ -5629,6 +5904,7 @@ async function connectIncyNodeImpl(nodeId: string | undefined, myEpoch: number):
       if (generation !== childGeneration) return
       appendLog(`Туннель остановлен (код ${code})`)
       child = null
+      if (starting) return
       onCoreDied(`sing-box завершился, код ${code}`)
     })
 
@@ -5639,11 +5915,23 @@ async function connectIncyNodeImpl(nodeId: string | undefined, myEpoch: number):
     // that nothing is listening on, killing the user's internet.
     await new Promise((r) => setTimeout(r, 800))
     if (cancelled()) return await unwindCancelledConnect()
-    if (generation !== childGeneration) {
-      // Another connect/disconnect superseded us while we were waiting.
-      return getIncyStatus()
-    }
+    starting = false
+    if (generation !== childGeneration) throw new Error('Связь с ядром прервалась во время запуска.')
     if (!child || spawned.exitCode !== null) {
+      if (!retry && canRetryV4(startupLog, {
+        platform: process.platform, mode, adapter, dual: tunV6, requiresV6,
+        perApp: isPerAppActive, killSwitch: settings.killSwitch, externalV6: hostHasGlobalIpv6()
+      })) {
+        const previousXray = xrayChild
+        await stopRunningChild()
+        if (cancelled()) return await unwindCancelledConnect()
+        if (previousXray && previousXray.exitCode === null && previousXray.signalCode === null) {
+          throw new Error('Предыдущее ядро Xray ещё не остановилось. Повтор TUN отменён.')
+        }
+        throw new RetryTunV4(target.id)
+      }
+      const advice = diagnoseStart(startupLog)
+      if (advice) throw new Error((retry ? 'Повтор TUN по IPv4 не удался. ' : '') + advice)
       const detail = ringLogs.slice(-3).join(' | ')
       const awgHint = awgUnsupportedHint(config, ringLogs.slice(-8).join('\n'))
       if (awgHint) appendLog(awgHint)
@@ -5671,6 +5959,7 @@ async function connectIncyNodeImpl(nodeId: string | undefined, myEpoch: number):
     // Отключили, пока ставился системный прокси, — снимаем и ядро, и прокси.
     if (cancelled()) return await unwindCancelledConnect()
 
+    if (generation !== childGeneration || !child) throw new Error('Ядро остановилось при настройке сети.')
     beginStatsSession(statsClashPort)
 
     exitLagLogTagging = isExitLagWhitelist
@@ -5680,6 +5969,9 @@ async function connectIncyNodeImpl(nodeId: string | undefined, myEpoch: number):
     lastSession = { nodeId: target.id, mode, singBox: true }
     const status = broadcastStatus({
       state: 'running',
+      activeAdapter: windowsTun ? (tunV6 ? 'dual' : 'ipv4') : undefined,
+      vpnDiagnostic: retry ? 'Windows отклонила IPv6. TUN запущен через IPv4 для этого подключения.'
+        : preflightV4 ? 'В Windows нет доступного IPv6. Автоматически выбран IPv4.' : undefined,
       coreTopology: topology.kind,
       activeNodeId: target.id,
       selectedNodeId: target.id,
@@ -5695,33 +5987,12 @@ async function connectIncyNodeImpl(nodeId: string | undefined, myEpoch: number):
     if (tunnelOutdated()) scheduleTunnelReapply()
     return status
   } finally {
-    isConnecting = false
-    // Отменённое подключение уже свернуло всё само; статус пишет disconnectIncy.
-    if (!cancelled()) {
-      // Ручное подключение не удалось, а блокировка Kill Switch всё ещё стоит и
-      // повторных попыток никто не ведёт — снимаем её, иначе интернет остался бы
-      // закрытым без видимой причины (как и раньше, когда ручное подключение
-      // снимало блокировку сразу). Из автоматического восстановления блокировка
-      // остаётся: следующую попытку назначит handleTunnelDrop.
-      if (!connectFromRecovery && !recovery && currentStatus.state !== 'running' && killSwitchBlockerAlive()) {
-        await stopKillSwitchBlocker()
-        broadcastStatus({ killSwitchActive: false })
-      }
-      // Never leave the UI stuck on "connecting". Every handled failure path
-      // broadcasts its own error, but an unexpected throw would otherwise leave
-      // a spinner running forever with no way back.
-      if (currentStatus.state === 'connecting') {
-        broadcastStatus({
-          state: 'error',
-          activeNodeId: null,
-          lastError: currentStatus.lastError || 'Подключение прервалось на неизвестном шаге'
-        })
-      }
-    }
+    starting = false
   }
 }
 
-export async function disconnectIncy(): Promise<IncyStatus> {
+export async function disconnectIncy(reason: 'sleep' | 'scenario' | 'user' = 'user'): Promise<IncyStatus> {
+  const wasConnected = currentStatus.state !== 'stopped' || currentStatus.killSwitchActive || currentStatus.recovering
   // Отменяем идущее подключение (оно увидит смену поколения после ближайшего
   // ожидания) и восстановление после обрыва.
   connectEpoch++
@@ -5731,7 +6002,9 @@ export async function disconnectIncy(): Promise<IncyStatus> {
   lastSession = null
   await stopRunningChild()
   await clearSystemProxy()
-  appendLog('Туннель отключен пользователем')
+  appendLog(reason === 'sleep' ? 'Туннель отключён перед сном'
+    : reason === 'scenario' ? 'Туннель отключён автосценарием'
+    : 'Туннель отключен пользователем')
 
   const status = broadcastStatus({
     state: 'stopped',
@@ -5739,7 +6012,7 @@ export async function disconnectIncy(): Promise<IncyStatus> {
     killSwitchActive: false,
     recovering: false
   })
-  showSystemNotification('INCY Proxy отключен', 'Соединение закрыто, системный прокси выключен', undefined, 'actions')
+  if (wasConnected) showSystemNotification('INCY Proxy отключен', 'Соединение закрыто, системный прокси выключен', undefined, 'actions')
   return status
 }
 

@@ -8,6 +8,7 @@ import { cn, pluralRu } from '@renderer/lib/utils'
 import { useTourTab } from '@renderer/lib/tour-focus'
 import { LiveNumber, LzPanel, LzSectionHead, type LzTone } from '@renderer/components/lz'
 import { useAuthorState } from '@renderer/components/hub/use-author'
+import { AdminPolls } from '@renderer/components/hub/admin-polls'
 import { AdminAnnounceSection } from '@renderer/components/hub/admin-announce'
 import { AdminDonationsSection, type DonTab } from '@renderer/components/hub/admin-donations'
 import { AdminWarnSection, type WarnTab } from '@renderer/components/hub/admin-warn'
@@ -125,7 +126,8 @@ const Admin: React.FC = () => {
     return onDnsCatalogChanged(() => { void adminDnsPlan().then(setPlan).catch(() => void 0) })
   }, [paired])
 
-  if (st && !paired) return <Navigate to="/home" replace />
+  if (!st) return null
+  if (!paired) return <Navigate to="/home" replace />
 
   const c = stats?.counter
   const s20 = share20(stats?.versions?.day)
@@ -137,7 +139,8 @@ const Admin: React.FC = () => {
   const claimsWait = don?.hasClaims ? don.claims.filter((x) => x.status === 'wait').length : null
   const unread = warns ? warns.filter((w) => !w.ack).length : null
   const activeCamp = don?.campaigns.find((x) => x.active) ?? null
-  const annN = who?.announces.length ?? null
+  const annN = who?.announces.filter(a => !a.isPoll).length ?? null
+  const pollN = who?.announces.filter(a => a.isPoll).length ?? 0
 
   const refresh = (): void => {
     setRetryCount(0)
@@ -173,7 +176,8 @@ const Admin: React.FC = () => {
 
   const nav: Partial<Record<AdminTab, AdminNavStatus>> = {
     overview: { text: claimsWait ? 'есть что решить' : 'главное на одном экране', tone: claimsWait ? 'warn' : 'on' },
-    announce: annN == null ? { text: loading ? 'загружаю…' : 'нет данных', tone: 'off' } : { text: annN ? `показываются ${annN} из ${who?.maxActive ?? 3}` : 'сейчас нет', tone: annN ? 'on' : 'off' },
+    polls: { text: pollN ? 'активных ' + pollN : 'создание и итоги', tone: pollN ? 'on' : 'off' },
+    announce: annN == null ? { text: loading ? 'загружаю…' : 'нет данных', tone: 'off' } : { text: annN ? `показываются ${annN}` : 'сейчас нет', tone: annN ? 'on' : 'off' },
     donations:
       claimsWait != null && claimsWait > 0
         ? { text: `ждут ${claimsWait} ${pluralRu(claimsWait, 'заявка', 'заявки', 'заявок')}`, tone: 'warn', badge: claimsWait }
@@ -209,6 +213,11 @@ const Admin: React.FC = () => {
           onWarnList={() => goWarn('list')}
         />
       )
+      break
+    case 'polls':
+      body = <AdminPolls who={who} onChanged={() => {
+        void adminWhoami().then(setWho).catch(e => toast.error(msg(e)))
+      }} />
       break
     case 'announce':
       body = <AdminAnnounceSection who={who} loading={loading} onChanged={() => void load()} onWho={setWho} focusKey={focusNew} />
@@ -338,7 +347,7 @@ const Admin: React.FC = () => {
             {loadError} {retryCount < 2 ? 'Повторим загрузку автоматически.' : 'Можно повторить кнопкой «Обновить».'}
           </div>
         )}
-        <AdminHero
+        {tab !== 'polls' && <AdminHero
           p={{
             online: c?.online ?? (liveOnline && Date.now() - liveOnline.at <= 20 * 60_000 ? liveOnline.online : null),
             peak: c?.peak ?? null,
@@ -361,7 +370,7 @@ const Admin: React.FC = () => {
           onWarnList={() => goWarn('list')}
           onStats={() => open('stats')}
           onCloudflare={() => open('cloudflare')}
-        />
+        />}
 
         <div className="grid grid-cols-[220px_minmax(0,1fr)] items-start gap-3">
           <AdminNav active={tab} status={nav} onSelect={(t) => open(t)} />

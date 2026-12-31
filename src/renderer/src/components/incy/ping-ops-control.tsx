@@ -7,7 +7,6 @@ import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { Activity, CheckCircle2, ChevronDown, CircleSlash, RefreshCw, Smartphone, Square, X } from 'lucide-react'
 import { cn } from '@renderer/lib/utils'
-import { incyConnect, incyGetNodes, incyGetSettings, incyGetStatus, incySelectNode, type IncyNode } from '@renderer/utils/ipc'
 import {
   onOpsUpdate,
   opsGet,
@@ -19,43 +18,13 @@ import {
   type OpView
 } from '@renderer/utils/incy-ops-api'
 
-// ---- Итог действия: тосты и «подключаться к лучшему» --------------------------------------------
+// ---- Итог действия и уведомления --------------------------------------------
 //
 // Живут на уровне модуля, а не страницы: замер идёт в главном процессе и может закончиться, когда
 // пользователь уже ушёл со страницы INCY. Подписка ставится один раз при первом показе страницы.
 
 let finishHookInstalled = false
 let lastFinishedSeq = 0
-
-async function autoConnectBest(view: OpView): Promise<void> {
-  // «Подключаться к лучшему после замера» — как раньше: только для замера из программы больше чем одного
-  // сервера, не после остановки, и только если лучший заметно быстрее текущего.
-  if (view.kind !== 'ping' || view.stopped || view.total < 2) return
-  const settings = await incyGetSettings().catch(() => null)
-  if (!settings?.routeAutoConnectBest) return
-  const [nodes, status] = await Promise.all([incyGetNodes(), incyGetStatus()])
-  const measured = nodes.filter((n) => (n.latencyAt ?? 0) >= view.startedAt)
-  const words = String(settings.autoSelectExcludeKeywords ?? '')
-    .split(/[,;\n]+/)
-    .map((w) => w.trim().toLowerCase())
-    .filter(Boolean)
-  const excluded = new Set(settings.autoSelectExcludedKeys ?? [])
-  const allowed = (n: IncyNode): boolean =>
-    !excluded.has(`${n.name}|${n.server}:${n.port}`) && !words.some((w) => `${n.name} ${n.description ?? ''}`.toLowerCase().includes(w))
-  const best = measured.filter((n) => n.latencyMs != null && allowed(n)).sort((a, b) => a.latencyMs! - b.latencyMs!)[0]
-  const curId = status.state === 'running' ? status.activeNodeId : status.selectedNodeId
-  const cur = measured.find((n) => n.id === curId)
-  const muchBetter =
-    best && best.id !== curId && (cur?.latencyMs == null || (best.latencyMs! < cur.latencyMs * 0.7 && cur.latencyMs - best.latencyMs! > 30))
-  if (!best || !muchBetter) return
-  if (status.state === 'running') {
-    toast.info(`Переключаю на лучший узел: ${best.name} (${best.latencyMs} мс)`)
-    await incyConnect(best.id)
-  } else {
-    await incySelectNode(best.id)
-    toast.info(`Выбран лучший узел: ${best.name} (${best.latencyMs} мс)`)
-  }
-}
 
 function onFinished(view: OpView): void {
   if (view.seq <= lastFinishedSeq) return
@@ -67,7 +36,6 @@ function onFinished(view: OpView): void {
   else if (view.ok) toast.success(text)
   else if (view.kind === 'refresh') toast.warning(text)
   else toast.error(text)
-  if (view.ok) void autoConnectBest(view).catch(() => void 0)
 }
 
 function installFinishHook(): void {

@@ -11,7 +11,8 @@
  * Исключение: 14 дней после того, как человек сам отправил отчёт, идею или тему
  * (и пока тема ждёт решения), идентификатор отправляется — иначе ответ не дойдёт.
  *
- * С 1.3.0 к /inbox добавляются ровно две строки: версия программы и система (win / mac) — по ним сервер
+ * В /inbox передаются версия программы и система. С согласия на статистику добавляются номера
+ * показанных объявлений до подтверждения. По версии и системе сервер
  * отбирает объявления (их бывает до 3 сразу, у каждого свои условия). Если счётчик выключен, добавляется
  * ns=1: сервер не учитывает такой запрос в статистике версий.
  *
@@ -22,7 +23,7 @@
  */
 import { hubDisabled } from '../utils/test-env'
 import { BrowserWindow, app, dialog, ipcMain } from 'electron'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
 import path from 'node:path'
@@ -32,7 +33,7 @@ import { writeFileAtomic } from '../utils/atomic-write'
 import { notifyKindEnabled, showSystemNotification } from '../utils/notifications'
 import { logToFile } from '../utils/file-logger'
 import { getOnlineCount, getSavedInstallNum } from './online-counter'
-import { buildReport, getIspNote, maskForReport, osLabel, type BuiltReport } from './support-report'
+import { sessionDiagnostics, buildReport, getIspNote, maskForReport, osLabel, type BuiltReport } from './support-report'
 import { captureThemePreview, clearSharePreview, galleryInstall, galleryList, galleryPreview, prepareShare, type ShareInput } from './theme-gallery'
 import { HUB_URL, POLL_FIRST_MS, POLL_MS, humanizeHubError, parsePending, pollDue, type HubKind, type PendingTheme } from './hub-pure'
 import {
@@ -55,9 +56,10 @@ import {
   type HubAnnounce,
   type HubNote
 } from './hub-notes'
-import { registerHubAdminIpc } from './hub-admin'
+import { registerHubAdminIpc, linkAdminRewards } from './hub-admin'
 import { registerGallerySocialIpc } from './gallery-social'
-import { applyClaimAnswers, claimErrorText, cleanLocalClaim, parseAmountText, pruneClaims, type LocalClaim } from './hub-donations-logic'
+import { invalidateDonations, updateWallPreview } from './hub-donations'
+import { parseCampaignWall, parseWallPage, parseWallSettings, parseSupporter, parseStyle, parseLevels, applyClaimAnswers, claimErrorText, cleanLocalClaim, parseAmountText, pruneClaims, type LocalClaim } from './hub-donations-logic'
 
 export { HUB_URL }
 
@@ -80,6 +82,7 @@ export interface HubInbox {
   unread: number
   /** Свои заявки «Я отправил пожертвование», новые сверху. */
   claims: LocalClaim[]
+  supporter: typeof supporter
   /** Ник для заявок, запомненный с прошлого раза. */
   claimNick: string
 }
@@ -114,7 +117,7 @@ async function counterEnabled(): Promise<boolean> {
   try {
     return (await getAppConfig()).onlineStats !== false
   } catch {
-    return true
+    return false
   }
 }
 
@@ -123,10 +126,14 @@ async function counterEnabled(): Promise<boolean> {
 interface HubState {
   /** id последнего полученного ответа: с него сервер отдаёт новые. */
   lastShownId: number
+  restoredStyleInvites?: boolean
   /** id закрытых объявлений (последние 30). */
   dismissed: string[]
   /** id объявлений, о которых уже было уведомление (последние 30). */
   notified: string[]
+  pendingViews: string[]
+  voted: string[]
+  sentViews: string[]
   /** Объявления по последнему ответу сервера (уже отобранные под эту версию и систему). */
   announces: HubAnnounce[]
   notes: HubNote[]
@@ -144,7 +151,7 @@ const stateFile = (): string => path.join(dataDir(), 'hub-state.json')
 
 function loadState(): HubState {
   if (state) return state
-  const s: HubState = { lastShownId: 0, dismissed: [], notified: [], announces: [], notes: [], idUntil: 0, pending: [], claims: [], claimNick: '' }
+  const s: HubState = { lastShownId: 0, dismissed: [], notified: [], pendingViews: [], sentViews: [], voted: [], announces: [], notes: [], idUntil: 0, pending: [], claims: [], claimNick: '' }
   try {
     const raw = JSON.parse(readFileSync(stateFile(), 'utf-8')) as Partial<HubState> & {
       replies?: unknown
@@ -157,6 +164,10 @@ function loadState(): HubState {
     // Прежний файл: одно закрытое / одно показанное объявление строкой.
     const one = (v: unknown): string[] => (typeof v === 'string' && v ? cleanIdList([v.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 30)]) : [])
     s.dismissed = Array.isArray(raw.dismissed) ? cleanIdList(raw.dismissed) : one(raw.dismissedAnnounce)
+    s.restoredStyleInvites = raw.restoredStyleInvites === true
+    s.pendingViews = cleanIdList(raw.pendingViews)
+    s.voted = cleanIdList(raw.voted)
+    s.sentViews = cleanIdList(raw.sentViews)
     s.notified = Array.isArray(raw.notified) ? cleanIdList(raw.notified) : rememberIds(one(raw.notifiedAnnounce), s.dismissed)
     s.announces = Array.isArray(raw.announces) ? parseAnnounces({ announces: raw.announces }) : parseAnnounces({ announce: raw.announce })
     s.idUntil = Number.isFinite(raw.idUntil) ? Number(raw.idUntil) : 0
@@ -197,11 +208,30 @@ function saveState(): void {
 // eslint-disable-next-line no-control-regex
 const clip = (v: unknown, max: number): string => String(v ?? '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').slice(0, max)
 
+// The profile is session-only. Preferences are stored separately per installation.
+function cardScope(install: string): string {
+  return createHash('sha256').update('supporter:' + install).digest('hex').slice(0,32)
+}
+type SupporterData = NonNullable<ReturnType<typeof parseSupporter>>
+let supporter: (Omit<SupporterData, 'names'> & { scope:string; names:(SupporterData['names'][number] & {key:string})[] }) | null = null
+let cardRequest = 0
+function receiveCard(raw: unknown, install: string, revision: number): void {
+  if (revision !== cardRequest || install !== installId()) return
+  const profile = parseSupporter(raw, install)
+  supporter = profile && { ...profile, scope:cardScope(install), names:profile.names.map(n=>({...n, key:cardScope(install+':'+n.nick)})) }
+}
+
 function snapshot(): HubInbox {
   const s = loadState()
-  const announces = visibleAnnounces(s.announces, s.dismissed)
-  const notes = pruneNotes(s.notes)
-  return { announce: announces[0] ?? null, announces, notes, unread: unreadCount(notes), claims: s.claims, claimNick: s.claimNick }
+  const current = visibleAnnounces(s.announces, []).map(a => a.poll && s.voted.includes(a.id) ? { ...a, voted:true } : a)
+  const announces = current.filter(a => !s.dismissed.includes(a.id))
+  // Скрытие карточки на главной не лишает пользователя возможности ответить из колокольчика.
+  const notes = pruneNotes(s.notes).map(n => {
+    if (n.kind !== 'announce') return n
+    const ballot = current.find(a => a.poll && a.id === n.id.slice(1))
+    return ballot || n.title === 'Опрос' ? { ...n, ballot: ballot ?? null } : n
+  })
+  return { announce: announces[0] ?? null, announces, notes, unread: unreadCount(notes), claims: s.claims, claimNick: s.claimNick, supporter: supporter && supporter.scope === cardScope(installId()) ? supporter : null }
 }
 
 /** Окно на экране (не свёрнуто и не в трее)? */
@@ -381,10 +411,20 @@ const pollInbox = singleFlight(async (): Promise<boolean> => {
     // человек сам отправил тему с ним, а без него решение не придёт.
     const withId = counter || s.pending.length > 0 || s.claims.some((c) => c.status === 'wait') || Date.now() < s.idUntil
     const q = new URLSearchParams()
+    if (!counter && s.pendingViews.length) {
+      s.pendingViews = []
+      saveState()
+    }
+    const views = s.pendingViews.filter(id => s.announces.some(a => a.id === id && a.until > Date.now()))
+    if (counter && views.length) q.set('views', views.join(','))
+    const cardOwner = withId ? installId() : ''
+    const revision = withId ? ++cardRequest : 0
     if (withId) {
-      q.set('install', installId())
+      q.set('install', cardOwner)
+      q.set('card','1')
       // Уже полученные ответы сервер повторно не присылает (даже если человек их удалил).
       q.set('after', String(s.lastShownId))
+      q.set('gifts', s.restoredStyleInvites ? 'new' : 'restore')
       // Счётчик выключен: ID нужен только для ответов, в статистику версий не попадаем.
       if (!counter) q.set('ns', '1')
     }
@@ -394,9 +434,13 @@ const pollInbox = singleFlight(async (): Promise<boolean> => {
     if (os) q.set('os', os)
     const res = await hubFetch(`${HUB_URL}/inbox?${q.toString()}`, { method: 'GET' }, INBOX_TIMEOUT_MS)
     if (!res.ok) return false
-    const data = (await res.json().catch(() => null)) as { announce?: unknown; announces?: unknown; replies?: unknown; pending?: unknown } | null
+    const data = (await res.json().catch(() => null)) as { announce?: unknown; announces?: unknown; replies?: unknown; pending?: unknown; viewed?: unknown; restoredGifts?: unknown; supporter?:unknown; cardGifts?:unknown } | null
     if (!data || typeof data !== 'object') return false
+    if (withId) receiveCard(data.supporter,cardOwner,revision)
     s.announces = parseAnnounces(data)
+    const received = cleanIdList(data.viewed).filter(id => views.includes(id))
+    s.sentViews = rememberIds(s.sentViews, received)
+    s.pendingViews = s.pendingViews.filter(id => !received.includes(id) && s.announces.some(a => a.id === id))
     if (withId) s.pending = parsePending(data.pending)
     const incoming: HubNote[] = []
     if (withId && Array.isArray(data.replies)) {
@@ -407,17 +451,37 @@ const pollInbox = singleFlight(async (): Promise<boolean> => {
         incoming.push(n)
       }
     }
+    // Не сдвигаем lastShownId при восстановлении. Иначе можно пропустить
+    // обычные ответы и решения по заявкам, ещё не вошедшие в первую страницу.
+    if (withId && !s.restoredStyleInvites && Array.isArray(data.restoredGifts)) {
+      for (const gift of data.restoredGifts.slice(0, 50)) {
+        if (!Number.isSafeInteger(gift?.ref) || gift.ref <= 0) continue
+        const n = noteFromReply({
+          id: gift.id, ref: gift.ref, kind: 'don_style', at: Date.now(),
+          label: 'Оформление ника', text: gift.personal ? (gift.unlimited?'Личный ник можно менять без ограничений.':'Вам доступна одна смена личного ника и оформления.') : 'Вам доступна одна настройка стиля за пожертвование. Попробуйте разные варианты. Право расходуется только при сохранении.'
+        })
+        if (!n) continue
+        // В 2.0.x неизвестный тип сохранялся как уже прочитанный обычный ответ.
+        s.notes = s.notes.filter(old => old.id !== n.id || old.kind !== 'reply')
+        incoming.push(n)
+      }
+      s.restoredStyleInvites = true
+    }
     // Новое объявление — тоже уведомление (один раз на объявление; закрытое не повторяется).
     const ann = announceNotes(s.announces, s.notified, s.dismissed)
     s.notified = rememberIds(s.notified, ann.map((n) => n.id.slice(1)))
     incoming.push(...ann)
+    if (incoming.some(n => n.kind === 'don_style')) invalidateGifts()
+    if (withId && cardOwner===installId() && revision===cardRequest && Array.isArray(data.cardGifts)) {
+      giftCache={install:cardOwner,list:parseGiftEntries(data.cardGifts),until:Date.now()+30*60_000}
+    }
     const added = addNotes(s.notes, incoming)
     s.notes = added.list
     // Ответ автора по заявке (don_ok / don_no с ref = id заявки) меняет её статус.
     s.claims = applyClaimAnswers(s.claims, incoming)
-    announceFresh(added.fresh)
     saveState()
     broadcastInbox()
+    announceFresh(added.fresh)
     // «Понятно», которое раньше не дошло до сервера, — отправляем вместе с удачным запросом.
     void resendAcks()
     return true
@@ -427,29 +491,25 @@ const pollInbox = singleFlight(async (): Promise<boolean> => {
   }
 })
 
-const HUB_VISIBLE_POLL_MS = 60_000
-const HUB_RETURN_GAP_MS = 30_000
-
-function inboxPollDelay(): number {
-  const visible = BrowserWindow.getAllWindows().some((window) => !window.isDestroyed() && window.isVisible() && !window.isMinimized())
-  return visible ? HUB_VISIBLE_POLL_MS : POLL_MS
-}
-
 function schedule(delay: number): void {
   if (timer) clearTimeout(timer)
   timer = setTimeout(() => {
+    if (stopped) return
+    // Ручное обновление и возврат из трея тоже сдвигают срок плановой проверки.
+    const elapsed = Date.now() - lastPollAt
+    if (lastPollAt && elapsed >= 0 && elapsed < POLL_MS) {
+      schedule(POLL_MS - elapsed)
+      return
+    }
     void pollInbox().finally(() => {
-      if (!stopped) schedule(inboxPollDelay())
+      if (!stopped) schedule(POLL_MS)
     })
   }, delay)
   timer.unref?.()
 }
 
-/** При возврате в окно обновляем расписание, сохраняя минимальный интервал запросов. */
 function onWindowBack(): void {
-  if (stopped) return
-  if (pollDue(Date.now(), lastPollAt, HUB_RETURN_GAP_MS)) void pollInbox()
-  schedule(inboxPollDelay())
+  if (!stopped && lastPollAt > 0 && pollDue(Date.now(), lastPollAt)) void pollInbox()
 }
 
 const watchedWindows = new WeakSet<BrowserWindow>()
@@ -457,16 +517,19 @@ const watchedWindows = new WeakSet<BrowserWindow>()
 function watchWindow(w: BrowserWindow): void {
   if (watchedWindows.has(w) || w.isDestroyed()) return
   watchedWindows.add(w)
-  w.on('show', onWindowBack)
-  w.on('restore', onWindowBack)
-  w.on('focus', onWindowBack)
+  const back = (): void => {
+    if (!w.isDestroyed() && notifyTarget([{ destroyed: false, url: w.webContents.getURL() }]) === 0)
+      onWindowBack()
+  }
+  w.on('show', back)
+  w.on('restore', back)
 }
 
 function onWindowCreated(_e: unknown, w: BrowserWindow): void {
   watchWindow(w)
 }
 
-/** Запустить опрос: первый запрос после запуска, затем каждую минуту при видимом окне и реже в фоне. */
+/** Запустить опрос: первый запрос после запуска, затем раз в 30 минут. Обычная смена фокуса не запускает опрос. */
 export function startHubPolling(): void {
   if (hubDisabled()) return
   if (!stopped) return
@@ -709,7 +772,39 @@ function handle<T>(channel: string, fn: (...args: unknown[]) => Promise<T> | T):
   ipcMain.handle(channel, h(fn))
 }
 
+type GiftEntry = { id: number; nick: string }
+let giftCache: { install:string; until: number; list: GiftEntry[] } | null = null
+let giftRevision = 0
+
+function parseGiftEntries(raw:unknown):GiftEntry[] {
+  return Array.isArray(raw) ? raw.slice(0,50).flatMap(g =>
+    Number.isSafeInteger(g?.id) && g.id>0 && typeof g.nick==='string'
+      ? [{id:Number(g.id),nick:clip(g.nick,32)}] : []) : []
+}
+
+function invalidateGifts(): void {
+  giftRevision++
+  giftCache = null
+}
+
+// Список нужен только при открытии поддержки. Права при просмотре и сохранении
+// стиля всегда проверяются на сервере отдельно.
+const readGifts = singleFlight(async (): Promise<GiftEntry[]> => {
+  const version = giftRevision
+  const install = installId(), revision = ++cardRequest
+  const r = await hubPost('/donations/gift', JSON.stringify({ install, action: 'list', card:true }), true, 1)
+  if (giftRevision !== version) return []
+  if ((!r.ok || !Array.isArray(r.gifts)) && r.error !== 'unsupported') throw new Error('Подарки недоступны')
+  if(install!==installId() || revision!==cardRequest)return giftCache?.install===installId()?giftCache.list:[]
+  const list = parseGiftEntries(r.gifts)
+  receiveCard(r.supporter,install,revision)
+  broadcastInbox()
+  giftCache = { install, list, until: Date.now() + 10 * 60_000 }
+  return list
+})
+
 export function registerHubIpc(): void {
+  handle('hub:installCode', () => installId().slice(0,6))
   handle('hub:inbox', async (refresh) => {
     if (refresh === true) await pollInbox()
     return snapshot()
@@ -721,6 +816,36 @@ export function registerHubIpc(): void {
   })
   /** Мои темы на проверке. */
   handle('hub:pending', () => loadState().pending)
+  // Отметка уйдёт с очередным /inbox. Открытие окна само по себе запросов не вызывает.
+  const voting = new Set<string>()
+  handle('hub:vote', async (id, choices) => {
+    const s = loadState()
+    const poll = s.announces.find(a => a.id === id && a.until > Date.now())?.poll
+    if (typeof id !== 'string' || !poll || !Array.isArray(choices) || !choices.length ||
+      choices.length > (poll.multiple ? poll.options.length : 1) || new Set(choices).size !== choices.length ||
+      choices.some(n => !Number.isInteger(n) || n < 0 || n >= poll.options.length))
+      throw new Error('Проверьте варианты и срок опроса.')
+    if (s.voted.includes(id)) return
+    if (voting.has(id)) throw new Error('Ответ уже отправляется.')
+    voting.add(id)
+    try {
+      const result = await hubPost('/poll/vote', JSON.stringify({
+        install: installId(), id, choices, v: app.getVersion(), os: osTag()
+      }), true, 1)
+      if (!result.ok) throw new Error('Ответ не принят. Проверьте подключение и срок опроса.')
+      s.voted = rememberIds(s.voted, [id])
+      saveState()
+      broadcastInbox()
+    } finally { voting.delete(id) }
+  })
+  handle('hub:announceSeen', async (id) => {
+    if (typeof id !== 'string' || !/^\d{13}$/.test(id)) return
+    const s = loadState()
+    if (s.sentViews.includes(id) || s.pendingViews.includes(id)) return
+    if (!s.announces.some(a => a.id === id && a.until > Date.now()) || !(await counterEnabled())) return
+    s.pendingViews = rememberIds(s.pendingViews, [id])
+    saveState()
+  })
   /** Закрыть объявление: id — это одно, без id — все показанные сейчас (как прежняя кнопка). */
   handle('hub:dismissAnnounce', (id) => {
     const s = loadState()
@@ -752,6 +877,87 @@ export function registerHubIpc(): void {
   /** «Понятно» у предупреждения или сообщения о блокировке: POST /ack, плашка уходит. */
   handle('hub:ack', (id) => ackWarning(id))
   /** «Я отправил пожертвование»: заявка автору (только по кнопке). */
+  handle('hub:donorWall',async (action,raw)=>{
+    if(hubDisabled())throw Error('Общая стена недоступна в тестовом режиме')
+    const body:Record<string,unknown>={action}
+    const install=action==='list'||action==='campaign'?'':installId()
+    if(action==='campaign'){
+      const v=raw as Record<string,unknown>
+      if(!v || ![v.camp,v.page,v.stamp].every(Number.isSafeInteger) || Number(v.page)<1 || Number(v.page)>34)throw Error('Неверная страница')
+      Object.assign(body,{camp:v.camp,page:v.page,stamp:v.stamp})
+    }else if(action==='list'){
+      if(!Number.isSafeInteger(raw)||Number(raw)<0||Number(raw)>=2500)throw Error('Неверная страница')
+      body.page=raw
+    }else if(action==='patches'){
+      const v=raw as Record<string,unknown>
+      if(raw!==null && (!v || (v.scene!==null && (typeof v.scene!=='string'||v.scene.length>32)) ||
+         !Array.isArray(v.insignia)||v.insignia.length>3||v.insignia.some(k=>typeof k!=='string'||k.length>48)))
+        throw Error('Проверьте выбранные награды')
+      body.install=install
+      body.look=raw===null?null:{scene:v.scene,insignia:v.insignia}
+    }else if(action==='show'||action==='hide'||action==='mine'){
+      if(action==='mine')await linkAdminRewards().catch(()=>undefined)
+      body.install=install
+      if(action==='show'){
+        const v=raw as Record<string,unknown>
+        if(!v||!Number.isSafeInteger(v.id)||typeof v.nick!=='string'||v.nick.length>32||
+          typeof v.amounts!=='boolean'||typeof v.rounds!=='boolean')throw Error('Проверьте выбранное имя')
+        Object.assign(body,{id:v.id,nick:v.nick,amounts:v.amounts,rounds:v.rounds})
+      }
+    }else throw Error('Нет такого действия')
+    const ans=await hubPost('/donations/wall',JSON.stringify(body),true,1)
+    if(install&&install!==installId())throw Error('Установка изменилась. Откройте стену заново.')
+    if(action==='campaign'){
+      if(ans.error==='stale')throw Error('Сбор изменился. Обновите список.')
+      if(!ans.ok||!Array.isArray(ans.wall))throw Error('Не удалось загрузить список участников.')
+      return parseCampaignWall(ans.wall,32)
+    }
+    if(ans.error==='unavailable')throw Error('Нет подтверждённых переводов с этой установки. По старым переводам напишите автору.')
+    if(ans.error==='stale')throw Error('Данные перевода изменились. Откройте настройки заново.')
+    if(ans.error==='limit')throw Error('Слишком много запросов. Повторите через минуту.')
+    if(ans.ok){
+      const result=action==='list'?parseWallPage(ans):action==='mine'?parseWallSettings(ans,install):
+        action==='show'||action==='patches'?ans.saved===true:ans.hidden===true
+      if(result===true){
+        const preview=parseWallPage(ans.preview)
+        if(action==='patches'||!preview)invalidateDonations()
+        else updateWallPreview(preview)
+        return preview||true
+      }
+      if(result)return result
+    }
+    throw Error('Не удалось получить подтверждение от сервера. Откройте стену заново.')
+  })
+  handle('hub:openGifts', async (manual) => {
+    if (hubDisabled()) return []
+    const state = loadState()
+    // С выключенной статистикой не отправляем ID за пределами окна ответов без отдельного нажатия.
+    if (manual !== true && Date.now() >= state.idUntil && !state.claims.some(c => c.status === 'wait') && !(await counterEnabled())) return null
+    const linked=await linkAdminRewards().catch(()=>false)
+    if (!linked && manual !== true && giftCache && giftCache.install === installId() && Date.now() < giftCache.until) return giftCache.list
+    return readGifts()
+  })
+  handle('hub:giftStyle', async (ref, raw) => {
+    const id = Number(ref)
+    if (!Number.isSafeInteger(id) || id <= 0) return { error: 'invalid' }
+    const input = raw && typeof raw === 'object' ? raw as Record<string, unknown> : null
+    const style = input ? { ...parseStyle(input), nick: clip(input.nick, 32) } : null
+    try {
+      const install = installId()
+      const ans = await hubPost('/donations/gift', JSON.stringify({ install, id, style, card:true }), true, 1)
+      if (ans.saved || ans.error === 'used' || ans.error === 'unavailable' || ans.error === 'stale') invalidateGifts()
+      if(install!==installId())return {error:'unavailable'}
+      if (!ans.ok) return { error: clip(ans.error, 30) || 'network' }
+      if (ans.saved === true) {
+        receiveCard(ans.supporter,install,++cardRequest)
+        broadcastInbox()
+        if(!ans.personal)invalidateDonations()
+        return { saved: true, personal:ans.personal===true }
+      }
+      if (!ans.nick || style) return { error: 'network' }
+      return { personal:ans.personal===true, unlimited:ans.unlimited===true, nick: clip(ans.nick, 32), style: parseStyle(ans.style) ?? {}, levels: parseLevels(ans.levels), level: Number(ans.level) }
+    } catch { return { error: 'network' } }
+  })
   handle('hub:donClaim', (input) => sendClaim(input))
   /** Убрать решённую заявку из своего списка (только локально). */
   handle('hub:claimForget', (id) => {
@@ -761,9 +967,13 @@ export function registerHubIpc(): void {
     broadcastInbox()
     return snapshot()
   })
-  handle('hub:buildReport', async (full) => {
+  handle('hub:maskSessionReport', (text) => {
+    if (typeof text !== 'string' || text.length > 1_500_000) throw new Error('Слишком большой журнал сеанса')
+    return maskForReport(text + '\n' + sessionDiagnostics())
+  })
+  handle('hub:buildReport', async (full, lines) => {
     // Без аргумента (старое окно) — полный отчёт, как раньше.
-    shownReport = await buildReport({ full: full !== false })
+    shownReport = await buildReport({ full: full !== false, lines })
     return { text: shownReport.text, bytes: shownReport.bytes }
   })
   handle('hub:sendReport', (note) => sendReport(note))

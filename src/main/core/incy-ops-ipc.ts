@@ -13,6 +13,9 @@
 import { BrowserWindow, ipcMain, type IpcMainInvokeEvent } from 'electron'
 import {
   appendLog,
+  connectIncyNode,
+  isNodeAllowedForAuto,
+  selectIncyNode,
   getIncyStatus,
   loadIncyNodes,
   loadIncySettings,
@@ -22,8 +25,16 @@ import {
   saveIncyLatencies,
   type IncyNode
 } from './incy-engine'
+import { samePingTarget } from './incy-measurements'
 import { onServiceStatusChanged } from '../utils/status-bus'
-import { IncyOpsManager, parseScope, type OpKind, type OpSnapshot, type OpView } from './incy-ops'
+import {
+  IncyOpsManager,
+  parseScope,
+  type OpKind,
+  type OpSnapshot,
+  type OpView,
+  type PingSelection
+} from './incy-ops'
 
 const THROTTLE_MS = 200
 let lastSent = 0
@@ -65,15 +76,93 @@ function broadcast(snap: OpSnapshot): void {
   }, wait)
 }
 
+// Compare the measured nodes from this operation only. No cached timestamps,
+// no renderer callbacks and no endpoint data in the operation snapshot.
+function prepareSelection(list: IncyNode[]): PingSelection | undefined {
+  const initial = loadIncySettings()
+  const before = getIncyStatus()
+  if (!initial.routeAutoConnectBest || initial.chainEntryNodeId || before.recovering) return
+  const running = before.state === 'running'
+  if (!running && before.state !== 'stopped') return
+  const currentId = running ? before.activeNodeId : before.selectedNodeId
+  if (running && (!currentId || (before.selectedNodeId && before.selectedNodeId !== currentId)))
+    return
+  const measured = new Map(list.map((node) => [node.id, node]))
+  if (currentId && !measured.has(currentId)) return
+  return (results) => {
+    const settings = loadIncySettings()
+    const status = getIncyStatus()
+    if (
+      !settings.routeAutoConnectBest ||
+      settings.chainEntryNodeId ||
+      initial.pingProtocol !== settings.pingProtocol ||
+      initial.pingTestUrl !== settings.pingTestUrl ||
+      initial.pingTimeoutSec !== settings.pingTimeoutSec ||
+      status.recovering ||
+      before.state !== status.state ||
+      before.activeNodeId !== status.activeNodeId ||
+      before.selectedNodeId !== status.selectedNodeId ||
+      before.connectedAt !== status.connectedAt ||
+      before.routingMode !== status.routingMode ||
+      before.connectionMode !== status.connectionMode
+    )
+      return
+    const nodes = new Map(loadIncyNodes().map((node) => [node.id, node]))
+    const sameNode = (id: string): boolean => {
+      const was = measured.get(id)
+      const now = nodes.get(id)
+      return !!was && !!now && samePingTarget(was, now)
+    }
+    if (currentId && !sameNode(currentId)) return
+    const currentMs = currentId ? results.get(currentId)?.latencyMs : null
+    // A single missed ping is insufficient evidence to replace a working VPN.
+    if (running && (currentMs == null || currentMs <= 0)) return
+    let best: IncyNode | undefined
+    let bestMs = Infinity
+    for (const [id, { latencyMs }] of results) {
+      if (latencyMs == null || latencyMs <= 0 || !Number.isFinite(latencyMs) || latencyMs >= bestMs)
+        continue
+      const node = nodes.get(id)
+      if (!node || !sameNode(id) || !isNodeAllowedForAuto(node, settings)) continue
+      best = node
+      bestMs = latencyMs
+    }
+    if (
+      !best ||
+      best.id === currentId ||
+      (currentMs != null && (bestMs >= currentMs * 0.7 || currentMs - bestMs <= 30))
+    )
+      return
+    const label = best.name + ' (' + bestMs + ' мс)'
+    if (!running) {
+      selectIncyNode(best.id)
+      return 'Выбран узел ' + label
+    }
+    const target = best.id
+    void connectIncyNode(target)
+      .then((next) => {
+        if (next.state !== 'running' || next.activeNodeId !== target)
+          appendLog('Автовыбор · подключение к узлу не подтверждено')
+      })
+      .catch(() => appendLog('Автовыбор · не удалось подключиться к выбранному узлу'))
+    return 'Подключаюсь к узлу ' + label
+  }
+}
+
 export const incyOps = new IncyOpsManager<IncyNode>({
+  prepareSelection,
   nodes: () => loadIncyNodes(),
   subscriptions: () => loadIncySubscriptions().map((s) => ({ id: s.id, title: s.title })),
   // Те же настройки, что у обработчика incy:pingNode: «Настройки пинга» действуют на любой замер.
   pingNode: (node, signal) => {
     const s = loadIncySettings()
-    return pingIncyNode(node, (s.pingTimeoutSec || 3) * 1000, { protocol: s.pingProtocol, testUrl: s.pingTestUrl, signal })
+    return pingIncyNode(node, (s.pingTimeoutSec || 3) * 1000, {
+      protocol: s.pingProtocol,
+      testUrl: s.pingTestUrl,
+      signal
+    })
   },
-  saveLatencies: (results) => void saveIncyLatencies(results),
+  saveLatencies: (results, baseline) => void saveIncyLatencies(results, baseline),
   refreshOne: async (id) => {
     try {
       return await refreshIncySubscription(id)
@@ -129,9 +218,13 @@ export function registerIncyOpsIpc(): void {
     const next = routeKey()
     if (next === route) return
     route = next
-    if (incyOps.view()?.kind === 'ping') incyOps.stop('маршрут INCY изменился. Запустите замер снова')
+    if (incyOps.view()?.kind === 'ping')
+      incyOps.stop('маршрут INCY изменился. Запустите замер снова')
   })
-  ipcMain.handle('incy:opsGet', hx(() => incyOps.snapshot()))
+  ipcMain.handle(
+    'incy:opsGet',
+    hx(() => incyOps.snapshot())
+  )
   ipcMain.handle(
     'incy:opsStart',
     hx((_e, kind, scope) => {
@@ -140,5 +233,8 @@ export function registerIncyOpsIpc(): void {
       return incyOps.start(parseKind(kind), sc, 'app')
     })
   )
-  ipcMain.handle('incy:opsStop', hx(() => incyOps.stop()))
+  ipcMain.handle(
+    'incy:opsStop',
+    hx(() => incyOps.stop())
+  )
 }

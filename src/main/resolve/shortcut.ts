@@ -37,29 +37,32 @@ export async function initShortcut(): Promise<string[]> {
       failed.push(accel)
     }
   }
-  const notify = (title: string, body: string): void => {
-    void import('../utils/notifications').then(({ showSystemNotification }) => showSystemNotification(title, body, undefined, 'actions')).catch(() => void 0)
+  const notify = (title: string, body: string, component?: NoticeComponent): void => {
+    void import('../utils/notifications').then(({ showSystemNotification, componentNotifier }) => {
+      const send = component ? componentNotifier(component) : showSystemNotification
+      send(title, body, undefined, 'actions')
+    }).catch(() => void 0)
   }
   reg(cfg.exitlagToggleShortcut, () => {
     void import('../core/incy-engine').then(({ loadIncySettings, patchIncySettings }) => {
       const on = !loadIncySettings().perAppProxy
       patchIncySettings({ perAppProxy: on })
-      notify('LAZEYKA — ExitLag', on ? 'Включён: VPN только для приложений из списка' : 'Выключен: весь трафик как обычно')
+      notify('LAZEYKA — ExitLag', on ? 'Включён: VPN только для приложений из списка' : 'Выключен: весь трафик как обычно', 'incy')
     })
   })
   reg(cfg.incyBestNodeShortcut, () => {
     void import('../core/incy-engine').then(async ({ getIncyStatus, forceIncyFailover, connectIncyNode }) => {
       try {
-        if (getIncyStatus().state === 'running') notify('LAZEYKA — узел', await forceIncyFailover())
+        if (getIncyStatus().state === 'running') notify('LAZEYKA — узел', await forceIncyFailover(), 'incy')
         else await connectIncyNode()
       } catch (e) {
-        notify('LAZEYKA — узел не сменён', e instanceof Error ? e.message : String(e))
+        notify('LAZEYKA — узел не сменён', e instanceof Error ? e.message : String(e), 'incy')
       }
     })
   })
   reg(cfg.zapretRestartShortcut, () => {
     void import('../core/zapret').then(({ restartZapret }) =>
-      restartZapret().then(() => notify('LAZEYKA — Zapret', 'Перезапущен')).catch(() => void 0)
+      restartZapret().then(() => notify('LAZEYKA — Zapret', 'Перезапущен', 'zapret')).catch(() => void 0)
     )
   })
   // Сценарии со своей горячей клавишей.

@@ -60,7 +60,7 @@ function parseBatch(text, name, assets) {
   return args.flatMap((section, index) => index ? ['--new', ...section] : section)
 }
 
-export async function prepareLinuxZapret({ download, work, output, version, readZapret, checkX64Elf }) {
+export async function prepareLinuxZapret({ download, work, output, version, readZapret, checkElf, arch }) {
   const archive = path.join(work, flowsealAsset)
   await writeFile(archive, await download(
     `https://github.com/Flowseal/zapret-discord-youtube/releases/download/${flowsealVersion}/${flowsealAsset}`,
@@ -71,8 +71,8 @@ export async function prepareLinuxZapret({ download, work, output, version, read
     .filter((name) => name.startsWith(prefix)).map((name) => name.slice(prefix.length))
   const read = (member) => execFileSync('tar', ['-xOzf', archive, prefix + member], { maxBuffer: 32 * 1024 * 1024 })
   const assets = new Set(members.filter((name) => /^(?:bin\/[\w.-]+\.bin|lists\/[\w.-]+\.txt(?:\.backup)?)$/.test(name)))
-  const binaries = readZapret('binaries/linux-x86_64/nfqws')
-  checkX64Elf(binaries, 'nfqws')
+  const binaries = readZapret('binaries/linux-' + (arch === 'arm64' ? 'arm64' : 'x86_64') + '/nfqws')
+  checkElf(binaries, 'nfqws')
   const executable = path.join(output, 'nfqws')
   for (const dir of ['bin', 'lists', 'profiles']) await mkdir(path.join(output, dir), { recursive: true })
   await writeFile(executable, binaries)
@@ -98,7 +98,7 @@ export async function prepareLinuxZapret({ download, work, output, version, read
   }
   for (const { file, args } of catalog) {
     // nfqws itself validates each translated profile during the native build.
-    if (process.platform === 'linux' && process.arch === 'x64') {
+    if (process.platform === 'linux' && process.arch === arch) {
       try {
         const native = args.filter((arg) => !arg.includes('@ZAPRET_USER@'))
           .map((arg) => arg.replace(dataMarker, output).replace(/@ZAPRET_GAME_(?:TCP|UDP)@/, '1024-65535'))

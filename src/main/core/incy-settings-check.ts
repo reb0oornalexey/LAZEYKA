@@ -1,3 +1,4 @@
+import { cleanLxOptions } from '../../shared/incy-lx'
 /**
  * Проверка значений настроек INCY: числа вне допустимого диапазона, неверные
  * перечисления, битые диапазоны фрагментации. Чистые функции без Electron.
@@ -110,6 +111,10 @@ export function sanitizeIncySettings(input: IncySettings): IncySettings {
   s.pingProtocol = oneOf(s.pingProtocol, ['incy', 'tcp', 'http_get', 'http_head'] as const, 'incy')
   s.pingDisplay = oneOf(s.pingDisplay, ['numbers', 'bar', 'both', 'dots'] as const, 'numbers')
   s.sortServersBy = oneOf(s.sortServersBy, ['default', 'ping', 'name'] as const, 'default')
+  s.autoDiagnostic = s.autoDiagnostic !== false
+  s.tunAdapter = oneOf(s.tunAdapter, ['auto', 'ipv4', 'dual'] as const, 'auto')
+  s.lxOptions = cleanLxOptions(s.lxOptions)
+  s.wireguardFastFail = s.wireguardFastFail === true
   s.tunStack = oneOf(s.tunStack, ['mixed', 'system', 'gvisor'] as const, 'mixed')
   s.xudpProxy443 = oneOf(s.xudpProxy443, ['reject', 'allow'] as const, 'reject')
 

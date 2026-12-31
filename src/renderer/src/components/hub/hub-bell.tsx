@@ -1,3 +1,4 @@
+import { useServiceNotices } from '@renderer/store/service-notices'
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useNavigate } from 'react-router-dom'
@@ -17,8 +18,14 @@ const PANEL_W = 360
 export const HubBell: React.FC = () => {
   useEffect(() => attachHubStore(), [])
   const notes = useHubStore((s) => s.notes)
-  const unread = useHubStore((s) => s.unread)
-  const markRead = useHubStore((s) => s.markNotesRead)
+  const services = useServiceNotices()
+  const authorUnread = useHubStore(s => s.unread)
+  const unread = authorUnread + services.unread
+  const markAuthor = useHubStore((s) => s.markNotesRead)
+  const markRead = React.useCallback(() => {
+    useServiceNotices.getState().mark()
+    if (authorUnread) void markAuthor()
+  }, [authorUnread, markAuthor])
   const clear = useHubStore((s) => s.clearNotes)
   const navigate = useNavigate()
   const open = useHubStore((s) => s.bellOpen)
@@ -135,8 +142,8 @@ export const HubBell: React.FC = () => {
                 </button>
                 <button
                   type="button"
-                  onClick={() => void clear()}
-                  disabled={notes.length === 0}
+                  onClick={() => { services.clear(); if (notes.length) void clear() }}
+                  disabled={!notes.length && !services.items.length}
                   title="Удалить все уведомления"
                   className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg px-2 text-[11px] text-muted-foreground transition hover:bg-destructive/15 hover:text-destructive disabled:cursor-default disabled:opacity-40"
                 >
@@ -144,10 +151,20 @@ export const HubBell: React.FC = () => {
                 </button>
               </div>
               <div className="custom-scrollbar min-h-0 flex-1 overflow-y-auto p-2">
-                {notes.length === 0 ? (
+                {notes.length === 0 && !services.items.length ? (
                   <p className="px-2 py-6 text-center text-xs text-muted-foreground">Уведомлений нет. Здесь появятся объявления автора, ответы на ваши отчёты и идеи, решения по вашим темам.</p>
                 ) : (
                   <ul className="space-y-1.5">
+                    {services.items.map(item => (
+                      <li key={'service-' + item.id}>
+                        <button type="button" className="flex w-full items-center gap-2 rounded-xl bg-foreground/[0.04] px-3 py-2 text-left text-xs hover:bg-foreground/[0.08]"
+                          onClick={() => { setOpen(false); navigate('/logs') }}>
+                          <span className="flex-1 font-medium">{item.title}</span>
+                          {item.count > 1 && <span className="rounded bg-primary/10 px-1 text-primary">× {item.count}</span>}
+                          <time className="text-muted-foreground tabular-nums">{new Date(item.time).toLocaleTimeString('ru-RU')}</time>
+                        </button>
+                      </li>
+                    ))}
                     {notes.map((n) => (
                       <NoteItem key={n.id} note={n} fresh={freshIds.has(n.id) || !n.read} compact onOpen={() => setOpen(false)} />
                     ))}
@@ -162,7 +179,7 @@ export const HubBell: React.FC = () => {
                 }}
                 className="cursor-pointer border-t border-border/50 bg-card/60 px-3 py-2 text-center text-xs font-medium text-primary transition hover:bg-card"
               >
-                Все сообщения
+                Сообщения поддержки
               </button>
             </motion.div>
           )}

@@ -64,3 +64,13 @@
 .sc-flash {
   animation: sc-flash 1s ease-out;
 }
+
+.sc-dialog-in :is(button, summary):not(:disabled) {
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, translate 110ms ease;
+}
+.sc-dialog-in :is(button, summary):not(:disabled):active {
+  translate: 0 1.5px;
+  box-shadow: none;
+}
+.sc-dialog-in aside { scrollbar-width: thin; scrollbar-color: var(--border) transparent; }

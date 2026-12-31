@@ -77,6 +77,16 @@ export const NOTE_KIND: Record<HubNote['kind'], NoteKindInfo> = {
     go: '',
     path: ''
   },
+  don_style: {
+    icon: HandHeart,
+    label: 'Оформление ника',
+    chip: 'bg-primary/15 text-primary',
+    bar: 'bg-primary',
+    hint: 'Личный подарок за поддержку проекта',
+    go: 'К сбору',
+    path: '/support',
+    anchor: DONATIONS_ANCHOR
+  },
   don_ok: {
     icon: HandHeart,
     label: 'Пожертвование подтверждено',

@@ -1,3 +1,5 @@
+import { applyLxProfile } from './incy-lx-profile'
+import { sampleNode,type NodeQuality } from './node-quality'
 /**
  * Общие инструменты замеров для INCY, ExitLag и автовыбора узла.
  *
@@ -20,9 +22,11 @@ import {
   loadIncySettings,
   buildSingBoxOutbound,
   buildWireGuardEndpoint,
+  readSingBoxVersion,
   type IncyNode
 } from './incy-engine'
 import { buildChainOutbounds, corePreferenceFor, computePorts } from './incy-topology'
+import { applySingBoxSchema } from './incy-core-compat'
 import { buildXrayConfig } from './incy-xray'
 import { dataDir, incyBinaryPath, isXrayAvailable, xrayAssetsDir, xrayBinaryPath } from '../utils/dirs'
 import { registerChild, unregisterChild } from '../utils/child-registry'
@@ -150,6 +154,10 @@ export async function startTempCore(node: IncyNode, signal?: AbortSignal, chain?
       }
     }
     bin = incyBinaryPath()
+    const version = await readSingBoxVersion(bin)
+    applyLxProfile(config, node, settings, version)
+    applySingBoxSchema(config, version)
+    signal?.throwIfAborted()
   }
   if (!existsSync(bin)) throw new Error(`ядро не найдено: ${bin}`)
   writeFileSync(tmp, JSON.stringify(config), 'utf-8')
@@ -315,7 +323,7 @@ function coreFetchError(error: unknown): CoreFetchResult {
   return { ok: false, status: 0, body: '', ms: 0, error: error instanceof Error ? error.message : String(error) }
 }
 
-async function fetchThroughSocks(socksPort: number, testUrl: string, timeoutMs: number, t0 = performance.now()): Promise<CoreFetchResult> {
+async function fetchThroughSocks(socksPort: number, testUrl: string, timeoutMs: number, t0 = performance.now(), method:'GET'|'HEAD'='GET'): Promise<CoreFetchResult> {
   let connection: net.Socket | undefined
   let stage: CoreFetchResult['stage'] = 'socks'
   try {
@@ -345,23 +353,28 @@ async function fetchThroughSocks(socksPort: number, testUrl: string, timeoutMs: 
     const text = await new Promise<string>((resolve) => {
       const chunks: Buffer[] = []
       let size = 0
-      const finish = (): void => resolve(Buffer.concat(chunks).toString('utf8'))
+      const finish = (): void => {
+        clearTimeout(deadlineTimer)
+        resolve(Buffer.concat(chunks).toString('utf8'))
+      }
+      const deadlineTimer=setTimeout(finish,left())
       sock.setTimeout(left(), finish)
       sock.on('data', (d: Buffer) => {
         if (!firstByte) firstByte = performance.now()
         chunks.push(d)
         size += d.length
-        if (size > 65536) finish()
+        if (size > 65536 || (method==='HEAD' && Buffer.concat(chunks).includes('\r\n\r\n'))) finish()
       })
       sock.once('error', finish)
       sock.once('close', finish)
       sock.write(
-        `GET ${url.pathname || '/'}${url.search} HTTP/1.1\r\nHost: ${url.hostname}\r\nUser-Agent: LAZEYKA\r\nConnection: close\r\n\r\n`
+        `${method} ${url.pathname || '/'}${url.search} HTTP/1.1\r\nHost: ${url.host}\r\nUser-Agent: LAZEYKA\r\nConnection: close\r\n\r\n`
       )
     })
     const m = /^HTTP\/1\.[01] (\d{3})/.exec(text)
     if (!m) return { ok: false, status: 0, body: '', ms: 0, error: 'нет ответа', stage }
     const idx = text.indexOf('\r\n\r\n')
+    if(method==='HEAD'&&idx<0)return coreFetchError('Неполный HTTP-ответ')
     return {
       ok: true,
       stage,
@@ -374,6 +387,29 @@ async function fetchThroughSocks(socksPort: number, testUrl: string, timeoutMs: 
   } finally {
     connection?.destroy()
   }
+}
+
+export async function probeNodeQuality(
+  node: IncyNode,
+  url: string,
+  valid: () => boolean,
+  chain?: ProbeChain,
+  purpose: 'quality' | 'availability' = 'quality'
+): Promise<NodeQuality> {
+  const empty={sent:0,received:0,medianMs:null,spreadMs:null}
+  return withCoreSlot(async()=>{
+    if(!valid())return empty
+    let temp:TempCore|undefined
+    try{
+      temp=await startTempCore(node,undefined,chain)
+      const port=temp.port
+      return await sampleNode(async()=>{
+        const result=await fetchThroughSocks(port,url,3500,performance.now(),'HEAD')
+        return result.ok&&result.status>=200&&result.status<400?result.ms:null
+      }, valid, purpose)
+    }catch{return empty}
+    finally{temp?.stop()}
+  })
 }
 
 type ChainProbeOutcome = 'ok' | 'core' | 'socks' | 'tls' | 'http'

@@ -123,12 +123,13 @@ export interface PlainResponse {
  * Запрос средствами Chromium приложения: системные DNS и прокси, проверка
  * сертификата — так же, как у обычной программы. Тело читаем до maxBytes.
  */
-export async function plainFetch(url: string, timeoutMs: number, maxBytes = 4096): Promise<PlainResponse> {
+export async function plainFetch(url: string, timeoutMs: number, maxBytes = 4096, freshPublic = false): Promise<PlainResponse> {
   const ac = new AbortController()
   const timer = setTimeout(() => ac.abort(), timeoutMs)
   const t0 = performance.now()
   try {
     const res = await enet.fetch(url, {
+      ...(freshPublic?{cache:'no-store' as const,credentials:'omit' as const}:{}),
       signal: ac.signal,
       redirect: 'follow',
       headers: { 'user-agent': UA, accept: '*/*', 'accept-language': 'en-US,en;q=0.8' }
@@ -173,8 +174,8 @@ export async function plainFetch(url: string, timeoutMs: number, maxBytes = 4096
       bodyDone
     }
   } catch (e) {
-    if (ac.signal.aborted) throw new Error(describeNetError(new Error('timeout'), Math.round(timeoutMs / 1000)))
-    throw new Error(describeNetError(e, Math.round(timeoutMs / 1000)))
+    if (ac.signal.aborted) throw new Error(describeNetError(new Error('timeout'), Math.round(timeoutMs / 1000)), { cause: e })
+    throw new Error(describeNetError(e, Math.round(timeoutMs / 1000)), { cause: e })
   } finally {
     clearTimeout(timer)
   }
@@ -183,6 +184,7 @@ export async function plainFetch(url: string, timeoutMs: number, maxBytes = 4096
 // ---- запрос Node (привязка к адресу, подключение на IP) --------------------------------
 
 export interface HttpsOpts {
+  signal?: AbortSignal
   timeoutMs: number
   /** Адрес физического адаптера. */
   localAddress?: string
@@ -214,6 +216,7 @@ export function httpsGet(url: string, o: HttpsOpts): Promise<HttpsResult> {
     const req = https.request(
       {
         host: o.connectIp ?? u.hostname,
+        signal: o.signal,
         port: Number(u.port) || 443,
         path: `${u.pathname}${u.search}`,
         method: 'GET',

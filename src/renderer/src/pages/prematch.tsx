@@ -1,3 +1,4 @@
+import { useWindowHidden } from '@renderer/store/lite-mode'
 import React, { useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
@@ -47,7 +48,8 @@ const SEV_DOT: Record<Severity, string> = { bad: 'bg-st-err', warn: 'bg-st-warn'
 const VERDICT_TONE: Record<VerdictKind, LzTone> = { good: 'on', warn: 'warn', bad: 'error', unknown: 'off' }
 
 const statLine = (s: SeriesStats | null): string =>
-  !s || s.received === 0 ? 'нет ответа' : `${s.avgMs} мс, разброс ±${s.jitterMs} мс, потери ${s.lossPct}%`
+  !s || !s.received ? 'нет ответа' : s.avgMs+' мс, ответов '+s.received+' из '+s.sent+(s.jitterMs==null?'':', джиттер '+s.jitterMs+' мс')
+
 
 type PmTab = 'check' | 'lag' | 'reports' | 'nat'
 
@@ -84,12 +86,14 @@ const PrematchPage: React.FC = () => {
     initPrematchListeners()
   }, [])
 
+  const hidden = useWindowHidden()
   // Секундомер нужен только пока идёт сессия.
   useEffect(() => {
-    if (!s.session) return
+    if (!s.session || hidden) return
+    setNow(Date.now())
     const t = setInterval(() => setNow(Date.now()), 1000)
     return () => clearInterval(t)
-  }, [s.session?.id])
+  }, [s.session?.id, hidden])
 
   // Пришёл новый отчёт — показать его.
   useEffect(() => {
@@ -108,7 +112,7 @@ const PrematchPage: React.FC = () => {
     return {
       last,
       avg: ok.length ? Math.round(ok.reduce((a, b) => a + b, 0) / ok.length) : null,
-      lossPct: session.samples.length ? Math.round(((session.samples.length - ok.length) / session.samples.length) * 1000) / 10 : 0,
+      lossPct: ok.length ? Math.round(((session.samples.length - ok.length) / session.samples.length) * 1000) / 10 : null,
       chart: bucketize(session.samples, 240)
     }
   }, [session?.samples])
@@ -124,7 +128,7 @@ const PrematchPage: React.FC = () => {
       link: { step: 'link' as const, state: 'done' as const, detail: linkText },
       gateway: { step: 'gateway' as const, state: check.gateway.ip ? ('done' as const) : ('skip' as const), detail: check.gateway.ip ? statLine(check.gateway.stats) : undefined },
       target: { step: 'target' as const, state: check.target.stats?.received ? ('done' as const) : ('fail' as const), detail: statLine(check.target.stats) },
-      ...(check.load ? { load: { step: 'load' as const, state: 'done' as const, detail: check.load.verdict } } : {})
+      ...(check.load ? { load: { step: 'load' as const, state: check.load.grade==='unknown'?('fail' as const):('done' as const), detail: check.load.verdict } } : {})
     }
   }, [s.steps, check])
   const runningStep = STEP_ORDER.find((k) => s.steps[k]?.state === 'run')
@@ -148,12 +152,12 @@ const PrematchPage: React.FC = () => {
     'Проверьте сеть перед матчем'
   )
   const text = session
-    ? `${session.label}: раз в 3 секунды один пакет на сервер, напрямую, без VPN. ${session.baselineMs == null ? 'Определяю обычный пинг по первым десяти ответам.' : `Обычный пинг в этой сессии — ${session.baselineMs} мс.`}`
+    ? `${session.label}: ${session.method==='icmp'?'ICMP':'A2S по UDP'} каждые 3 секунды. ${session.baselineMs == null ? 'Определяю обычный пинг по первым десяти ответам.' : `Обычный пинг в этой сессии — ${session.baselineMs} мс.`}`
     : s.checkRunning
       ? `${runningStep ? STEP_LABEL[runningStep] : 'Подготовка'}. Проверка занимает 20–30 секунд.`
       : check
         ? `Сервер ${check.target.label}: ${statLine(check.target.stats)}.${!check.viaPhysical ? ' Физический адаптер определить не удалось: при включённом VPN замер мог пройти через него.' : ''}`
-        : 'За полминуты: подключение, роутер, пинг, разброс и потери до сервера. Напрямую, без VPN и только по кнопке.'
+        : 'Проверьте роутер, задержку до сервера и долю запросов без ответа. Замер начнётся по кнопке.'
 
   const tabs: SegmentedItem<PmTab>[] = [
     { id: 'check', label: session ? 'Сессия' : 'Проверка', icon: session ? Activity : Wifi, title: 'Ход проверки, найденные проблемы и график сессии' },
@@ -255,7 +259,7 @@ const PrematchPage: React.FC = () => {
                   className="h-10 rounded-xl px-5 text-[13px]"
                   disabled={busy || !s.target.trim()}
                   onClick={() => void s.startSession()}
-                  title="Сессия: во время матча раз в 3 секунды на сервер отправляется один пакет. По итогам будет отчёт с пингом, потерями и графиком. Проверка перед ней не обязательна."
+                  title="Сессия: во время матча раз в 3 секунды на сервер отправляется один пакет. По итогам будет отчёт с пингом, пропущенными ответами и графиком. Проверка перед ней не обязательна."
                 >
                   {s.starting ? <Loader2 className="size-4 animate-spin" /> : <Play className="size-3.5 fill-current" />}
                   Начать сессию
@@ -270,11 +274,11 @@ const PrematchPage: React.FC = () => {
                   icon={<Zap />}
                   tone={live.last == null && session.samples.length ? 'error' : 'on'}
                   label="Сейчас"
-                  value={live.last == null ? (session.samples.length ? 'потеря' : '—') : <LiveNumber value={`${live.last} мс`} />}
+                  value={live.last == null ? (session.samples.length ? 'нет ответа' : '—') : <LiveNumber value={`${live.last} мс`} />}
                   title="Результат последнего замера"
                 />
                 <StatChip icon={<Gauge />} label="Средний" value={fmtMs(live.avg)} title="Среднее по всем ответам с начала сессии" />
-                <StatChip icon={<Hash />} tone={live.lossPct > 0 ? 'warn' : 'on'} label="Потери" value={`${live.lossPct}%`} title="Доля замеров без ответа" />
+                <StatChip icon={<Hash />} tone={live.lossPct==null?'off':live.lossPct > 0 ? 'warn' : 'on'} label="Без ответа" value={live.lossPct==null?'—':live.lossPct+'%'} title="Доля замеров без ответа" />
                 <StatChip icon={<AlarmClock />} label="Время" value={elapsed} className="min-w-[150px] flex-1" />
                 <StatChip
                   icon={<BellRing />}
@@ -291,13 +295,13 @@ const PrematchPage: React.FC = () => {
                   icon={<Gauge />}
                   tone={check ? VERDICT_TONE[check.verdict.kind] : 'off'}
                   label="До сервера"
-                  value={check?.target.stats?.received ? `${check.target.stats.avgMs} мс, ±${check.target.stats.jitterMs}` : '—'}
+                  value={check?.target.stats?.received ? `${check.target.stats.avgMs} мс` : '—'}
                 />
                 <StatChip
                   icon={<Hash />}
-                  tone={check?.target.stats ? (check.target.stats.lossPct > 0 ? 'warn' : 'on') : 'off'}
-                  label="Потери"
-                  value={check?.target.stats ? `${check.target.stats.lossPct}%` : '—'}
+                  tone={check?.target.stats?.lossPct !=null ? (check.target.stats.lossPct > 0 ? 'warn' : 'on') : 'off'}
+                  label="Без ответа"
+                  value={check?.target.stats?.lossPct !=null ? `${check.target.stats.lossPct}%` : '—'}
                 />
                 <StatChip
                   icon={<Router />}
@@ -346,11 +350,28 @@ const PrematchPage: React.FC = () => {
           <LzPanel className="space-y-4 p-4">
             <LzSectionHead
               title="Проверка перед каткой"
-              hint="За 20–30 секунд проверяет по порядку: как вы подключены (кабель или Wi-Fi и какой сигнал), насколько быстро отвечает ваш роутер и каков пинг, разброс и потери до сервера. Если пинг до роутера плохой, проблема дома, а не у провайдера или сервера."
-              sub="Все замеры идут напрямую, без VPN"
+              hint="За 20–30 секунд проверяет по порядку: как вы подключены (кабель или Wi-Fi и какой сигнал), насколько быстро отвечает ваш роутер и каков пинг, разброс и доля запросов без ответа. Роутер может ограничивать ответы ICMP. Сравните результаты с другим сервером."
+              sub={check?.target.route??"Роутер и игровой сервер проверяются отдельно"}
             />
             <CheckSteps steps={stepsView} withLoad={Boolean(s.settings?.checkLoad)} />
 
+            {check && !s.checkRunning && (
+              <div data-quality-summary className="space-y-2 rounded-xl border border-border bg-foreground/[0.025] p-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <strong className="break-all">{check.target.label} · {check.target.method==='icmp'?'ICMP':check.target.method==='a2s'?'A2S по UDP':'ICMP и A2S'}</strong>
+                  <span className="text-muted-foreground">{new Date(check.at).toLocaleTimeString('ru-RU')}</span>
+                </div>
+                {check.target.stats?.received ? <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                  {[
+                    ['Ответы',check.target.stats.received+' из '+check.target.stats.sent],
+                    ['Медиана',fmtMs(check.target.stats.medianMs)],
+                    ['Джиттер',fmtMs(check.target.stats.jitterMs)],
+                    ['Максимум',fmtMs(check.target.stats.maxMs)]
+                  ].map(([label,value])=><div key={label} className="min-w-0"><span className="text-muted-foreground">{label}</span><div className="mt-1 text-sm font-bold tabular-nums">{value}</div></div>)}
+                </div>:<p>Сервер не ответил на контрольные запросы. Оценить потери нельзя.</p>}
+                <p className="text-muted-foreground">{check.target.method==='a2s'?'ICMP без ответа. Измерена задержка игровых запросов A2S. ':''}Джиттер показывает среднюю разницу между соседними ответами. Сервер может ограничивать запросы, поэтому пропуски не доказывают потерю игровых пакетов.</p>
+              </div>
+            )}
             {check && !s.checkRunning && check.verdict.issues.length > 0 && (
               <ul className="space-y-1.5">
                 {check.verdict.issues.map((i) => (
@@ -368,7 +389,7 @@ const PrematchPage: React.FC = () => {
             )}
             {check && !s.checkRunning && check.load && check.load.grade !== 'unknown' && (
               <p className="text-[12px] text-muted-foreground">
-                Под нагрузкой: в покое {fmtMs(check.load.idleMs)}, под нагрузкой {fmtMs(check.load.loadedMs)}, скорость {check.load.downloadMbps ?? '—'} Мбит/с.
+                ICMP · {check.load.target} · ответов в покое {check.load.idleReplies}/10, при скачивании {check.load.loadedReplies}/10. В покое {fmtMs(check.load.idleMs)}, под нагрузкой {fmtMs(check.load.loadedMs)}, скорость {check.load.downloadMbps ?? '—'} Мбит/с.
               </p>
             )}
 
@@ -377,8 +398,8 @@ const PrematchPage: React.FC = () => {
                 id="prematch-load"
                 icon={<TimerReset />}
                 title="Проверить под нагрузкой"
-                desc="Скачает около 100–300 МБ и займёт ещё около 25 секунд."
-                hint="Пока канал нагружен скачиванием, замеряется пинг. Если он сильно растёт, то любая загрузка в вашей сети (Steam, торрент, видео) будет вызывать лаги в игре."
+                desc="Дополнительно до 300 МБ трафика и около 25 секунд."
+                hint="Пока канал нагружен скачиванием, замеряется пинг. Рост задержки при скачивании может мешать игре."
                 checked={Boolean(s.settings?.checkLoad)}
                 disabled={busy}
                 onChange={s.setCheckLoad}
@@ -391,7 +412,7 @@ const PrematchPage: React.FC = () => {
           <>
             <SettingsGroup
               title="Сигнал о лагах"
-              hint="Работает только во время сессии. Лаг — это пинг выше обычного на заданное число мс либо несколько потерянных пакетов подряд. «Обычный» пинг — медиана первых 10 замеров сессии. Сигнал ничего не меняет в сети и VPN, он только предупреждает."
+              hint="Работает только во время сессии. Лаг — это пинг выше обычного на заданное число мс либо несколько запросов без ответа подряд. «Обычный» пинг — медиана первых 10 замеров сессии. Сигнал ничего не меняет в сети и VPN, он только предупреждает."
               sub="Предупреждает звуком и уведомлением, когда связь с сервером ухудшилась"
             >
               <Rows>
@@ -415,11 +436,11 @@ const PrematchPage: React.FC = () => {
                 <SettingRow
                   id="prematch-lag-loss"
                   icon={<Hash />}
-                  title="Потерянных пакетов подряд"
+                  title="Пропусков ответа подряд"
                   hint="Сколько замеров подряд без ответа считать обрывом связи. Замер идёт раз в 3 секунды."
                   on={lag.enabled}
                   disabled={!lag.enabled}
-                  control={<NumControl label="Потерянных пакетов подряд" value={lag.lossStreak} min={1} max={10} unit="шт." disabled={!lag.enabled} onChange={(v) => s.patchLag({ lossStreak: v })} />}
+                  control={<NumControl label="Пропусков ответа подряд" value={lag.lossStreak} min={1} max={10} unit="шт." disabled={!lag.enabled} onChange={(v) => s.patchLag({ lossStreak: v })} />}
                 />
                 <SettingRow
                   id="prematch-lag-cooldown"
@@ -476,7 +497,7 @@ const PrematchPage: React.FC = () => {
                 <EmptyState
                   icon={<ClipboardList />}
                   title="Отчётов пока нет"
-                  text="Отчёт появится после первой завершённой сессии: пинг, потери, скачки и график за весь матч."
+                  text="Отчёт появится после первой завершённой сессии: пинг, пропуски ответов, скачки и график за весь матч."
                   action={
                     <Button size="sm" className="h-9 gap-1.5 rounded-xl px-4 text-xs" disabled={busy || !s.target.trim()} onClick={() => void s.startSession()}>
                       <Play className="size-3.5 fill-current" />

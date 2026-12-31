@@ -1,3 +1,4 @@
+import { windowsCoreStore } from './incy-core-store'
 import { is } from '@electron-toolkit/utils'
 import { existsSync, mkdirSync, readFileSync, statSync } from 'fs'
 import { spawnSync } from 'child_process'
@@ -264,7 +265,9 @@ function newerCore(runtimePath: string, bundledPath: string, core: 'sing-box' | 
 }
 
 export function incyBinaryPath(): string {
-  return newerCore(path.join(incyRuntimeDir(), binName('sing-box')), path.join(bundledNetworkDir(), 'incy', binName('sing-box')), 'sing-box')
+  const bundle = path.join(bundledNetworkDir(), 'incy', binName('sing-box'))
+  const store = process.platform === 'win32' ? windowsCoreStore() : incyRuntimeDir()
+  return store ? newerCore(path.join(store, binName('sing-box')), bundle, 'sing-box') : bundle
 }
 
 /**
@@ -275,10 +278,12 @@ export function incyBinaryPath(): string {
  * responsible for Hysteria2 and for the TUN adapter.
  *
  * Same runtime-first lookup as every other binary: an auto-updated copy in
- * %APPDATA%\lazeyka\runtime\incy wins over the one shipped in the installer.
+ * The verified Windows update store is compared with the one shipped in the installer.
  */
 export function xrayBinaryPath(): string {
-  return newerCore(path.join(incyRuntimeDir(), binName('xray')), path.join(bundledNetworkDir(), 'incy', binName('xray')), 'xray')
+  const bundle = path.join(bundledNetworkDir(), 'incy', binName('xray'))
+  const store = process.platform === 'win32' ? windowsCoreStore() : incyRuntimeDir()
+  return store ? newerCore(path.join(store, binName('xray')), bundle, 'xray') : bundle
 }
 
 /** True when an xray.exe is available in either location. */

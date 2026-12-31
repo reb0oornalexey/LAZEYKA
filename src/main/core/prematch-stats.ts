@@ -66,7 +66,7 @@ export const REPORT_SERIES_POINTS = 300
 export interface SeriesStats {
   sent: number
   received: number
-  lossPct: number
+  lossPct: number | null
   avgMs: number | null
   minMs: number | null
   maxMs: number | null
@@ -130,7 +130,7 @@ export function median(values: number[]): number | null {
 
 /** Среднее отклонение между соседними полученными замерами. */
 export function jitterOf(rtts: number[]): number | null {
-  if (rtts.length < 2) return rtts.length ? 0 : null
+  if (rtts.length < 2) return null
   let sum = 0
   for (let i = 1; i < rtts.length; i++) sum += Math.abs(rtts[i] - rtts[i - 1])
   return Math.round((sum / (rtts.length - 1)) * 10) / 10
@@ -141,7 +141,7 @@ export function summarizeSeries(samples: (number | null)[]): SeriesStats {
   const ok = samples.filter((s): s is number => typeof s === 'number' && Number.isFinite(s))
   const sent = samples.length
   if (!ok.length) {
-    return { sent, received: 0, lossPct: sent ? 100 : 0, avgMs: null, minMs: null, maxMs: null, medianMs: null, jitterMs: null }
+    return { sent, received: 0, lossPct: null, avgMs: null, minMs: null, maxMs: null, medianMs: null, jitterMs: null }
   }
   const med = median(ok) as number
   return {
@@ -396,7 +396,7 @@ export interface CheckVerdictInput {
   target: { replied: boolean; stats: SeriesStats | null }
   gateway: { found: boolean; replied: boolean; stats: SeriesStats | null }
   link: LinkInfo
-  load: { grade: 'A' | 'B' | 'C' | 'D' | 'unknown'; increaseMs: number | null; lossPct: number } | null
+  load: { grade: 'A' | 'B' | 'C' | 'D' | 'unknown'; increaseMs: number | null; lossPct: number | null } | null
 }
 
 const dbmText = (v: number): string => `${v}`.replace('-', '−')
@@ -411,7 +411,7 @@ export function buildCheckVerdict(inp: CheckVerdictInput): Verdict {
   // Дом: роутер.
   let homeBad = false
   if (inp.gateway.replied && g) {
-    const loss = g.lossPct
+    const loss = g.lossPct ?? 0
     const avg = g.avgMs ?? 0
     const jit = g.jitterMs ?? 0
     const fix =
@@ -423,7 +423,7 @@ export function buildCheckVerdict(inp: CheckVerdictInput): Verdict {
       issues.push({
         id: 'gateway',
         severity: 'bad',
-        title: `До роутера уже ${avg} мс${loss > 0 ? ` и теряется ${loss}% пакетов` : ''}. Проблема у вас дома.`,
+        title: `До роутера уже ${avg} мс${loss > 0 ? `, без ответа ${loss}% пакетов` : ''}. Повторите замер. Роутер может ограничивать ответы на пинг.`,
         advice: fix,
         short: 'сеть дома работает плохо'
       })
@@ -432,12 +432,12 @@ export function buildCheckVerdict(inp: CheckVerdictInput): Verdict {
       issues.push({
         id: 'gateway',
         severity: 'warn',
-        title: `До роутера ${avg} мс, разброс ±${jit} мс${loss > 0 ? `, потери ${loss}%` : ''}. Домашняя сеть работает неровно.`,
+        title: `До роутера ${avg} мс, разброс ${jit} мс${loss > 0 ? `, потери ${loss}%` : ''}. Сравните с повторным замером.`,
         advice: fix,
         short: 'дома неровная сеть'
       })
     } else {
-      issues.push({ id: 'gateway', severity: 'ok', title: `Роутер отвечает быстро (${avg} мс), домашняя сеть в порядке.`, advice: '' })
+      issues.push({ id: 'gateway', severity: 'ok', title: `Роутер отвечает быстро (${avg} мс), в этом замере задержка до роутера низкая.`, advice: '' })
     }
   } else if (!inp.gateway.found) {
     issues.push({ id: 'gateway', severity: 'info', title: 'Роутер не удалось найти или он не отвечает на пинг. Домашнюю сеть отдельно проверить нельзя.', advice: 'Ничего делать не нужно, но причину лагов придётся искать по остальным пунктам.' })
@@ -484,7 +484,7 @@ export function buildCheckVerdict(inp: CheckVerdictInput): Verdict {
         severity: homeBad ? 'warn' : 'info',
         title: 'Подключение идёт на частоте 2,4 ГГц. В этом диапазоне работают все соседские роутеры, поэтому он чаще даёт скачки пинга.',
         advice: 'Если роутер двухдиапазонный, подключитесь к сети 5 ГГц (часто она называется так же с припиской 5G).',
-        short: homeBad ? 'Wi-Fi 2,4 ГГц перегружен' : undefined
+        short: homeBad ? 'стоит проверить Wi-Fi 2,4 ГГц' : undefined
       })
     }
   } else if (link.type === 'wifi' || link.type === 'wifi-unknown') {
@@ -527,43 +527,45 @@ export function buildCheckVerdict(inp: CheckVerdictInput): Verdict {
     } else {
       issues.push({ id: 'ping', severity: 'ok', title: `Пинг до сервера ${avg} мс, это хорошо.`, advice: '' })
     }
-    if (jit >= JITTER_BAD_MS) {
+    if(t.jitterMs==null){
+      issues.push({id:'jitter',severity:'info',title:'Для оценки разброса нужно хотя бы два ответа.',advice:''})
+    }else if (jit >= JITTER_BAD_MS) {
       issues.push({
         id: 'jitter',
         severity: 'bad',
-        title: `Пинг сильно скачет (разброс ±${jit} мс). В матче это выглядит как рывки и «телепорты».`,
-        advice: homeCause ? 'Начните с дома: кабель вместо Wi-Fi, перезагрузка роутера, остановите загрузки.' : 'Дома всё ровно, значит причина дальше: у провайдера или на маршруте. Посмотрите трассировку на вкладке «Оптимизатор».',
+        title: `Пинг сильно скачет (разброс ${jit} мс). В матче это выглядит как рывки и «телепорты».`,
+        advice: homeCause ? 'Начните с дома: кабель вместо Wi-Fi, перезагрузка роутера, остановите загрузки.' : 'Сравните результаты с другим сервером. Посмотрите трассировку на вкладке «Оптимизатор».',
         short: 'пинг сильно скачет'
       })
     } else if (jit >= JITTER_WARN_MS) {
       issues.push({
         id: 'jitter',
         severity: 'warn',
-        title: `Пинг слегка скачет (разброс ±${jit} мс).`,
-        advice: homeCause ? 'Помогает кабель вместо Wi-Fi и пауза загрузок на время матча.' : 'Дома всё ровно, значит скачки возникают у провайдера или на маршруте. Посмотрите трассировку на вкладке «Оптимизатор».',
+        title: `Пинг слегка скачет (разброс ${jit} мс).`,
+        advice: homeCause ? 'Помогает кабель вместо Wi-Fi и пауза загрузок на время матча.' : 'Сравните результаты с другим сервером. Посмотрите трассировку на вкладке «Оптимизатор».',
         short: 'возможны скачки пинга'
       })
     } else {
-      issues.push({ id: 'jitter', severity: 'ok', title: `Пинг ровный (разброс ±${jit} мс).`, advice: '' })
+      issues.push({ id: 'jitter', severity: 'ok', title: `Пинг ровный (разброс ${jit} мс).`, advice: '' })
     }
-    if (t.lossPct >= LOSS_BAD_PCT) {
+    if (t.lossPct != null && t.lossPct >= LOSS_BAD_PCT) {
       issues.push({
         id: 'loss',
         severity: 'bad',
-        title: `До сервера теряется ${t.lossPct}% пакетов. В матче это рывки и «резиновые» возвраты.`,
-        advice: homeCause ? 'Подключите кабель, перезагрузите роутер.' : 'Дома потерь нет, значит пакеты теряются у провайдера или на маршруте. Сообщите провайдеру или попробуйте другой датацентр.',
-        short: 'теряются пакеты'
+        title: `Без ответа осталось ${t.lossPct}% пакетов. Причину по одной серии определить нельзя.`,
+        advice: homeCause ? 'Подключите кабель, перезагрузите роутер.' : 'Сравните с другим датацентром. Сервер может ограничивать частоту ответов.',
+        short: 'есть пропуски ответов'
       })
-    } else if (t.lossPct >= LOSS_WARN_PCT) {
+    } else if (t.lossPct != null && t.lossPct >= LOSS_WARN_PCT) {
       issues.push({
         id: 'loss',
         severity: 'warn',
-        title: `Потеряно ${t.sent - t.received} из ${t.sent} пакетов до сервера.`,
-        advice: 'Одиночная потеря бывает. Если повторяется, повторите проверку и сравните: стабильные потери говорят о проблеме в сети.',
-        short: 'иногда теряются пакеты'
+        title: `Без ответа осталось ${t.sent - t.received} из ${t.sent} пакетов до сервера.`,
+        advice: 'Повторите замер. Сервер может ограничивать частоту ответов.',
+        short: 'иногда есть пропуски ответов'
       })
     } else {
-      issues.push({ id: 'loss', severity: 'ok', title: 'Потерь пакетов до сервера нет.', advice: '' })
+      issues.push({ id: 'loss', severity: 'ok', title: 'Получены ответы на все контрольные запросы.', advice: '' })
     }
   }
 
@@ -574,7 +576,7 @@ export function buildCheckVerdict(inp: CheckVerdictInput): Verdict {
       issues.push({
         id: 'load',
         severity: 'bad',
-        title: `Под нагрузкой пинг растёт на ${l.increaseMs ?? '?'} мс${l.lossPct ? ` и теряется ${l.lossPct}% пакетов` : ''}. Любая загрузка в сети превратит матч в слайд-шоу.`,
+        title: `Под нагрузкой пинг растёт на ${l.increaseMs ?? '?'} мс${l.lossPct ? `, без ответа ${l.lossPct}% пакетов` : ''}. Возможны задержки при одновременной загрузке.`,
         advice: 'На время матча остановите загрузки (Steam, торренты, обновления) на всех устройствах. Надолго помогает функция SQM / Smart Queue в настройках роутера.',
         short: 'под нагрузкой сеть проседает'
       })
@@ -587,28 +589,26 @@ export function buildCheckVerdict(inp: CheckVerdictInput): Verdict {
         short: 'загрузки в сети мешают игре'
       })
     } else if (l.grade === 'A' || l.grade === 'B') {
-      issues.push({ id: 'load', severity: 'ok', title: 'Под нагрузкой пинг почти не растёт, загрузки в сети игре не мешают.', advice: '' })
+      issues.push({ id: 'load', severity: 'ok', title: 'В этой проверке задержка выросла менее чем на 30 мс.', advice: '' })
     } else {
-      issues.push({ id: 'load', severity: 'info', title: 'Проверку под нагрузкой выполнить не удалось (серверы для скачивания недоступны).', advice: 'Её можно повторить позже.' })
+      issues.push({ id: 'load', severity: 'info', title: 'Недостаточно данных для оценки задержки под нагрузкой.', advice: 'Её можно повторить позже.' })
     }
   }
 
   const order: Record<Severity, number> = { bad: 0, warn: 1, info: 2, ok: 3 }
   issues.sort((a, b) => order[a.severity] - order[b.severity])
 
+  if(!inp.target.replied||!t||t.received<3)return {kind:'unknown',headline:'Недостаточно ответов сервера для оценки',issues}
   const bad = issues.filter((i) => i.severity === 'bad')
   const warn = issues.filter((i) => i.severity === 'warn')
   if (bad.length) {
-    return { kind: 'bad', headline: 'Будет лагать', issues }
+    return { kind: 'bad', headline: 'Есть признаки нестабильной связи', issues }
   }
   if (warn.length) {
     const shorts = warn.map((i) => i.short).filter((s): s is string => !!s).slice(0, 2)
     return { kind: 'warn', headline: shorts.length ? `Играть можно, но ${shorts.join(' и ')}` : 'Играть можно, но есть замечания', issues }
   }
-  if (!inp.target.replied) {
-    return { kind: 'unknown', headline: 'Сервер не отвечает на пинг, оценить нельзя', issues }
-  }
-  return { kind: 'good', headline: 'Можно играть', issues }
+  return { kind: 'good', headline: 'Связь стабильна в этом замере', issues }
 }
 
 // ---- детектор лагов --------------------------------------------------------------
@@ -677,7 +677,7 @@ export function createLagDetector(): LagDetector {
       if (now - lastSignal < s.cooldownSec * 1000) return null
       if (rtt == null && streak >= s.lossStreak) {
         lastSignal = now
-        return { kind: 'loss', at: now, rttMs: null, baselineMs: base, lostInRow: streak, message: `Потеряно пакетов подряд: ${streak}. Связь с сервером прерывается.` }
+        return { kind: 'loss', at: now, rttMs: null, baselineMs: base, lostInRow: streak, message: `Запросов без ответа подряд — ${streak}. Проверьте связь с сервером.` }
       }
       if (rtt != null && base != null && rtt > base + s.spikeMs) {
         lastSignal = now
@@ -703,19 +703,19 @@ export function buildSessionStats(samples: (number | null)[]): SessionStats {
 
 export function buildSessionVerdict(st: SessionStats, durationMs: number): { kind: VerdictKind; text: string } {
   if (st.received < REPORT_MIN_SAMPLES) {
-    return { kind: 'unknown', text: st.received === 0 ? 'Ответов от сервера не было, оценить сессию нельзя.' : 'Сессия слишком короткая для выводов.' }
+    return { kind: 'unknown', text: st.received === 0 ? 'Ответов от сервера не было, оценить сессию нельзя.' : 'Для оценки сессии недостаточно ответов.' }
   }
   const hours = Math.max(durationMs, 10 * 60 * 1000) / 3_600_000
   const perHour = st.spikes / hours
   const jit = st.jitterMs ?? 0
   const parts: string[] = []
   let sev = 0
-  if (st.lossPct >= REPORT_LOSS_BAD_PCT) {
+  if (st.lossPct != null && st.lossPct >= REPORT_LOSS_BAD_PCT) {
     sev = 2
-    parts.push(`теряли пакеты (${st.lossPct}%)`)
-  } else if (st.lossPct >= REPORT_LOSS_WARN_PCT) {
+    parts.push(`пропущены ответы (${st.lossPct}%)`)
+  } else if (st.lossPct != null && st.lossPct >= REPORT_LOSS_WARN_PCT) {
     sev = Math.max(sev, 1)
-    parts.push(`были потери пакетов (${st.lossPct}%)`)
+    parts.push(`были пропуски ответов (${st.lossPct}%)`)
   }
   if (perHour >= REPORT_SPIKES_PER_HOUR_BAD || jit >= REPORT_JITTER_BAD_MS) {
     sev = 2
@@ -725,7 +725,7 @@ export function buildSessionVerdict(st: SessionStats, durationMs: number): { kin
     parts.push(`пинг временами скакал (скачков: ${st.spikes})`)
   }
   if (sev === 0) {
-    return { kind: 'good', text: `Матч прошёл ровно: средний пинг ${st.avgMs} мс, потерь ${st.lossPct > 0 ? `${st.lossPct}%` : 'нет'}.` }
+    return { kind: 'good', text: `Матч прошёл ровно: средний пинг ${st.avgMs} мс, пропусков ответов ${st.lossPct ? `${st.lossPct}%` : 'нет'}.` }
   }
   const head = sev === 2 ? 'Связь была нестабильной' : 'В целом нормально'
   return { kind: sev === 2 ? 'bad' : 'warn', text: `${head}: ${parts.join(', ')}. Средний пинг ${st.avgMs} мс.` }

@@ -1,3 +1,5 @@
+import { trackActivity } from './activity'
+import { isRoutineTelegramInfo, telegramLogKey, telegramLogLevel } from './hub-pure'
 import { ChildProcess, spawn, exec, execFile } from 'child_process'
 import { emitServiceStatusChanged } from '../utils/status-bus'
 import { createConnection, createServer } from 'net'
@@ -10,7 +12,8 @@ import { BrowserWindow } from 'electron'
 import { tgwsBinaryPath, tgwsCliPaths } from '../utils/dirs'
 import { registerChild, unregisterChild, registeredPids } from '../utils/child-registry'
 import { getAppConfig, patchAppConfig } from '../config'
-import { showSystemNotification } from '../utils/notifications'
+import { componentNotifier } from '../utils/notifications'
+const showSystemNotification = componentNotifier('tgws')
 import { logToFile } from '../utils/file-logger'
 
 // ---- module state ----------------------------------------------------------
@@ -73,14 +76,14 @@ function log(type: ControllerLog['type'], payload: string): void {
   }
   // Mirrored to disk: core stdout is exactly what post-mortem debugging needs,
   // and the renderer's ring buffer keeps only the last 500 lines of a session.
-  logToFile(entry)
-  broadcast('log', entry)
+  broadcast('log', logToFile(entry))
 }
 
 function setStatus(next: Partial<CoreStatus>): void {
   const prev = status.state
   status = { ...status, ...next }
   broadcast('tgws:status', status)
+  trackActivity('telegram',status.state==='running')
   emitServiceStatusChanged()
 
   if (prev !== 'running' && status.state === 'running') {
@@ -371,8 +374,8 @@ function withLock<T>(fn: () => Promise<T>): Promise<T> {
   return next
 }
 
-export function startTgws(): Promise<void> {
-  return withLock(() => startTgwsImpl())
+export function startTgws(autoScenario = false): Promise<void> {
+  return withLock(() => startTgwsImpl(autoScenario))
 }
 export function stopTgws(): Promise<void> {
   return withLock(() => stopTgwsImpl())
@@ -425,13 +428,6 @@ async function ensureCloudflareInZapret(userDomains: string[]): Promise<void> {
  */
 let generation = 0
 
-/** Уровень строки лога Flowseal по её содержимому (он пишет всё в stderr). */
-function levelOf(line: string): ControllerLog['type'] {
-  if (/\b(ERROR|CRITICAL|Traceback)\b/.test(line)) return 'error'
-  if (/\bWARNING\b/.test(line)) return 'warn'
-  return 'info'
-}
-
 /**
  * Фильтр вывода Flowseal. На уровне INFO он пишет строку на КАЖДОЕ соединение
  * Telegram («pool hit», «WS session closed», «trying CF proxy»…) и раз в
@@ -439,40 +435,25 @@ function levelOf(line: string): ControllerLog['type'] {
  * забивался только TgWsProxy, а в отчёт не попадало ничего другого.
  *
  *  - строки отдельных соединений ([127.0.0.1:порт]) уровня INFO не выводим;
- *  - статистику — раз в 15 минут;
+ *  - штатные счётчики и успешное обновление списка прокси пропускаем;
  *  - предупреждения и ошибки — с точностью до порта клиента не чаще раза в
  *    минуту, с числом пропущенных повторов;
  *  - служебные строки запуска и прочее INFO — как есть (с тем же ограничением
  *    на повторы).
  */
-const TGWS_STATS_EVERY_MS = 15 * 60_000
 const TGWS_DEDUPE_MS = 60_000
-let lastStatsAt = 0
 const tgwsRecent = new Map<string, { at: number; skipped: number }>()
-
-function tgwsKey(line: string): string {
-  return line
-    .replace(/\[127\.0\.0\.1:\d+\]\s*/g, '')
-    .replace(/\d+(?:\.\d+)?\s*(?:s|ms|KB|MB|B)\b/g, 'N')
-    .replace(/\d+/g, 'N')
-}
 
 function emitTgwsLine(raw: string): void {
   // Flowseal ставит своё время («22:22:16  INFO   ») — у нас оно уже есть.
   const line = raw.trimEnd().replace(/^\d{2}:\d{2}:\d{2}\s+/, '')
   if (!line.trim()) return
-  const level = levelOf(line)
+  const level = telegramLogLevel(line)
   if (level === 'info') {
     if (/\[127\.0\.0\.1:\d+\]/.test(line)) return
-    if (/\bstats:/.test(line)) {
-      const now = Date.now()
-      if (now - lastStatsAt < TGWS_STATS_EVERY_MS) return
-      lastStatsAt = now
-      log('info', line)
-      return
-    }
+    if (isRoutineTelegramInfo(line)) return
   }
-  const key = tgwsKey(line)
+  const key = telegramLogKey(maskSecrets(line))
   const now = Date.now()
   const prev = tgwsRecent.get(key)
   if (prev && now - prev.at < TGWS_DEDUPE_MS) {
@@ -509,7 +490,7 @@ function pythonEnv(): NodeJS.ProcessEnv {
   return env
 }
 
-async function startTgwsImpl(): Promise<void> {
+async function startTgwsImpl(autoScenario: boolean): Promise<void> {
   if (child) {
     log('warn', 'startTgws ignored: already running')
     return
@@ -533,6 +514,7 @@ async function startTgwsImpl(): Promise<void> {
   setStatus({ state: 'starting', startedAt: Date.now(), lastError: undefined })
   log('info', '═══ TG WS PROXY STARTUP ═══')
 
+  tgwsRecent.clear()
   const myGen = ++generation
   let proc: ChildProcess | null = null
   try {
@@ -594,7 +576,8 @@ async function startTgwsImpl(): Promise<void> {
     // Worker'ом и каждая попытка заканчивается TimeoutError (так и было в
     // логах). Добавляем в свой список Zapret сами и перезапускаем его, если
     // список изменился.
-    await ensureCloudflareInZapret([...workerDomains, ...splitDomains(t.cfproxyUserDomain)])
+    // Автосценарий не меняет списки и не перезапускает Zapret.
+    if (!autoScenario) await ensureCloudflareInZapret([...workerDomains, ...splitDomains(t.cfproxyUserDomain)])
 
     if (workerOnly) {
       log('info', `маршрут: всё через свой Cloudflare Worker (${workerDomains.length} дом.), прямой WebSocket выключен`)
@@ -651,7 +634,7 @@ async function startTgwsImpl(): Promise<void> {
     })
     thisProc.on('exit', (code, signal) => {
       unregisterChild(thisProc.pid)
-      log('info', `exited code=${code} signal=${signal ?? 'none'}`)
+      log('info', `${stopRequested ? 'остановлен по запросу' : 'exited'} code=${code} signal=${signal ?? 'none'}`)
       // Процесс уже заменён или остановлен намеренно — состояние не трогаем.
       if (myGen !== generation) return
       const wasGraceful = stopRequested || code === 0 || signal === 'SIGTERM'
@@ -914,8 +897,8 @@ function measureDCLatency(domain: string, ip: string, port = 443, timeoutMs = 25
     exec(`ping -n 1 -w ${timeoutMs} ${ip}`, { windowsHide: true }, (err, stdout) => {
       if (!err && stdout) {
         const ttlMatch =
-          stdout.match(/[=<](\d+)\s*(?:ms|мс|[^\x00-\x7F]{1,4})?\s+TTL=/i) ||
-          stdout.match(/(\d+)\s*(?:ms|мс|[^\x00-\x7F]{1,4})\s+TTL=/i)
+          stdout.match(/[=<](\d+)\s*(?:ms|мс|[\u0080-\uFFFF]{1,4})?\s+TTL=/i) ||
+          stdout.match(/(\d+)\s*(?:ms|мс|[\u0080-\uFFFF]{1,4})\s+TTL=/i)
         if (ttlMatch) {
           return done(parseInt(ttlMatch[1], 10))
         }

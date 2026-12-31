@@ -29,9 +29,11 @@ export function useLiveTraffic(active: boolean): LiveTraffic {
       setCurrentTx(0)
       return
     }
+    let pending = false
     const poll = async (): Promise<void> => {
       // Свёрнутое окно ничего не опрашивает — это запуск netstat в main.
-      if (document.visibilityState === 'hidden') return
+      if (pending || document.visibilityState === 'hidden') return
+      pending = true
       try {
         const speed = await systemGetNetworkSpeed()
         if (!mounted) return
@@ -43,6 +45,8 @@ export function useLiveTraffic(active: boolean): LiveTraffic {
         setTx((p) => [...p, t].slice(-POINTS))
       } catch {
         /* ignore */
+      } finally {
+        pending = false
       }
     }
     void poll()

@@ -105,7 +105,7 @@ const GamePortsEditor: React.FC<Props> = ({ disabled = false, mode, onModeChange
       if (reset) setSelected([])
       onModeChange(res.mode)
       toast.success(reset ? 'Порты сброшены на 1024-65535' : 'Порты Game Filter сохранены', {
-        description: 'Если Zapret включён, он перезапущен — изменения уже действуют',
+        description: 'Включено ручное управление. Игровой режим не изменит выбранные порты.',
         style: POWER_ON_BANNER_STYLE
       })
     } catch (e) {

@@ -12,6 +12,11 @@ const desktopSupported = process.platform === 'win32'
 const snowhushTreePath = (): string => join(__dirname, 'weather-art', 'snowhush-fir.png')
 let dispose: (() => void) | null = null
 
+let reload: (() => void) | null = null
+export function reloadWeatherPreferences(): void {
+  reload?.()
+}
+
 export function stopWeatherOnQuit(): void {
   dispose?.()
 }
@@ -175,7 +180,17 @@ export function initWeather(owner: BrowserWindow): void {
     powerMonitor.removeListener('suspend', suspend)
     powerMonitor.removeListener('resume', resume)
     for (const channel of ['weather:get', 'weather:set', 'weather:clear', 'weather:treeArt']) ipcMain.removeHandler(channel)
+    reload = null
     dispose = null
+  }
+  reload = () => {
+    settings = normalizeWeather(JSON.parse(readFileSync(settingsFile, 'utf8')))
+    if (!desktopSupported) settings.scope = 'app'
+    // Keep an inactive effect paused until explicitly enabled or next startup.
+    active = active && settings.enabled
+    error = null
+    restore()
+    broadcast()
   }
   dispose = close
   owner.once('closed', close)

@@ -18,7 +18,7 @@ async function invoke<T>(channel: string, ...args: unknown[]): Promise<T> {
 
 // ---- панель сервисов ------------------------------------------------------------
 
-export type ServiceId = 'youtube' | 'discord' | 'telegram' | 'twitch' | 'steam' | 'chatgpt' | 'claude' | 'gemini'
+export type ServiceId = 'youtube' | 'discord' | 'telegram' | 'twitch' | 'steam' | 'chatgpt' | 'claude' | 'gemini' | 'supercell' | 'github'
 export type ServiceState = 'ok' | 'slow' | 'down' | 'region' | 'unchecked'
 
 /** Плитки в порядке показа; домен — для «Проверки сайта». */
@@ -30,6 +30,8 @@ export const SERVICE_META: { id: ServiceId; name: string; siteDomain: string }[]
   { id: 'steam', name: 'Steam', siteDomain: 'store.steampowered.com' },
   { id: 'chatgpt', name: 'ChatGPT', siteDomain: 'chatgpt.com' },
   { id: 'claude', name: 'Claude', siteDomain: 'claude.ai' },
+  { id: 'github', name: 'GitHub', siteDomain: 'github.com' },
+  { id: 'supercell', name: 'Supercell', siteDomain: 'supercell.com' },
   { id: 'gemini', name: 'Gemini', siteDomain: 'gemini.google.com' }
 ]
 
@@ -53,7 +55,7 @@ export const diagServices = (force = false): Promise<ServicesReport> => invoke('
 
 // ---- нейросети по DNS -------------------------------------------------------------
 
-export type AiDnsState = 'open' | 'region' | 'fail'
+export type AiDnsState = 'open' | 'region' | 'fail' | 'uncertain'
 
 export interface AiDnsCell {
   providerId: string
@@ -76,7 +78,8 @@ export interface AiDnsResult {
   bestId: string | null
 }
 
-export const diagAiDns = (): Promise<AiDnsResult> => invoke('diag:aiDns')
+export const diagAiDns = (selection?: import('../../../shared/dns-sites').DnsSelection): Promise<AiDnsResult> => invoke('diag:aiDns', selection)
+export const stopDnsComparison = (): Promise<void> => invoke('diag:stopDnsComparison')
 
 /** Подписка на ход проверки (событие diag:aiDnsCell); возвращает функцию отписки. */
 export function onAiDnsEvent(cb: (e: AiDnsEvent) => void): () => void {
@@ -205,3 +208,4 @@ export function agoText(at: number | null, now = Date.now()): string {
   return `проверено ${m} мин назад`
 }
 import type { BufferbloatPhase, BufferbloatResult } from '../../../shared/bufferbloat'
+

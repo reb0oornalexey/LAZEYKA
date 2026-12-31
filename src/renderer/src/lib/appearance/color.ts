@@ -114,9 +114,9 @@ export function hsvToRgb({ h, s, v, a }: HSVA): RGBA {
   const c = v * s
   const x = c * (1 - Math.abs(((h / 60) % 2) - 1))
   const m = v - c
-  let r = 0
-  let g = 0
-  let b = 0
+  let r: number
+  let g: number
+  let b: number
   const hh = ((h % 360) + 360) % 360
   if (hh < 60) [r, g, b] = [c, x, 0]
   else if (hh < 120) [r, g, b] = [x, c, 0]
@@ -170,9 +170,9 @@ export function hslToRgb({ h, s, l, a }: HSLA): RGBA {
   const x = c * (1 - Math.abs(((h / 60) % 2) - 1))
   const m = l - c / 2
   const hh = ((h % 360) + 360) % 360
-  let r = 0
-  let g = 0
-  let b = 0
+  let r: number
+  let g: number
+  let b: number
   if (hh < 60) [r, g, b] = [c, x, 0]
   else if (hh < 120) [r, g, b] = [x, c, 0]
   else if (hh < 180) [r, g, b] = [0, c, x]

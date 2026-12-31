@@ -1,3 +1,4 @@
+import { useWindowHidden } from '@renderer/store/lite-mode'
 import React, { useCallback, useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import { Clock, LayoutGrid, Loader2, Palette, RefreshCw, Share2 } from 'lucide-react'
@@ -37,19 +38,15 @@ export const ThemeGallery: React.FC<{ className?: string; openRequest?: number }
     if (openRequest) setAllOpen(true)
   }, [openRequest])
 
+  const hidden = useWindowHidden()
+  useEffect(() => { void loadSocial() }, [loadSocial])
   useEffect(() => {
-    const refresh = (): void => {
-      if (!document.hidden) void loadGallery(false, 'head')
-    }
+    if (hidden) return
+    const refresh = (): void => { void loadGallery(false, 'head') }
     refresh()
-    void loadSocial()
     const timer = window.setInterval(refresh, 60_000)
-    document.addEventListener('visibilitychange', refresh)
-    return () => {
-      window.clearInterval(timer)
-      document.removeEventListener('visibilitychange', refresh)
-    }
-  }, [loadGallery, loadSocial])
+    return () => window.clearInterval(timer)
+  }, [hidden, loadGallery])
 
   const openViewer = useCallback((item: GalleryItem, items: GalleryItem[]) => {
     const i = items.findIndex((x) => x.id === item.id)

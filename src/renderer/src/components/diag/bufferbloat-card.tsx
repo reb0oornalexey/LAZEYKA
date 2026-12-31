@@ -19,9 +19,17 @@ const latency = (n: number | null): string => n === null ? '—' : `${format(n)}
 const added = (n: number | null): string => n === null ? '—' : `+${format(n)} мс`
 
 function advice(r: BufferbloatResult): string[] {
-  if (!r.grade) return [
-    'Для оценки нужны замеры в обоих направлениях. Повторите тест, когда соединение стабильно и другие загрузки остановлены.'
-  ]
+  if (!r.grade) {
+    const tips: string[] = []
+    for (const phase of ['download', 'upload'] as const) {
+      const { issue } = r[phase]
+      const label = phase === 'download' ? 'При скачивании' : 'При отдаче'
+      if (issue === 'traffic') tips.push(label + ' не хватило подтверждённых данных для замера скорости.')
+      if (issue === 'short') tips.push(label + ' нагрузка была слишком короткой или прерывалась.')
+      if (issue === 'latency') tips.push(label + ' получено меньше трёх замеров задержки HTTPS.')
+    }
+    return [...tips, 'Для оценки нужны оба направления. Приостановите фоновые загрузки и повторите тест.']
+  }
   const tips: string[] = []
   if (r.grade === 'A+' || r.grade === 'A') {
     tips.push('Соединение остаётся отзывчивым под нагрузкой. Менять настройки очередей по этому результату не требуется.')
@@ -102,10 +110,11 @@ export function BufferbloatCard(): React.JSX.Element {
               <LiveNumber value={grade ?? '—'} className={cn('text-3xl font-extrabold tabular-nums', TONE_TEXT[tone])} />
               <div>
                 <div className="text-sm font-semibold">{grade ? 'Итоговая оценка' : 'Недостаточно данных для оценки'}</div>
-                <div className="text-[11px] text-muted-foreground">{r.server} · {r.viaVpn ? 'Через INCY' : 'Системный маршрут'}</div>
+                <div className="text-[11px] text-muted-foreground">{new Date(r.at).toLocaleTimeString('ru-RU')} · HTTPS · {r.server} · {r.viaVpn ? 'Через INCY' : 'Системный маршрут'}</div>
               </div>
             </div>
           </div>
+          <p className="text-xs text-muted-foreground">Учтено замеров HTTPS · в покое {r.idleSamples} · скачивание {r.download.samples} · отдача {r.upload.samples}. Измеряется время ответа сервера. Потери пакетов этим способом определить нельзя.</p>
           <div className="grid gap-2 sm:grid-cols-3">
             <StatChip icon={<Activity />} label="Без нагрузки" value={latency(r.idleMs)} className="w-full" />
             <StatChip icon={<ArrowDown />} label="При скачивании" value={added(r.download.addedMs)} className="w-full"

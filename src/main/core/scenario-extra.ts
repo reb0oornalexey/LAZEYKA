@@ -7,7 +7,12 @@ import { applyStreamerModeFromScenario, setDiscordFromScenario } from './streame
 import { applyMiniFromScenario } from './mini-window'
 import { setLanEnabledFromScenario } from './lan-hub'
 import { prematchScenarioInfo, startSessionFromScenario, stopSessionFromScenario } from './prematch'
-import { EXTRA_KEYS, normalizeExtra, prematchPlan, type ScenarioExtra } from './scenario-extra-logic'
+import {
+  EXTRA_KEYS,
+  normalizeExtra,
+  prematchPlan,
+  type ScenarioExtra
+} from './scenario-extra-logic'
 
 export interface ExtraStep {
   what: string
@@ -24,7 +29,11 @@ async function run(steps: ExtraStep[], what: string, fn: () => Promise<string>):
 }
 
 /** Один шаг 1.3.0 по ключу (для своего порядка шагов). Нет значения в сценарии — шага нет. */
-export async function applyExtraStep(key: (typeof EXTRA_KEYS)[number], raw: unknown, steps: ExtraStep[]): Promise<void> {
+export async function applyExtraStep(
+  key: (typeof EXTRA_KEYS)[number],
+  raw: unknown,
+  steps: ExtraStep[]
+): Promise<void> {
   const s: ScenarioExtra = normalizeExtra(raw)
   if (key === 'streamer') {
     if (s.streamer) {
@@ -98,6 +107,7 @@ export async function applyExtraStep(key: (typeof EXTRA_KEYS)[number], raw: unkn
 /** Все шаги 1.3.0 в порядке по умолчанию: стример → мини-окно → раздача → Discord → «Перед каткой». */
 export async function applyExtraSteps(raw: unknown): Promise<ExtraStep[]> {
   const steps: ExtraStep[] = []
-  for (const k of ['streamer', 'mini', 'lan', 'discord', 'prematch'] as const) await applyExtraStep(k, raw, steps)
+  for (const k of ['streamer', 'mini', 'lan', 'discord', 'prematch'] as const)
+    await applyExtraStep(k, raw, steps)
   return steps
 }

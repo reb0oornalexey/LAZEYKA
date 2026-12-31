@@ -191,7 +191,7 @@ function readSections(text: string): ConfSections {
   let section: 'interface' | 'peer' | 'other' | null = null
   let peerCount = 0
 
-  for (const rawLine of text.replace(/^﻿/, '').split(/\r?\n/)) {
+  for (const rawLine of text.replace(/^\uFEFF/, '').split(/\r?\n/)) {
     const line = rawLine.trim()
     if (!line) continue
     if (line.startsWith('#') || line.startsWith(';')) {
@@ -264,6 +264,7 @@ export function parseWireGuardConf(text: string, name?: string): IncyNode {
     tag: 'proxy',
     address,
     private_key: privateKey,
+    ...(iface['profile']?.toLowerCase() === 'cloudflare' ? { profile: 'cloudflare' } : {}),
     peers: [
       {
         address: ep.host,

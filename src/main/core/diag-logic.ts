@@ -13,7 +13,7 @@ import { WIFI_MEDIUM_DBM, WIFI_WEAK_DBM } from './prematch-stats'
 // A. Панель сервисов
 // ======================================================================================
 
-export type ServiceId = 'youtube' | 'discord' | 'telegram' | 'twitch' | 'steam' | 'chatgpt' | 'claude' | 'gemini'
+export type ServiceId = 'youtube' | 'discord' | 'telegram' | 'twitch' | 'steam' | 'chatgpt' | 'claude' | 'gemini' | 'supercell' | 'github'
 
 export type ServiceState = 'ok' | 'slow' | 'down' | 'region' | 'unchecked'
 
@@ -106,6 +106,12 @@ export const SERVICES: ServiceSpec[] = [
     okHosts: ['anthropic.com', 'claude.ai', 'claude.com'],
     region: { region403: true, markers: REGION_MARKERS },
     dnsHost: 'claude.ai'
+  },
+  {
+    id: 'github', name: 'GitHub', url: 'https://github.com/', siteDomain: 'github.com', okHosts: ['github.com']
+  },
+  {
+    id: 'supercell', name: 'Supercell', url: 'https://supercell.com/', siteDomain: 'supercell.com', okHosts: ['supercell.com']
   },
   {
     id: 'gemini',
@@ -218,6 +224,7 @@ export type PointProbe =
     }
   /** Первый запрос протокола Telegram напрямую на дата-центры: ответил хоть один — доступно. */
   | { kind: 'mtproto' }
+  | { kind: 'game-tcp' }
   /** Тот же запрос через локальный Telegram-прокси LAZEYKA. */
   | { kind: 'tg-proxy' }
 
@@ -236,6 +243,7 @@ export interface ServicePoint {
 export type PointState = 'ok' | 'slow' | 'down' | 'region' | 'unverified'
 
 export interface PointResult {
+  dnsUnresolved?: boolean
   key: string
   state: PointState
   detail: string
@@ -273,7 +281,7 @@ export const SERVICE_POINTS: Record<ServiceId, ServicePoint[]> = {
       // же домена, длинный текстовый ответ (сотни КБ): читаем 48 КБ, чтобы
       // заметить замедление, а не только открытие соединения.
       probe: { kind: 'http', url: 'https://redirector.googlevideo.com/report_mapping', okHosts: ['googlevideo.com', 'google.com'], minBytes: 48 * 1024 },
-      failText: 'видео не грузится'
+      failText: 'не удалось проверить видеосервер YouTube'
     },
     {
       key: 'img',
@@ -375,7 +383,7 @@ export const SERVICE_POINTS: Record<ServiceId, ServicePoint[]> = {
       role: 'part',
       // Выдаёт плейлисты трансляций; без параметров отвечает 403/404 — значит, доступен.
       probe: { kind: 'http', url: 'https://usher.ttvnw.net/', okHosts: ['ttvnw.net', 'twitch.tv'] },
-      failText: 'видео не грузится'
+      failText: 'не удалось проверить сервер трансляций Twitch'
     },
     {
       key: 'cdn',
@@ -414,6 +422,26 @@ export const SERVICE_POINTS: Record<ServiceId, ServicePoint[]> = {
   ],
   chatgpt: aiPoints('chatgpt', 'api.openai.com'),
   claude: aiPoints('claude', 'api.anthropic.com'),
+  github: [
+    ['web','Сайт','https://github.com/'],
+    ['release','Скачивание релиза','https://github.com/cli/cli/releases/download/v2.74.2/gh_2.74.2_checksums.txt'],
+    ['api','API','https://api.github.com/repos/octocat/Hello-World'],
+    ['raw','Отдельный файл','https://raw.githubusercontent.com/octocat/Hello-World/master/README'],
+    ['zip','Архив ZIP','https://codeload.github.com/octocat/Hello-World/zip/refs/heads/master'],
+    ['git','Git по HTTPS','https://github.com/octocat/Hello-World.git/info/refs?service=git-upload-pack'],
+    ['assets','Ресурсы страницы','https://github.githubassets.com/favicons/favicon.svg']
+  ].map(([key,label,url]):ServicePoint=>{
+    const host=new URL(url).hostname
+    return {key:'gh-'+key,label,host,role:key==='web'?'core':'part',failText:label,
+      probe:{kind:'http',url,okHosts:key==='release'?['release-assets.githubusercontent.com','objects.githubusercontent.com',host]:[host]}}
+  }),
+  supercell: [
+    ['brawl', 'Brawl Stars', 'game.brawlstarsgame.com'],
+    ['royale', 'Clash Royale', 'game.clashroyaleapp.com'],
+    ['clans', 'Clash of Clans', 'game.clashofclans.com']
+  ].map(([key,label,host]): ServicePoint => ({
+    key, label, host, role: 'core', probe: {kind:'game-tcp'}, failText: label + ' — нет ответа'
+  })),
   gemini: aiPoints('gemini', 'generativelanguage.googleapis.com')
 }
 
@@ -486,8 +514,50 @@ const shortFail = (t: string): string => t.replace(/\s*\(.*\)\s*$/, '')
  * Точки без результата считаются неответившими (общий таймаут).
  */
 export function decideTile(points: ServicePoint[], results: PointResult[], opts: { via?: 'proxy' | null } = {}): TileVerdict {
+  const dnsFailures = points.filter(p => p.role !== 'info' && results.some(r => r.key === p.key && r.dnsUnresolved))
+  if (dnsFailures.length) {
+    const answered = points.filter(p => p.role !== 'info' && results.some(r => r.key === p.key && (r.state === 'ok' || r.state === 'slow')))
+    const region = points.some(p => p.role === 'core' && results.some(r => r.key === p.key && r.state === 'region'))
+    const game = points[0]?.probe.kind === 'game-tcp'
+    if (!region) return {
+      state: 'partial',
+      note: answered.length ? 'Часть адресов не получена' : 'Проверьте DNS',
+      detail: (answered.length ? 'Есть ответ — ' + joinAnd(answered.map(p => p.label)) + '. ' : '') +
+        'Не удалось получить адрес для ' + dnsFailures.map(p => p.host).join(', ') +
+        '. Доступность этих точек не подтверждена.' + (game ? ' Проверяем TCP 9339 на этом ПК.' : ''),
+      failedHost: dnsFailures[0].host
+    }
+  }
+  if (points.length && points.every(p=>p.probe.kind==='game-tcp')) {
+    const count = points.filter(p=>results.some(r=>r.key===p.key && r.state==='ok')).length
+    return {
+      state: count===points.length ? 'ok' : count ? 'partial' : 'down',
+      note: count ? 'Серверы '+count+' из '+points.length : 'Нет ответа',
+      detail: 'Соединение с этого ПК по TCP 9339. Вход в игру, матчи и подключение телефона не проверяются.',
+      failedHost: null
+    }
+  }
   const byKey = new Map(results.map((r) => [r.key, r]))
   const get = (p: ServicePoint): PointResult => byKey.get(p.key) ?? { key: p.key, state: 'down', detail: 'нет ответа', ms: null }
+  if (points[0]?.key==='gh-web') {
+    const failed=points.filter(p=>!['ok','slow'].includes(get(p).state))
+    const slow=points.filter(p=>get(p).state==='slow')
+    const count=points.length-failed.length
+    const issue=failed[0]??slow[0]
+    const uncertain=failed.some(p=>get(p).state==='unverified')
+    const limit=issue && get(issue).detail==='Сервис ограничил число запросов'
+    const note=failed.length===points.length && !uncertain?'Нет доступа':
+      !issue?'Сайт и загрузки доступны':
+      failed.length>1?issue.label+' и ещё '+(failed.length-1):
+      limit?issue.label+' — лимит запросов':
+      get(issue).state==='unverified'?issue.label+' — нет данных':
+      failed.length?issue.label+' — сбой':issue.label+' медленно'
+    return {
+      state:failed.length?(count || uncertain?'partial':'down'):slow.length?'slow':'ok',
+      note,detail:'Успешно '+count+' из '+points.length+'. Проверяем публичные данные и небольшой файл релиза. Вход и отправку изменений не проверяем.',
+      failedHost:limit?null:issue?.host??null
+    }
+  }
   const core = points.filter((p) => p.role === 'core')
   const parts = points.filter((p) => p.role === 'part')
   const via = opts.via === 'proxy' ? 'через прокси LAZEYKA' : null
@@ -578,14 +648,41 @@ export function classifyPointResponse(
     okHosts: p.probe.okHosts,
     region: p.probe.region ? { region403: false, markers: REGION_MARKERS } : undefined
   }
+  if (p.key.startsWith('gh-')) {
+    const result=(state:PointState, detail:string):PointResult=>({key:p.key,state,detail,ms:o.ms})
+    if(!p.probe.okHosts.includes(o.finalHost))return result('down','Переход на посторонний домен')
+    if(o.cfChallenge)return result('unverified','Требуется проверка в браузере')
+    if(o.status===429 || (o.status===403 && /rate limit/i.test(o.body)))return result('unverified','Сервис ограничил число запросов')
+    if(o.status!==200)return result('down','HTTP '+o.status)
+    const b=o.body
+    const valid:Record<string,boolean>={
+      'gh-web':/<html\b/i.test(b)&&/github/i.test(b),
+      'gh-release':o.bodyDone===true && /^[a-f0-9]{64} {2}gh_2\.74\.2_linux_386\.deb/m.test(b) && b.includes('windows_amd64'),
+      'gh-api':/"full_name"\s*:\s*"octocat\/Hello-World"/i.test(b),
+      'gh-raw':o.bodyDone===true && b.trim()==='Hello World!',
+      'gh-zip':o.bodyDone===true && b.startsWith('PK\u0003\u0004') && b.includes('Hello-World-master/README') && b.includes('PK\u0005\u0006'),
+      'gh-git':b.startsWith('001e# service=git-upload-pack')&&b.includes(' HEAD'),
+      'gh-assets':b.includes('<svg')&&b.includes('</svg>')
+    }
+    if(!valid[p.key])return result('unverified','Получен неполный или неожиданный ответ')
+    return result(o.ms>SLOW_RESPONSE_MS?'slow':'ok',(p.key==='gh-release'?'Файл получен, '+o.bytes+' байт за ':'Ответ за ')+o.ms+' мс')
+  }
   const v = classifyServiceResponse(spec, o)
   if (v.state !== 'down' && v.state !== 'region' && (o.cfChallenge || (p.key === 'web' && p.probe.region && (o.status === 401 || o.status === 403)))) {
     return { key: p.key, state: 'unverified', detail: 'сервер ответил, но доступ нужно подтвердить в браузере', ms: o.ms }
   }
-  if (v.state !== 'down' && p.probe.minBytes && o.bytes !== undefined && o.bytes < p.probe.minBytes && o.bodyDone === false) {
+  if (v.state !== 'down' && v.state !== 'region' && p.probe.minBytes && o.bytes !== undefined && o.bytes < p.probe.minBytes) {
+    if (o.bodyDone) return { key: p.key, state: 'unverified', detail: 'Ответ короче контрольного объёма (' + o.bytes + ' Б)', ms: o.ms }
     return { key: p.key, state: 'down', detail: `данные идут очень медленно или обрываются (получено ${Math.round(o.bytes / 1024)} КБ)`, ms: o.ms }
   }
   return { key: p.key, state: v.state === 'unchecked' ? 'down' : v.state, detail: v.detail, ms: o.ms }
+}
+
+export function isDnsLookupError(error: unknown): boolean {
+  const err = error as { code?: string; message?: string; cause?: unknown } | null
+  const cause = err?.cause as { code?: string; message?: string } | undefined
+  return /ERR_NAME_NOT_RESOLVED|ENOTFOUND|ENODATA|EAI_AGAIN|ERR_NAME_RESOLUTION|ERR_DNS_(TIMED_OUT|SERVER_FAILED|MALFORMED_RESPONSE)/i
+    .test([err?.code, err?.message, cause?.code, cause?.message, typeof error === 'string' ? error : ''].join(' '))
 }
 
 /** Понятный текст для ошибки соединения (Chromium net::ERR_* и коды Node). */
@@ -596,7 +693,7 @@ export function describeNetError(err: unknown, timeoutSec = 6): string {
   if (/ERR_CERT|CERT_|certificate|UNABLE_TO_VERIFY|SELF.SIGNED|ERR_SSL_(VERSION|CLIENT_AUTH)/i.test(s)) {
     return 'сертификат сайта не прошёл проверку (возможна подмена)'
   }
-  if (/ERR_NAME_NOT_RESOLVED|ENOTFOUND|ENODATA|EAI_AGAIN|ERR_NAME_RESOLUTION/i.test(s)) return 'DNS не отдаёт адрес сайта'
+  if (isDnsLookupError(err)) return 'Не удалось получить адрес через DNS'
   if (/ERR_SSL|ssl|tls|handshake/i.test(s) && !/timed?[ _]?out|abort/i.test(s)) {
     return 'сбой защищённого соединения (часто так выглядит блокировка по DPI)'
   }

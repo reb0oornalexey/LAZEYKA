@@ -1,18 +1,20 @@
-import { exec } from 'node:child_process'
-import { promisify } from 'node:util'
-import { patchAppConfig } from '../config'
-import { getGameFilterMode, setGameFilterMode, type GameFilterMode } from './zapret-service-settings'
-import { showSystemNotification } from '../utils/notifications'
-import { getZapretStatus, restartZapret } from './zapret'
+import { windowsApps } from './scenario-processes-win'
+import { restartForGameFilter } from './scenario-monitor'
+import { getAppConfigSync, patchAppConfig } from '../config'
+import {
+  getGameFilterMode,
+  getGameFilterSettings,
+  setGameFilterSettings,
+  type GameFilterMode,
+  type GameFilterSettings
+} from './zapret-service-settings'
+import { BrowserWindow } from 'electron'
+import { appLog } from '../utils/app-logger'
+import { zapretBusy } from './zapret-busy'
+import { componentNotifier } from '../utils/notifications'
+const showSystemNotification = componentNotifier('games')
+import { getZapretStatus, restartZapretForFilter } from './zapret'
 import { listRunningProcessNames } from '../utils/mac-apps'
-
-/** GameFilter читается bat-файлом при запуске — работающий Zapret перезапускаем. */
-async function applyGameFilter(mode: GameFilterMode): Promise<void> {
-  await setGameFilterMode(mode)
-  if (getZapretStatus().state === 'running') await restartZapret().catch(() => void 0)
-}
-
-const execAsync = promisify(exec)
 
 export interface GameModeStatus {
   enabled: boolean
@@ -117,137 +119,188 @@ let timer: NodeJS.Timeout | null = null
 let activeProcess: string | null = null
 let activeGame: string | null = null
 let savedPreviousMode: GameFilterMode = 'off'
+let lastAppliedMode: GameFilterMode = 'off'
 
-/**
- * Имена запущенных процессов.
- *
- * Раньше строки CSV просто искались подстрокой `"имя.exe"`. Это ломалось на
- * длинных именах: `tasklist` укорачивает колонку с именем образа, и
- * `FortniteClient-Win64-Shipping.exe` в выводе выглядит обрезанным — точного
- * совпадения не случалось никогда. Теперь имя вынимается из первого поля CSV,
- * а сравнение терпит обрезку.
- */
-async function checkRunningProcesses(): Promise<string[]> {
-  if (process.platform === 'darwin') return listRunningProcessNames()
+// Match full image names in the current login session, like app scenarios.
+// Missing process data must never be treated as the game having exited.
+async function checkRunningProcesses(): Promise<Set<string> | null> {
   try {
-    const { stdout } = await execAsync('tasklist /FO CSV /NH', {
-      windowsHide: true,
-      maxBuffer: 8 * 1024 * 1024
-    })
-    const names: string[] = []
-    for (const line of stdout.split(/\r?\n/)) {
-      const m = line.match(/^"([^"]+)"/)
-      if (m) names.push(m[1].toLowerCase())
-    }
-    return names
+    const names =
+      process.platform === 'win32' ? await windowsApps(false) : await listRunningProcessNames()
+    return names.length ? new Set(names.map((name) => name.toLowerCase())) : null
   } catch {
-    return []
+    return null
   }
 }
 
-/** Запущен ли процесс с таким именем, с поправкой на обрезку имени в tasklist. */
-function isRunning(running: string[], name: string): boolean {
-  const wanted = name.toLowerCase()
-  // macOS: ps отдаёт полные пути, имена не обрезаются — только точное совпадение.
-  if (process.platform === 'darwin') return running.includes(wanted)
-  return running.some((got) => got === wanted || (got.length < wanted.length && wanted.startsWith(got)))
+// Automatic and manual writes must not race each other or restart Zapret twice.
+let queue = Promise.resolve()
+function serialize<T>(task: () => Promise<T>): Promise<T> {
+  const result = queue.then(task)
+  queue = result.then(
+    () => undefined,
+    () => undefined
+  )
+  return result
 }
 
+function notify(): void {
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed()) win.webContents.send('gameMode:changed')
+  }
+}
+
+function stopWatcher(): void {
+  if (timer) clearInterval(timer)
+  timer = null
+  activeProcess = null
+  activeGame = null
+}
+
+async function restartIfRunning(): Promise<void> {
+  if (getZapretStatus().state === 'running') await restartForGameFilter(restartZapretForFilter)
+}
+
+export function selectGameFilter(
+  next: Partial<Pick<GameFilterSettings, 'mode' | 'tcp' | 'udp'>>
+): Promise<GameFilterSettings> {
+  return serialize(async () => {
+    if (zapretBusy()) throw new Error('Дождитесь окончания проверки или обновления Zapret.')
+    const before = getGameFilterSettings()
+    const result = await setGameFilterSettings(next, null)
+    stopWatcher()
+    savedPreviousMode = result.mode
+    notify()
+    if (
+      before.mode !== result.mode ||
+      (result.mode !== 'off' && result.mode !== 'udp' && before.tcp !== result.tcp) ||
+      (result.mode !== 'off' && result.mode !== 'tcp' && before.udp !== result.udp)
+    )
+      await restartIfRunning()
+    return result
+  })
+}
+
+let scanning = false
 export async function runGameModeWatcherCycle(): Promise<void> {
-  // The live timer IS the enabled state. This used to read
-  // `cfg.smartGameModeEnabled`, a field that was never declared in AppConfig
-  // and never written — so every scheduled cycle returned here and the game
-  // mode never actually flipped the Game Filter, despite the UI showing it on.
-  if (!timer) return
-
-  const running = await checkRunningProcesses()
-  const found = targetProcesses().filter((g) => isRunning(running, g.name))
-  // Игра важнее лаунчера: при запущенных Steam и CS2 показать надо CS2.
-  const matched = found.find((g) => g.kind === 'game') ?? found[0] ?? null
-
-  const currentMode = getGameFilterMode()
-
-  if (matched && !activeProcess) {
-    activeProcess = matched.name
-    activeGame = matched.title
-    savedPreviousMode = currentMode
-    if (currentMode !== 'all') {
-      await applyGameFilter('all')
-      showSystemNotification('Игровой режим LAZEYKA', `Обнаружена игра: ${matched.title}. Game Filter включен (TCP + UDP).`, undefined, 'errors')
-    }
-    return
-  }
-
-  // Победитель сменился: запустили игру поверх работающего Steam или,
-  // наоборот, закрыли игру, а лаунчер остался. Фильтр уже включён и трогать
-  // его незачем — но показывать надо то, что происходит сейчас.
-  if (matched && activeProcess && matched.name !== activeProcess) {
-    const previous = activeGame
-    activeProcess = matched.name
-    activeGame = matched.title
-    if (previous !== matched.title && matched.kind === 'game') {
-      showSystemNotification('Игровой режим LAZEYKA', `Обнаружена игра: ${matched.title}.`, undefined, 'errors')
-    }
-    return
-  }
-
-  if (!matched && activeProcess) {
-    const old = activeGame
-    activeProcess = null
-    activeGame = null
-    if (currentMode !== savedPreviousMode) {
-      await applyGameFilter(savedPreviousMode)
-      showSystemNotification('Игровой режим LAZEYKA', `${old} закрыта. Game Filter возвращён в исходный режим.`, undefined, 'errors')
-    }
+  const owner = timer
+  if (!owner || scanning || zapretBusy()) return
+  scanning = true
+  try {
+    const running = await checkRunningProcesses()
+    if (!running) return
+    const found = targetProcesses().filter((g) => running.has(g.name.toLowerCase()))
+    // CS2 takes precedence over Steam and Discord. No inspection of game or anti-cheat traffic.
+    const cs2 = process.platform === 'win32' && running.has('cs2.exe')
+    const matched = found.find((g) => g.kind === 'game') ?? found[0] ?? null
+    await serialize(async () => {
+      if (
+        timer !== owner ||
+        zapretBusy() ||
+        ['starting', 'stopping'].includes(getZapretStatus().state)
+      )
+        return
+      const desired = cs2 ? 'off' : matched ? 'all' : savedPreviousMode
+      const current = getGameFilterMode()
+      // A restored profile or a change in service.bat also takes precedence.
+      if (current !== lastAppliedMode) {
+        await patchAppConfig({ smartGameModeEnabled: false, smartGameFilterBase: null })
+        stopWatcher()
+        savedPreviousMode = current
+        notify()
+        return
+      }
+      const changed = (matched?.name ?? null) !== activeProcess
+      if (desired !== current) await setGameFilterSettings({ mode: desired }, savedPreviousMode)
+      lastAppliedMode = desired
+      activeProcess = matched?.name ?? null
+      activeGame = matched?.title ?? null
+      if (changed || desired !== current) notify()
+      if (desired !== current) {
+        appLog(
+          'info',
+          'Игровой режим · ' +
+            (activeGame ?? 'выход') +
+            ' · Game Filter ' +
+            current +
+            ' → ' +
+            desired
+        )
+        await restartIfRunning()
+        showSystemNotification(
+          'Игровой режим LAZEYKA',
+          cs2
+            ? 'CS2 запущена. Game Filter временно выключен для совместимости с FACEIT.'
+            : matched
+              ? matched.title + '. Game Filter включён (TCP + UDP).'
+              : 'Восстановлен прежний Game Filter.',
+          undefined,
+          'errors'
+        )
+      }
+    })
+  } finally {
+    scanning = false
   }
 }
 
-/**
- * Start or stop the game watcher. `persist = false` is used when restoring the
- * saved state at boot so the restore doesn't rewrite the config it just read.
- */
-export function setGameModeWatcher(enabled: boolean, persist = true): void {
-  if (timer) {
-    clearInterval(timer)
-    timer = null
+function startWatcher(base: GameFilterMode): void {
+  lastAppliedMode = getGameFilterMode()
+  savedPreviousMode = base
+  const cycle = (): void => {
+    void runGameModeWatcherCycle().catch((err) => appLog('warn', 'Игровой режим · ' + String(err)))
   }
-
-  if (enabled) {
-    savedPreviousMode = getGameFilterMode()
-    // macOS: сбой смены Game Filter (Zapret может быть не установлен) не должен
-    // ронять опрос — следующий цикл попробует снова.
-    const cycle = (): void => {
-      const p = runGameModeWatcherCycle()
-      if (process.platform === 'darwin') p.catch(() => void 0)
-      else void p
-    }
-    timer = setInterval(cycle, 8000)
-    cycle()
-  } else {
-    // Turning the watcher off while a game is running would otherwise strand
-    // the Game Filter in "all" forever — restore what we found before.
-    if (activeProcess && getGameFilterMode() !== savedPreviousMode) {
-      void setGameFilterMode(savedPreviousMode).catch(() => void 0)
-    }
-    activeProcess = null
-    activeGame = null
-  }
-
-  if (!persist) return
-  void (async () => {
-    try {
-      await patchAppConfig({ smartGameModeEnabled: enabled })
-    } catch { /* noop */ }
-  })()
+  timer = setInterval(cycle, 8000)
+  cycle()
 }
 
-/**
- * Re-arm the watcher at startup if the user left it on. Called from
- * main/index.ts once the config is loaded.
- */
+export function setGameModeWatcher(enabled: boolean): Promise<void> {
+  return serialize(async () => {
+    if (enabled === Boolean(timer)) return
+    if (zapretBusy()) throw new Error('Дождитесь окончания проверки или обновления Zapret.')
+    const current = getGameFilterMode()
+    const restore = !enabled && current === lastAppliedMode && current !== savedPreviousMode
+    if (enabled) {
+      await patchAppConfig({ smartGameModeEnabled: true, smartGameFilterBase: current })
+      startWatcher(current)
+    } else {
+      if (restore) await setGameFilterSettings({ mode: savedPreviousMode }, null)
+      else await patchAppConfig({ smartGameModeEnabled: false, smartGameFilterBase: null })
+      stopWatcher()
+    }
+    notify()
+    if (restore) await restartIfRunning()
+  })
+}
+
 export function restoreGameModeFromConfig(cfg: AppConfig): void {
-  if (!cfg.smartGameModeEnabled) return
-  setGameModeWatcher(true, false)
+  if (!cfg.smartGameModeEnabled || timer || process.platform === 'linux') return
+  const base = cfg.smartGameFilterBase
+  startWatcher(base && ['off', 'tcp', 'udp', 'all'].includes(base) ? base : getGameFilterMode())
+}
+
+// Serialize profile replacement with manual choices and in-flight scans. Never
+// discard a running watcher when the preview is stale or the file commit fails.
+export function withGameModeRestore<T extends { success: boolean; message: string }>(
+  restore: () => Promise<T>
+): Promise<T> {
+  if (process.platform !== 'win32') return restore()
+  return serialize(async () => {
+    if (zapretBusy()) throw new Error('Дождитесь окончания проверки или обновления Zapret.')
+    const result = await restore()
+    if (!result.success) return result
+    stopWatcher()
+    try {
+      savedPreviousMode = getGameFilterMode()
+      restoreGameModeFromConfig(getAppConfigSync())
+      notify()
+      if (getZapretStatus().state === 'running')
+        result.message += '. Перезапустите Zapret, чтобы применить восстановленные настройки.'
+    } catch {
+      result.message += '. Перезапустите LAZEYKA для применения игрового режима.'
+    }
+    return result
+  })
 }
 
 export function getGameModeStatus(): GameModeStatus {

@@ -1,3 +1,4 @@
+import { strongestFile } from '../../../shared/strategy-check'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { Copy, FlaskConical, Hammer, Import, Loader2, Pencil, Play, RotateCcw, Search, SearchX, Sparkles, Square, Trash2, Wand2 } from 'lucide-react'
@@ -6,7 +7,7 @@ import { Input } from '@renderer/components/ui/input'
 import { Hint } from '@renderer/components/prematch/hint'
 import { EmptyState, LiveNumber, LzPanel, LzSectionHead, Segmented } from '@renderer/components/lz'
 import ZapretIcon from '@renderer/components/zapret-icon'
-import { ScoreCells } from '@renderer/components/zapret/score-cells'
+import { StrategyRating } from '@renderer/components/zapret/strategy-score'
 import { cn, POWER_ON_BANNER_STYLE } from '@renderer/lib/utils'
 import { useZapretLab } from '@renderer/store/zapret-lab-store'
 import type { StrategyTestReport, StrategyTestProgress } from '@renderer/utils/ipc'
@@ -25,6 +26,7 @@ interface Props {
   isMac: boolean
   report: StrategyTestReport | null
   progress: StrategyTestProgress | null
+  blockcheckBusy?: boolean
   testRunning: boolean
   testStopping: boolean
   onPick: (file: string) => void
@@ -47,6 +49,7 @@ const ZapretCatalog: React.FC<Props> = ({
   isMac,
   report,
   progress,
+  blockcheckBusy,
   testRunning,
   testStopping,
   onPick,
@@ -69,7 +72,7 @@ const ZapretCatalog: React.FC<Props> = ({
   const listRef = useRef<HTMLDivElement>(null)
   const searchRef = useRef<HTMLInputElement>(null)
   const picking = isAutopickRunning(autopick)
-  const busy = testRunning || picking || checking
+  const busy = blockcheckBusy || testRunning || picking || checking
 
   useEffect(() => {
     if (!focusSignal) return
@@ -101,7 +104,7 @@ const ZapretCatalog: React.FC<Props> = ({
       return `${s.title} ${s.description} ${customName(s.file) ?? ''}`.toLowerCase().includes(needle)
     })
     if (report) {
-      const score = (f: string): number => report.results[f]?.score ?? -1
+      const score = (f: string): number => report.results[f]?.confirmationFailed ? -0.5 : report.results[f]?.score ?? -1
       list = [...list].sort((a, b) => score(b.file) - score(a.file))
     } else {
       list = [...list].sort((a, b) => Number(!!customName(b.file)) - Number(!!customName(a.file)))
@@ -110,8 +113,14 @@ const ZapretCatalog: React.FC<Props> = ({
   }, [strategies, q, filter, report, testingFile])
 
   const ownCount = strategies.filter((s) => customName(s.file)).length
-  const passedCount = report ? Object.values(report.results).filter((r) => r.passed).length : 0
-  const testedCount = report ? Object.keys(report.results).length : 0
+  const measurements = strategies.flatMap(({file}) => {
+    const item = report?.results[file]
+    return item && !item.notRun ? [item] : []
+  })
+  const passedCount = measurements.filter(r => r.passed).length
+  const testedCount = measurements.length
+  const top = report && strongestFile(report.results, strategies.map(s => s.file), active)
+  const highest = top ? report?.results[top] : undefined
   const partial = !!report?.partial
 
   const basedOn = async (file: string, title: string): Promise<void> => {
@@ -177,26 +186,18 @@ const ZapretCatalog: React.FC<Props> = ({
 
   const filterItems = [
     { id: 'all' as Filter, label: `Все ${strategies.length}` },
-    { id: 'working' as Filter, label: report ? `Рабочие ${passedCount}` : 'Рабочие', title: report ? 'Прошли последнюю проверку' : 'Появится после «Проверить все»' },
+    { id: 'working' as Filter, label: report ? `Прошли ${passedCount}` : 'Прошли', title: report ? 'Стратегии, прошедшие обязательные проверки' : 'Появится после «Проверить все»' },
     ...(isMac ? [] : [{ id: 'own' as Filter, label: `Свои ${ownCount}` }])
   ]
 
   const summary = report ? (
     <>
-      <span className={cn('font-semibold tabular-nums', passedCount ? 'text-primary' : 'text-st-warn-text')}>
-        {passedCount} из {testedCount}
-      </span>{' '}
-      работают у вашего провайдера
-      {partial && (
-        <span className="text-st-warn-text">
-          , проверка остановлена ({testedCount}
-          {report.totalStrategies ? ` из ${report.totalStrategies}` : ''})
-        </span>
-      )}
-      {best && <span>, лучше всех «{customName(best) ?? best.replace(/\.bat$/i, '')}»</span>}
+      <span className="font-medium tabular-nums">Проверено {testedCount} из {strategies.length}</span>
+      {highest && <span> · лучший результат {highest.okCount}/{highest.totalCount}</span>}
+      {partial && !!report.pendingFiles?.length && <span> · осталось {report.pendingFiles.length}</span>}
     </>
   ) : (
-    'Выберите стратегию или проверьте все: программа покажет, какие работают у вашего провайдера'
+    'Выберите стратегию или проверьте все: программа покажет результаты по YouTube и Discord'
   )
 
   // ---- Живая полоса «Проверить все»: одно деление на стратегию.
@@ -211,7 +212,7 @@ const ZapretCatalog: React.FC<Props> = ({
       <div className="shrink-0 px-4 pt-3.5 pb-3">
         <LzSectionHead
           title="Каталог стратегий"
-          hint="Стратегия — набор приёмов, которыми Zapret обходит фильтр провайдера. Нажмите на строку, чтобы выбрать. Баллы — сколько из 10 проверочных сайтов открылось."
+          hint="Стратегия — набор приёмов, которыми Zapret обходит фильтр провайдера. Нажмите на строку, чтобы выбрать. Нажмите на балл, чтобы увидеть результаты запросов к YouTube, Discord и контрольным сайтам."
           sub={<span className="whitespace-normal">{summary}</span>}
           right={
             testRunning ? (
@@ -237,7 +238,7 @@ const ZapretCatalog: React.FC<Props> = ({
                   onClick={() => onStartTest(false)}
                   disabled={busy || strategies.length === 0}
                   className="h-8 rounded-lg text-xs"
-                  title="По очереди запустить каждую стратегию и проверить 10 сайтов. Займёт несколько минут; Zapret на это время выключится."
+                  title="По очереди запустить каждую стратегию и выполнить 10 запросов. Займёт несколько минут; Zapret на это время выключится."
                   data-tour="zapret-test-all"
                 >
                   <FlaskConical className="size-3.5" />
@@ -374,7 +375,7 @@ const ZapretCatalog: React.FC<Props> = ({
             const r = fresh ?? report?.results[s.file]
             const stale = testRunning && !fresh && !!r
             const isActive = active === s.file
-            const isBest = best === s.file && !testRunning
+            const isBest = best === s.file && r?.passed && !testRunning && s.file === top
             const isNow = currentFile === s.file
             const own = customName(s.file)
             const ownItem = own ? custom.find((c) => c.file === s.file) : undefined
@@ -402,7 +403,7 @@ const ZapretCatalog: React.FC<Props> = ({
                   type="button"
                   disabled={busy}
                   onClick={() => onPick(s.file)}
-                  title={r && !r.passed ? `Не прошла последнюю проверку (${r.okCount} из ${r.totalCount}). Выбрать всё равно можно.` : isActive ? 'Выбрана сейчас' : 'Выбрать эту стратегию'}
+                  title={r?.notRun ? "Проверка не завершилась" : r?.confirmationFailed ? 'Результат не подтвердился. Можно проверить ещё раз.' : r && !r.passed ? `Не прошла последнюю проверку (${r.okCount} из ${r.totalCount}). Выбрать всё равно можно.` : isActive ? 'Выбрана сейчас' : 'Выбрать эту стратегию'}
                   className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 rounded-lg py-0.5 pl-1 text-left disabled:cursor-not-allowed"
                 >
                   <span
@@ -435,22 +436,13 @@ const ZapretCatalog: React.FC<Props> = ({
                     )}
                   </span>
                 </button>
-                <Button
-                  size="xs"
-                  variant="outline"
-                  disabled={busy}
-                  className="shrink-0"
-                  title={`Проверить: ${own ?? s.title}`}
-                  aria-label={`Проверить: ${own ?? s.title}`}
-                  onClick={() => onStartTest(false, s.file)}
-                >
-                  {isNow ? <Loader2 className="animate-spin" /> : <FlaskConical />}
-                  <span className="@max-[690px]:hidden">{isNow ? 'Проверяется…' : 'Проверить'}</span>
-                </Button>
                 {/* Действия при наведении */}
                 {!isMac && (
                   <span className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
                     {onCloneZapret2 && own ? (
+                      <>
+                      <Button size="icon-xs" variant="ghost" title="Доработать в конструкторе"
+                        disabled={busy} onClick={() => onCloneZapret2(s.file)}><Pencil /></Button>
                       <Button
                         size={confirmDel === s.file ? 'xs' : 'icon-xs'}
                         variant="ghost"
@@ -461,6 +453,7 @@ const ZapretCatalog: React.FC<Props> = ({
                         <Trash2 />
                         {confirmDel === s.file && 'Удалить?'}
                       </Button>
+                      </>
                     ) : ownItem ? (
                       <>
                         <Button size="icon-xs" variant="ghost" title="Изменить в конструкторе" disabled={busy} onClick={() => void basedOn(s.file, own!)}>
@@ -488,20 +481,19 @@ const ZapretCatalog: React.FC<Props> = ({
                     )}
                   </span>
                 )}
-                <span
-                  className={cn('flex w-[104px] shrink-0 items-center justify-end gap-2', stale && 'opacity-45')}
-                  title={r ? `${stale ? 'Прошлая проверка: ' : ''}открылось ${r.okCount} из ${r.totalCount} сайтов` : 'Ещё не проверялась'}
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={busy}
+                  className="shrink-0"
+                  title={`Проверить: ${own ?? s.title}`}
+                  aria-label={`Проверить: ${own ?? s.title}`}
+                  onClick={() => onStartTest(false, s.file)}
                 >
-                  <ScoreCells ok={r?.okCount ?? null} total={r?.totalCount ?? null} title="" />
-                  <span
-                    className={cn(
-                      'w-8 text-right text-[11.5px] font-bold tabular-nums',
-                      !r ? 'text-muted-foreground/60' : r.okCount === r.totalCount ? 'text-primary' : r.okCount === 0 ? 'text-st-err-text' : 'text-st-warn-text'
-                    )}
-                  >
-                    {r ? `${r.okCount}/${r.totalCount}` : '—'}
-                  </span>
-                </span>
+                  {isNow ? <Loader2 className="animate-spin" /> : <FlaskConical />}
+                  <span className="@max-[690px]:hidden">{isNow ? 'Проверяется…' : r && !r.notRun ? 'Перепроверить' : 'Проверить'}</span>
+                </Button>
+                <StrategyRating compact result={r} label={own ?? s.title} stale={stale} />
               </div>
             )
           })

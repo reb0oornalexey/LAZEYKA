@@ -17,6 +17,7 @@ export const TrafficChip: React.FC<{ t: LiveTraffic; active: boolean; className?
   const b = t.tx.length >= 2 ? t.tx : [0, 0]
   return (
     <div
+      data-live-traffic
       className={cn(
         'flex min-w-0 items-center gap-3 rounded-xl border border-foreground/[0.08] bg-foreground/[0.035] py-1.5 pr-2 pl-3',
         className
@@ -29,7 +30,7 @@ export const TrafficChip: React.FC<{ t: LiveTraffic; active: boolean; className?
           <div className="text-[13px] font-semibold leading-snug text-muted-foreground">ждёт включения</div>
         ) : (
         <div className="flex items-center gap-2.5 text-[13px] font-semibold leading-snug">
-          <span className="flex items-center gap-0.5 text-primary">
+          <span className="flex items-center gap-0.5 text-[color:var(--rx-accent,var(--primary))]">
             <ArrowDown className="size-3.5" />
             <LiveNumber value={formatSpeed(rx)} />
           </span>
@@ -41,7 +42,7 @@ export const TrafficChip: React.FC<{ t: LiveTraffic; active: boolean; className?
         )}
       </div>
       <div className={cn('h-9 min-w-[90px] flex-1', !active && 'opacity-40')}>
-        <Sparkline a={a} b={b} colorB="var(--st-info)" onHover={active && t.rx.length >= 2 ? setHover : undefined} />
+        <Sparkline a={a} b={b} colorA="var(--rx-accent,var(--primary))" colorB="var(--st-info)" onHover={active && t.rx.length >= 2 ? setHover : undefined} />
       </div>
     </div>
   )

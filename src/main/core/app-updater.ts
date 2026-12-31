@@ -5,7 +5,6 @@ import { spawn } from 'child_process'
 import path from 'path'
 import { app, BrowserWindow, shell } from 'electron'
 import { createHash } from 'node:crypto'
-import { readFileSync } from 'fs'
 import { dataDir, exeDir } from '../utils/dirs'
 import { getAppConfig, patchAppConfig } from '../config'
 import { loadUpdateCache, saveUpdateCache } from '../utils/update-cache'
@@ -31,6 +30,7 @@ export interface AppUpdateInfo {
   assetName?: string
   assetUrl?: string
   assetSize?: number
+  assetSha256?: string
   releaseUrl?: string
   releaseNotes?: string
   publishedAt?: string
@@ -130,7 +130,14 @@ function hydrateCacheFromDisk(): void {
   if (cacheHydrated) return
   cacheHydrated = true
   const persisted = loadUpdateCache<AppUpdateInfo>(CACHE_NAME)
-  if (persisted) cache = persisted
+  if (!persisted) return
+  cache = persisted
+  const { assetUrl, assetSize, assetSha256 } = persisted.data
+  if (typeof assetUrl !== 'string' || knownDigests.has(assetUrl)) return
+  const size = typeof assetSize === 'number' && Number.isSafeInteger(assetSize) && assetSize > 0 ? assetSize : undefined
+  const sha256 = typeof assetSha256 === 'string' && /^[0-9a-f]{64}$/i.test(assetSha256)
+    ? assetSha256.toLowerCase() : undefined
+  if (size || sha256) knownDigests.set(assetUrl, { size, sha256 })
 }
 
 export async function checkAppUpdate(force = false): Promise<AppUpdateInfo> {
@@ -162,7 +169,7 @@ export async function checkAppUpdate(force = false): Promise<AppUpdateInfo> {
     release = await fetchLatestGithubRelease(REPO)
   } catch (e) {
     if (!force && cache?.data.tag) return fromCache()
-    throw new Error(`Не удалось проверить обновления LAZEYKA: ${describeNetworkError(e)}`)
+    throw new Error(`Не удалось проверить обновления LAZEYKA: ${describeNetworkError(e)}`, { cause: e })
   }
 
   if (release.draft || release.prerelease) {
@@ -210,6 +217,7 @@ export async function checkAppUpdate(force = false): Promise<AppUpdateInfo> {
     assetName: installerAsset?.name ?? fallbackAssetName,
     assetUrl: assetDownloadUrl,
     assetSize: installerAsset?.size,
+    assetSha256: assetDownloadUrl ? knownDigests.get(assetDownloadUrl)?.sha256 : undefined,
     releaseUrl: release.html_url ?? (tag ? `https://github.com/${REPO}/releases/tag/${tag}` : undefined),
     releaseNotes: release.body?.trim() || undefined,
     publishedAt: release.published_at,
@@ -278,7 +286,7 @@ function describeNetworkError(e: unknown): string {
 
 /** Как идёт загрузка обновления — то, что видно в окне. */
 export interface AppUpdateProgress {
-  state: 'downloading' | 'installing' | 'error' | 'cancelled'
+  state: 'downloading' | 'preparing' | 'installing' | 'error' | 'cancelled'
   receivedBytes: number
   /** Полный размер, если сервер его сообщил. */
   totalBytes: number | null
@@ -479,52 +487,72 @@ async function downloadToFile(
   }
 }
 
-/**
- * Download the installer and launch it in silent mode, then quit LAZEYKA
- * so NSIS can replace the on-disk files. The installer auto-relaunches the
- * new LAZEYKA when it's done; the user perceives the upgrade as ~5–10 s
- * of "closed and reopened".
- */
+let updateInProgress = false
+
+/** One transfer owns the cancel button and installer until it fails or the app quits. */
 export async function installAppUpdate(
   assetUrl: string,
-  expectedVersion?: string
+  expectedVersion?: string,
+  makeBackup?: boolean,
+  ui?: unknown
 ): Promise<{ scheduled: true }> {
+  if (updateInProgress) throw new Error('Обновление уже выполняется')
   if (process.platform === 'linux') throw new Error('На Linux обновите пакет LAZEYKA через менеджер пакетов')
-  if (!assetUrl) throw new Error('Пустая ссылка на установщик')
-  // Е6: копия настроек (.lazeyka) в папке данных перед обновлением — если включено.
-  {
-    const { backupProfileBeforeUpdate } = await import('./profile-backups')
-    await backupProfileBeforeUpdate(expectedVersion)
-  }
-  if (process.platform === 'darwin') {
-    // macOS: без Apple Developer ID автозамена .app невозможна — открываем
-    // загрузку .dmg в браузере, дальше пользователь перетаскивает приложение сам.
-    if (!assetUrl.toLowerCase().startsWith(`https://github.com/${REPO.toLowerCase()}/releases/download/`)) {
-      throw new Error('Ссылка на образ не из официальных релизов LAZEYKA')
-    }
-    await shell.openExternal(assetUrl)
-    if (expectedVersion) {
-      try {
-        await patchAppConfig({ dismissedAppUpdateTag: undefined, dismissedAppUpdateUntil: undefined })
-      } catch { /* noop */ }
-    }
-    return { scheduled: true }
-  }
-  if (process.platform !== 'win32') {
+  if (process.platform !== 'win32' && process.platform !== 'darwin') {
     throw new Error('Авто-обновление поддерживается только на Windows')
   }
-  // Установщик запускается с правами администратора — только официальные релизы.
-  if (!assetUrl.toLowerCase().startsWith(`https://github.com/${REPO.toLowerCase()}/releases/download/`)) {
-    throw new Error('Ссылка на установщик не из официальных релизов LAZEYKA')
+  if (!assetUrl) throw new Error('Пустая ссылка на установщик')
+  const prefix = 'https://github.com/' + REPO.toLowerCase() + '/releases/download/'
+  const asset = new URL(assetUrl)
+  if (!asset.href.toLowerCase().startsWith(prefix)) {
+    throw new Error('Ссылка на обновление не из официальных релизов LAZEYKA')
   }
-  // Портативная версия: установщик поставил бы вторую копию в Program Files,
-  // а эта папка осталась бы старой. Открываем страницу релиза с архивом.
-  if (!isInstalledBuild()) {
-    const tagMatch = /\/releases\/download\/([^/]+)\//.exec(assetUrl)
-    const page = `https://github.com/${REPO}/releases${tagMatch ? `/tag/${tagMatch[1]}` : '/latest'}`
-    void shell.openExternal(page)
-    throw new Error('Это портативная версия: скачайте архив новой версии со страницы релиза (она открыта в браузере) и распакуйте поверх.')
+  const file = asset.pathname.split('/').pop() ?? ''
+  const mac = process.platform === 'darwin'
+  if (!(mac ? /^LAZEYKA_(arm64|x64)\.dmg$/i : /^LAZEYKA.*\.exe$/i).test(file)) {
+    throw new Error('Ссылка не ведёт на файл обновления LAZEYKA')
   }
+
+  updateInProgress = true
+  let scheduled = false
+  try {
+    const handoff = async (launch: () => Promise<void>): Promise<void> => {
+      const { backupProfileBeforeUpdate } = await import('./profile-backups')
+      await backupProfileBeforeUpdate(expectedVersion, makeBackup, ui, launch)
+    }
+    if (mac || !isInstalledBuild()) {
+      // Manual replacement. The app can only confirm that the browser opened.
+      const tag = asset.pathname.split('/').at(-2)
+      const page = 'https://github.com/' + REPO + '/releases/' + (tag ? 'tag/' + tag : 'latest')
+      await handoff(() => shell.openExternal(mac ? assetUrl : page))
+      if (!mac) {
+        throw new Error('Это портативная версия: скачайте архив новой версии со страницы релиза (она открыта в браузере) и распакуйте поверх.')
+      }
+      await clearDismissedVersion(expectedVersion)
+      return { scheduled: true }
+    }
+    await installWindowsUpdate(assetUrl, expectedVersion, handoff)
+    scheduled = true
+    return { scheduled: true }
+  } finally {
+    if (!scheduled) updateInProgress = false
+  }
+}
+
+async function clearDismissedVersion(version?: string): Promise<void> {
+  if (!version) return
+  try {
+    await patchAppConfig({ dismissedAppUpdateTag: undefined, dismissedAppUpdateUntil: undefined })
+  } catch {
+    /* The user can dismiss the release again. */
+  }
+}
+
+async function installWindowsUpdate(
+  assetUrl: string,
+  expectedVersion: string | undefined,
+  handoff: (launch: () => Promise<void>) => Promise<void>
+): Promise<void> {
 
   // Write the installer to %TEMP% so it's auto-cleaned by Windows. Using
   // a stable name plus a timestamp keeps concurrent retries (rare) from
@@ -533,6 +561,7 @@ export async function installAppUpdate(
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
   const installerPath = path.join(dir, `LAZEYKA-update-${Date.now()}.exe`)
 
+  hydrateCacheFromDisk()
   downloadAbort = new AbortController()
   const startedAt = Date.now()
   let lastSent = 0
@@ -557,8 +586,24 @@ export async function installAppUpdate(
         etaSeconds: total && speed > 0 ? Math.max(0, (total - received) / speed) : null
       })
     })
+    if (size < 5 * 1024 * 1024) throw new Error('Загруженный файл слишком маленький (' + size + ' байт)')
+    const expected = knownDigests.get(assetUrl)
+    const actualSize = statSync(installerPath).size
+    if (actualSize !== size || (expected?.size && actualSize !== expected.size)) {
+      throw new Error('Файл обновления скачался повреждённым. Попробуйте ещё раз.')
+    }
+    if (expected?.sha256) {
+      // A Windows installer is hundreds of MiB. Keep cancellation responsive during verification.
+      const hash = createHash('sha256')
+      const stream = createReadStream(installerPath, { signal: downloadAbort.signal })
+      for await (const chunk of stream) hash.update(chunk)
+      if (hash.digest('hex') !== expected.sha256) {
+        throw new Error('Файл обновления скачался повреждённым. Попробуйте ещё раз.')
+      }
+    }
+    downloadAbort.signal.throwIfAborted()
   } catch (e) {
-    const cancelled = Boolean((e as { cancelled?: boolean })?.cancelled)
+    const cancelled = downloadAbort.signal.aborted || Boolean((e as { cancelled?: boolean })?.cancelled)
     try {
       if (existsSync(installerPath)) unlinkSync(installerPath)
     } catch { /* временный файл — не беда, Windows уберёт сам */ }
@@ -569,99 +614,52 @@ export async function installAppUpdate(
       percent: null,
       bytesPerSecond: 0,
       etaSeconds: null,
-      message: describeNetworkError(e)
+      message: cancelled ? 'Загрузка отменена' : describeNetworkError(e)
     })
-    if (cancelled) throw e
+    if (cancelled) throw Object.assign(new Error('Загрузка отменена'), { cancelled: true })
     const reason = describeNetworkError(e)
     appLog('warn', `[update] загрузка установщика не удалась: ${reason}`)
-    throw new Error(`Не удалось скачать установщик: ${reason}`)
+    throw new Error(`Не удалось скачать установщик: ${reason}`, { cause: e })
   } finally {
     downloadAbort = null
   }
 
-  if (size < 5 * 1024 * 1024) {
-    try {
-      unlinkSync(installerPath)
-    } catch { /* noop */ }
-    throw new Error(`Загруженный файл слишком маленький (${size} байт)`)
-  }
-
-  // Проверка целостности: размер и (если GitHub его дал) SHA-256.
-  {
-    const expected = knownDigests.get(assetUrl)
-    let actualSize = 0
-    try {
-      actualSize = statSync(installerPath).size
-    } catch { /* ниже — ошибка */ }
-    const badSize = expected?.size ? actualSize !== expected.size : actualSize !== size
-    let badHash = false
-    if (!badSize && expected?.sha256) {
-      const hash = createHash('sha256').update(readFileSync(installerPath)).digest('hex')
-      badHash = hash !== expected.sha256
-    }
-    if (badSize || badHash) {
-      try {
-        unlinkSync(installerPath)
-      } catch { /* noop */ }
-      broadcastProgress({
-        state: 'error',
-        receivedBytes: 0,
-        totalBytes: null,
-        percent: null,
-        bytesPerSecond: 0,
-        etaSeconds: null,
-        message: 'Файл обновления скачался повреждённым'
-      })
-      throw new Error('Файл обновления скачался повреждённым. Попробуйте ещё раз.')
-    }
-  }
-
-  broadcastProgress({
-    state: 'installing',
+  const ready = {
     receivedBytes: size,
     totalBytes: size,
     percent: 100,
     bytesPerSecond: 0,
     etaSeconds: 0
-  })
-
-  // Tell the OLD installer's customUnInstall macro that this run is an
-  // in-place upgrade and the user-data wipe MUST be skipped — otherwise
-  // %APPDATA%\lazeyka (every config the user has) would vanish.
-  writeUpgradeMarker()
-
-  if (expectedVersion) {
-    try {
-      // Обе половины отметки, иначе остался бы висеть срок от предыдущего
-      // «Позже» и приклеился бы к следующему тегу.
-      await patchAppConfig({ dismissedAppUpdateTag: undefined, dismissedAppUpdateUntil: undefined })
-    } catch {
-      /* noop — user can dismiss manually if cleanup fails */
-    }
   }
-
-  // Spawn detached so the installer survives our app.quit().
-  //
-  // `--force-run` — штатный флаг electron-builder, который поднимает
-  // приложение после установки. Для assisted-установщика (`oneClick: false`)
-  // автозапуск в тихом режиме включается ТОЛЬКО этим флагом:
-  //
-  //   ${if} ${isForceRun}
-  //   ${andIf} ${Silent}
-  //     !insertmacro doStartApp
-  //
-  // Мы передавали лишь `/S --updated`, поэтому установщик молча завершался и
-  // приложение приходилось открывать руками. Сторож на PowerShell ниже писался
-  // как обходной путь именно для этого и остаётся запасным вариантом на случай,
-  // если антивирус прибьёт запуск из установщика.
-  const child = spawn(installerPath, ['/S', '--updated', '--force-run'], {
-    detached: true,
-    stdio: 'ignore',
-    windowsHide: true
-  })
-  child.on('error', (e) => console.error('[app-updater] installer spawn error:', e))
-  const installerPid = child.pid
-  child.unref()
+  broadcastProgress({ ...ready, state: 'preparing' })
+  let installerPid: number | undefined
+  try {
+    const verified = statSync(installerPath)
+    await handoff(async () => {
+      const current = statSync(installerPath)
+      if (current.ino !== verified.ino || current.size !== size || current.mtimeMs !== verified.mtimeMs) {
+        throw new Error('Файл обновления изменился во время подготовки')
+      }
+      broadcastProgress({ ...ready, state: 'installing' })
+      writeUpgradeMarker()
+      // The assisted NSIS installer needs --force-run to reopen the app after /S.
+      const child = spawn(installerPath, ['/S', '--updated', '--force-run'], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true
+      })
+      // A refused start is asynchronous. Keep the current app open on failure.
+      await once(child, 'spawn')
+      installerPid = child.pid
+      child.unref()
+    })
+  } catch (error) {
+    try { unlinkSync(installerPath) } catch { /* temporary file */ }
+    const message = error instanceof Error ? error.message : 'Не удалось подготовить обновление'
+    broadcastProgress({ ...ready, state: 'error', message })
+    throw error
+  }
+  await clearDismissedVersion(expectedVersion)
 
   // Re-launch watcher. With `oneClick: false` (assisted installer) the
   // built-in `--updated` relaunch flag is unreliable when the installer
@@ -701,12 +699,12 @@ export async function installAppUpdate(
         'function Log($m) {',
         "  try { Add-Content -LiteralPath $logPath -Value \"$([DateTime]::Now.ToString('HH:mm:ss.fff')) $m\" } catch {}",
         '}',
-        'Log \"watcher started, installerPid=$installerPid exe=$exe\"',
+        'Log "watcher started, installerPid=$installerPid exe=$exe"',
         // 1) Wait for the installer to finish (up to 5 min — silent NSIS
         //    upgrades take 5–15s but slow disks / AV may stretch it).
         '$deadline = (Get-Date).AddMinutes(5)',
         'while ((Get-Date) -lt $deadline) {',
-        '  if (-not (Get-Process -Id $installerPid -ErrorAction SilentlyContinue)) { Log \"installer exited\"; break }',
+        '  if (-not (Get-Process -Id $installerPid -ErrorAction SilentlyContinue)) { Log "installer exited"; break }',
         '  Start-Sleep -Milliseconds 500',
         '}',
         // 2) Defender often holds the freshly-written LAZEYKA.exe for a
@@ -728,7 +726,7 @@ export async function installAppUpdate(
         '  }',
         '  Start-Sleep -Milliseconds 500',
         '}',
-        'if (-not (Test-Path -LiteralPath $exe)) { Log \"exe missing at $exe — giving up\"; exit 1 }',
+        'if (-not (Test-Path -LiteralPath $exe)) { Log "exe missing at $exe — giving up"; exit 1 }',
         'if (-not $replaced) { Log "mtime unchanged — запускаем всё равно, файл на месте" }',
         // 4) Убедиться, что старый процесс уже не жив. Деинсталлятор делает
         //    `taskkill /F /IM LAZEYKA.exe /T`; если стартовать раньше него,
@@ -748,14 +746,14 @@ export async function installAppUpdate(
         //    directly.
         'try {',
         '  Start-Process -FilePath $exe -WorkingDirectory $exeDir',
-        '  Log \"Start-Process OK\"',
+        '  Log "Start-Process OK"',
         '} catch {',
-        '  Log \"Start-Process failed: $_ — trying .NET fallback\"',
+        '  Log "Start-Process failed: $_ — trying .NET fallback"',
         '  try {',
         '    [System.Diagnostics.Process]::Start($exe) | Out-Null',
-        '    Log \"Process.Start OK\"',
+        '    Log "Process.Start OK"',
         '  } catch {',
-        '    Log \"all relaunch attempts failed: $_\"',
+        '    Log "all relaunch attempts failed: $_"',
         '  }',
         '}'
       ].join('\n')
@@ -805,8 +803,6 @@ export async function installAppUpdate(
     // Штатная остановка служб при выходе занимает до 3 с — не обрываем её.
     setTimeout(() => process.exit(0), 5000)
   }, 800)
-
-  return { scheduled: true }
 }
 
 // Convenience used by index.ts on startup if autoCheckUpdate is enabled.
@@ -853,7 +849,7 @@ export async function getReleaseHistory(page = 1, perPage = 4): Promise<AppRelea
     list = await fetchGithubReleases(REPO, page, perPage)
   } catch (e) {
     if (hit) return hit.data
-    throw new Error(`Не удалось загрузить историю версий: ${describeNetworkError(e)}`)
+    throw new Error(`Не удалось загрузить историю версий: ${describeNetworkError(e)}`, { cause: e })
   }
   const data = list
     .filter((r) => !r.draft && !r.prerelease && r.tag_name)

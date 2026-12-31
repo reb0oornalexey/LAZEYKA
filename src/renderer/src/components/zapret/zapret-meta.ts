@@ -25,6 +25,7 @@ interface ZapretMeta {
   service: ZapretServiceStatus | null
   mac: ZapretMacServiceInfo | null
   gameFilter: GameFilterMode | null
+  filterError: boolean
   ipset: IpsetFilterSnapshot | null
   autopilot: AutopilotStatus | null
   gameMode: GameModeStatus | null
@@ -36,6 +37,7 @@ export const useZapretMeta = create<ZapretMeta>((set) => ({
   service: null,
   mac: null,
   gameFilter: null,
+  filterError: false,
   ipset: null,
   autopilot: null,
   gameMode: null,
@@ -44,6 +46,30 @@ export const useZapretMeta = create<ZapretMeta>((set) => ({
 
 const isMac = platform === 'darwin'
 
+let readId = 0
+export async function refreshGameMode(): Promise<void> {
+  const id = ++readId
+  const patch = useZapretMeta.getState().patch
+  const tasks: Promise<unknown>[] = [
+    gameModeGetStatus().then((gameMode) => {
+      if (id === readId) patch({ gameMode })
+    })
+  ]
+  if (platform === 'win32') {
+    patch({ filterError: false })
+    tasks.push(
+      zapretGetGameFilter()
+        .then((gameFilter) => {
+          if (id === readId) patch({ gameFilter })
+        })
+        .catch(() => {
+          if (id === readId) patch({ gameFilter: null, filterError: true })
+        })
+    )
+  }
+  await Promise.allSettled(tasks)
+}
+
 /** Перечитать сводку. Ошибки молча оставляют прежнее значение: чип просто не покажется. */
 export async function refreshZapretMeta(): Promise<void> {
   if (platform === 'linux') return
@@ -51,13 +77,12 @@ export async function refreshZapretMeta(): Promise<void> {
   const tasks: Promise<unknown>[] = [
     zapretGetIpsetFilter().then((ipset) => patch({ ipset })),
     autopilotGetStatus().then((autopilot) => patch({ autopilot })),
-    gameModeGetStatus().then((gameMode) => patch({ gameMode }))
+    refreshGameMode()
   ]
   if (isMac) {
     tasks.push(zapretMacGetState().then((mac) => patch({ mac })))
   } else {
     tasks.push(zapretGetWindowsServiceStatus().then((service) => patch({ service })))
-    tasks.push(zapretGetGameFilter().then((gameFilter) => patch({ gameFilter })))
   }
   await Promise.allSettled(tasks)
 }

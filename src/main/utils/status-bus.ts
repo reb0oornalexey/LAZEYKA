@@ -21,3 +21,17 @@ export function onServiceStatusChanged(l: Listener): () => void {
   listeners.add(l)
   return () => listeners.delete(l)
 }
+
+// Only after a successful change. No polling and no network request on this signal.
+const dnsListeners = new Set<Listener>()
+
+export function onSystemDnsChanged(listener: Listener): () => void {
+  dnsListeners.add(listener)
+  return () => dnsListeners.delete(listener)
+}
+
+export function emitSystemDnsChanged(): void {
+  for (const listener of dnsListeners) {
+    try { listener() } catch { /* do not fail a completed DNS change */ }
+  }
+}

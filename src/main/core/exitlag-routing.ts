@@ -27,11 +27,16 @@ export function exitLagRuleSetRules(opts: {
   perAppProxy: boolean
   whitelist: boolean
   processRegexes: string[]
+  scenarioPatterns?: string[]
 }): { vpn: Record<string, unknown>[]; direct: Record<string, unknown>[] } {
   const byProcess = opts.processRegexes.length > 0 ? [{ process_path_regex: opts.processRegexes }] : [EXITLAG_NEVER_MATCH]
-  if (!opts.perAppProxy) return { vpn: [EXITLAG_NEVER_MATCH], direct: [EXITLAG_NEVER_MATCH] }
-  if (opts.whitelist) return { vpn: byProcess, direct: [{ network: ['tcp', 'udp', 'icmp'] }] }
-  return { vpn: [EXITLAG_NEVER_MATCH], direct: byProcess }
+  // Explicit manual exclusions always win. An inactive list must stay inactive.
+  if (opts.perAppProxy && !opts.whitelist) return { vpn: [EXITLAG_NEVER_MATCH], direct: byProcess }
+  const patterns = [...(opts.perAppProxy ? opts.processRegexes : []), ...(opts.scenarioPatterns ?? [])]
+  return {
+    vpn: patterns.length ? [{ process_path_regex: patterns }] : [EXITLAG_NEVER_MATCH],
+    direct: opts.perAppProxy ? [{ network: ['tcp', 'udp', 'icmp'] }] : [EXITLAG_NEVER_MATCH]
+  }
 }
 
 /**

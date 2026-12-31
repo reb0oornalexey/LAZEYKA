@@ -1,3 +1,4 @@
+import { trackActivity } from './activity'
 import { spawn, spawnSync, execFile, ChildProcess } from 'child_process'
 import { emitServiceStatusChanged } from '../utils/status-bus'
 import { existsSync, readdirSync, readFileSync, mkdirSync, rmSync, writeFileSync, statSync, renameSync, realpathSync } from 'fs'
@@ -7,9 +8,10 @@ import AdmZip from 'adm-zip'
 import { app, BrowserWindow } from 'electron'
 import { zapretBundleDir, zapretRuntimeDir } from '../utils/dirs'
 import { getAppConfig, patchAppConfig } from '../config'
-import { showSystemNotification } from '../utils/notifications'
+import { componentNotifier } from '../utils/notifications'
+const showSystemNotification = componentNotifier('zapret')
 import { logToFile } from '../utils/file-logger'
-import { getGameFilterVars, getZapretWindowsServiceStatus } from './zapret-service-settings'
+import { getGameFilterVars, getZapretWindowsServiceStatus, stopLegacyService } from './zapret-service-settings'
 import { createConsoleDecoder, decodeConsole } from '../utils/console-decode'
 import { mergeLazeykaIpset, addHostsToZapretUserList } from './zapret-iplist'
 import { adoptRunningZapretMac, listMacStrategies, startZapretMac, stopZapretMac, type ZapretMacHost } from './zapret-mac'
@@ -67,14 +69,14 @@ function log(type: ControllerLog['type'], payload: string): void {
   }
   // Mirrored to disk: core stdout is exactly what post-mortem debugging needs,
   // and the renderer's ring buffer keeps only the last 500 lines of a session.
-  logToFile(entry)
-  broadcast('log', entry)
+  broadcast('log', logToFile(entry))
 }
 
 function setStatus(next: Partial<CoreStatus>): void {
   const prev = status.state
   status = { ...status, ...next }
   broadcast('zapret:status', status)
+  trackActivity('zapret',status.state==='running')
   emitServiceStatusChanged()
 
   if (prev !== 'running' && status.state === 'running') {
@@ -151,7 +153,7 @@ async function installBundle(
   try {
     zip = new AdmZip(Buffer.from(zipBytes))
   } catch (e) {
-    throw new Error(`Не удалось прочитать архив: ${e instanceof Error ? e.message : String(e)}`)
+    throw new Error(`Не удалось прочитать архив: ${e instanceof Error ? e.message : String(e)}`, { cause: e })
   }
 
   const entries = zip.getEntries()
@@ -199,7 +201,7 @@ async function installBundle(
   if (process.platform === 'win32') {
     const service = await getZapretWindowsServiceStatus()
     if (service.running || (switchingEngine && service.installed)) {
-      throw new Error('Перед установкой остановите службу Windows Zapret. Для смены ядра удалите службу и создайте её снова после установки.')
+      throw new Error('Перед установкой остановите службу Windows Zapret. Удалите прежнюю службу в настройках Zapret перед сменой ядра.')
     }
     const procs = await listWinwsProcesses()
     const own = ZAPRET_ENGINE_FILES.map((file) => path.join(currentBundleDir, 'bin', file))
@@ -696,7 +698,21 @@ export async function clearOwnWinwsForProbe(): Promise<string | null> {
     const alive = stillAlive(k.unknown, await listWinwsProcesses())
     if (alive.length > 0) return `Уже работает другой winws.exe (pid ${alive.map((p) => p.pid).join(', ')}) — закройте его и повторите`
   }
+  if (k.own.length && stillAlive(k.own, await listWinwsProcesses()).length) {
+    return 'Не удалось остановить предыдущую стратегию Zapret. Проверка отменена.'
+  }
   return null
+}
+
+/** Report the only engine belonging to this install. An ambiguous snapshot cannot be scored. */
+export async function probeEnginePid(): Promise<number | null> {
+  const processes = await listWinwsProcesses()
+  const engine = getWindowsZapretEngine()
+  if (!processes || !engine) throw new Error('Не удалось проверить процесс Zapret')
+  if (!processes.length) return null
+  const { own } = classifyWinws(processes, [path.join(zapretBundleDir(), 'bin', engine)])
+  if (processes.length !== 1 || own.length !== 1) throw new Error('Не удалось отделить проверяемую стратегию от другой копии Zapret')
+  return own[0].pid
 }
 
 /** Завершить свои winws.exe (чужие не трогает). Для проверок. */
@@ -868,13 +884,13 @@ async function listWinwsProcesses(): Promise<WinwsProc[] | null> {
  * Процессы с неизвестным путём тоже не трогаем: это может быть чужая копия с повышенными правами.
  * Если список процессов получить нельзя, не завершаем процессы по имени.
  */
-async function killOwnWinws(): Promise<{ foreign: WinwsProc[]; unknown: WinwsProc[] }> {
+async function killOwnWinws(): Promise<{ own: WinwsProc[]; foreign: WinwsProc[]; unknown: WinwsProc[] }> {
   const procs = await listWinwsProcesses()
   if (!procs) throw new Error('Не удалось проверить процессы Zapret')
   const bin = path.join(zapretBundleDir(), 'bin')
   const { own, foreign, unknown } = classifyWinws(procs, ZAPRET_ENGINE_FILES.map((file) => path.join(bin, file)))
-  for (const p of own) await runCmd('taskkill.exe', ['/F', '/T', '/PID', String(p.pid)], 8_000)
-  return { foreign, unknown }
+  await Promise.all(own.map(p => runCmd('taskkill.exe', ['/F', '/T', '/PID', String(p.pid)], 5000)))
+  return { own, foreign, unknown }
 }
 
 /** Ждёт службу BFE (фильтрация трафика, нужна WinDivert) и сетевой интерфейс с адресом: до maxMs, шаг 1 с. */
@@ -950,11 +966,8 @@ export function isZapretServiceRunningSync(): boolean {
 async function killOwnTree(): Promise<void> {
   if (!child?.pid) return
   const pid = child.pid
-  await new Promise<void>((resolve) => {
-    const p = spawn('taskkill.exe', ['/F', '/T', '/PID', String(pid)], { windowsHide: true })
-    p.on('exit', () => resolve())
-    p.on('error', () => resolve())
-  })
+  const r = await runCmd('taskkill.exe', ['/F', '/T', '/PID', String(pid)], 5000)
+  if (r.timedOut || r.spawnFailed) throw new Error('Windows не завершила процесс Zapret вовремя.')
 }
 
 /**
@@ -1023,7 +1036,7 @@ async function resolveStrategy(): Promise<{ dir: string; batPath: string }> {
     const msg = e instanceof Error ? e.message : String(e)
     setStatus({ state: 'error', phase: undefined, detail: undefined, lastError: msg })
     log('error', `${msg} (значение в настройках: ${JSON.stringify(String(z.activeStrategy).slice(0, 120))})`)
-    throw new Error(msg)
+    throw new Error(msg, { cause: e })
   }
   const batPath = path.join(dir, name)
   if (path.dirname(batPath) !== path.join(dir) || !existsSync(batPath)) {
@@ -1109,6 +1122,7 @@ async function attemptStart(dir: string, batPath: string, opts: AttemptOpts): Pr
   // Если Zapret уже работает как служба Windows — его winws.exe и драйвер трогать нельзя.
   const svc = await getZapretWindowsServiceStatus()
   if (svc.installed && svc.running) {
+    if (!svc.owned) throw new Error('Работает служба Zapret другой установки. Остановите её в исходной программе.')
     setStatus({ state: 'running', startedAt: Date.now(), lastError: undefined, phase: undefined, detail: undefined })
     log('info', 'Zapret is running as a Windows service')
     return { ok: true, weak: false }
@@ -1188,7 +1202,7 @@ async function attemptStart(dir: string, batPath: string, opts: AttemptOpts): Pr
     if (!attemptActive) setStatus({ state: 'error', phase: undefined, detail: undefined, lastError: err.message })
   })
   me.on('exit', (code, signal) => {
-    log('info', `zapret exited code=${code} signal=${signal ?? 'none'}`)
+    log('info', `zapret ${stopRequested ? 'остановлен по запросу' : 'exited'} code=${code} signal=${signal ?? 'none'}`)
     // Процесс уже заменён или остановлен нами (stop/сброс) — состоянием занимается тот, кто его убил.
     if (child !== me) return
     child = null
@@ -1413,13 +1427,49 @@ async function stopZapretImpl(): Promise<void> {
   stopRequested = true
   setStatus({ state: 'stopping', lastError: undefined, phase: undefined, detail: undefined })
 
-  // Сначала своё дерево (cmd → winws): быстро и точно. Остаток ищем по имени, но чужие копии не трогаем.
-  if (child?.pid) await killOwnTree()
-  child = null
-  if (await isWinwsRunning()) await killOwnWinws()
-  await sleep(150)
-  setStatus({ state: 'stopped', pid: undefined, lastError: undefined, phase: undefined, detail: undefined })
-  log('info', 'zapret stopped')
+  try {
+    if (child?.pid) await killOwnTree()
+    child = null
+    await stopLegacyService()
+    if (await isWinwsRunning()) {
+      await killOwnWinws()
+      await sleep(200)
+      const remaining = await listWinwsProcesses()
+      if (!remaining) throw new Error('Не удалось подтвердить остановку Zapret.')
+      const bin = path.join(zapretBundleDir(), 'bin')
+      if (classifyWinws(remaining, ZAPRET_ENGINE_FILES.map(file => path.join(bin, file))).own.length) {
+        throw new Error('Процесс Zapret всё ещё работает. Проверьте права администратора.')
+      }
+    }
+    setStatus({ state: 'stopped', pid: undefined, lastError: undefined, phase: undefined, detail: undefined })
+    log('info', 'zapret stopped')
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    setStatus({ state: 'error', lastError: message, phase: undefined, detail: undefined })
+    log('error', message)
+    throw error
+  } finally {
+    stopRequested = false
+  }
+}
+
+// A filter change must not undo an explicit Stop, including one issued
+// while the old process is exiting. Keep both steps under the same lock.
+export async function restartZapretForFilter(): Promise<boolean> {
+  if (process.platform !== 'win32') {
+    await restartZapret()
+    return process.platform === 'darwin' && getZapretStatus().state === 'running'
+  }
+  const epoch = startEpoch
+  const previous = getZapretStatus()
+  return withLock(async () => {
+    if (previous.state !== 'running' || previous !== getZapretStatus() || epoch !== startEpoch) return false
+    await stopZapretImpl()
+    await sleep(500)
+    if (epoch !== startEpoch) return false
+    await startZapretImpl()
+    return epoch === startEpoch && getZapretStatus().state === 'running'
+  })
 }
 
 export async function restartZapret(): Promise<void> {

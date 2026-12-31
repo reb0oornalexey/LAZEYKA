@@ -14,6 +14,7 @@ const Optimizer = lazy(() => import('@renderer/pages/optimizer'))
 const Logs = lazy(() => import('@renderer/pages/logs'))
 const Settings = lazy(() => import('@renderer/pages/settings'))
 const About = lazy(() => import('@renderer/pages/about'))
+const Rewards = lazy(() => import('@renderer/pages/rewards'))
 const Support = lazy(() => import('@renderer/pages/support'))
 const Dns = lazy(() => import('@renderer/pages/dns'))
 const Scenarios = lazy(() => import('@renderer/pages/scenarios'))
@@ -24,6 +25,7 @@ const Streamer = lazy(() => import('@renderer/pages/streamer'))
 const Lan = lazy(() => import('@renderer/pages/lan'))
 const Diagnostics = lazy(() => import('@renderer/pages/diagnostics'))
 // «Админка» — только при привязке режима автора (без неё страница сама ведёт на главную).
+const GlobalSearch = lazy(() => import('@renderer/pages/search'))
 const Admin = lazy(() => import('@renderer/pages/admin'))
 
 /**
@@ -56,6 +58,7 @@ function page(Component: React.ComponentType): React.ReactElement {
 const routes = [
   { path: '/', element: <Navigate to="/home" replace /> },
   { path: '/home', element: <Home /> },
+  { path: '/search', element: page(GlobalSearch) },
   { path: '/admin', element: page(Admin) },
   { path: '/telegram', element: page(Telegram) },
   { path: '/zapret', element: page(Zapret) },
@@ -73,6 +76,7 @@ const routes = [
   { path: '/settings', element: page(Settings) },
   { path: '/appearance', element: page(Appearance) },
   { path: '/about', element: page(About) },
+  { path: '/rewards', element: page(Rewards) },
   { path: '/support', element: page(Support) }
 ]
 

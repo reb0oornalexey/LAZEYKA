@@ -38,6 +38,8 @@
 
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
+import { updateFetch } from './update-route'
+import { networkReason } from '../utils/network-reason'
 import { incyRuntimeDir, dataDir, xrayAssetsDir } from '../utils/dirs'
 
 const REQUEST_HEADERS: Record<string, string> = {
@@ -80,6 +82,7 @@ const GEO_SOURCES: GeoSource[] = [
 ]
 
 export interface GeoDbState {
+  checkError?: string
   id: 'geoip' | 'geosite'
   fileName: string
   /** Release tag currently on disk, or undefined when never updated. */
@@ -94,6 +97,7 @@ export interface GeoDbState {
 }
 
 export interface GeoUpdateInfo {
+  ready: boolean
   databases: GeoDbState[]
   hasUpdate: boolean
   /** True when neither file exists anywhere — routing rules would be inert. */
@@ -144,14 +148,10 @@ function fileSize(p: string | null): number | undefined {
 
 import { fetchLatestGithubRelease } from '../utils/github-release'
 
-/** Latest release tag for a repo, or undefined when the API is unreachable. */
-async function fetchLatestTag(repo: string): Promise<string | undefined> {
-  try {
-    const rel = await fetchLatestGithubRelease(repo)
-    return rel?.tag_name?.trim() || undefined
-  } catch {
-    return undefined
-  }
+async function fetchLatestTag(repo: string): Promise<string> {
+  const tag = (await fetchLatestGithubRelease(repo)).tag_name?.trim()
+  if (!tag) throw new Error('В ответе GitHub нет версии базы')
+  return tag
 }
 
 /**
@@ -173,7 +173,11 @@ export async function checkGeoUpdate(): Promise<GeoUpdateInfo> {
   const databases: GeoDbState[] = []
 
   for (const src of GEO_SOURCES) {
-    const latestTag = await fetchLatestTag(src.repo)
+    let checkError: string | undefined
+    const latestTag = await fetchLatestTag(src.repo).catch((error: unknown) => {
+      checkError = networkReason(error)
+      return undefined
+    })
     const installedTag = state[src.id]
     const filePath = resolveGeoPath(src.fileName)
     const present = filePath !== null
@@ -182,6 +186,7 @@ export async function checkGeoUpdate(): Promise<GeoUpdateInfo> {
       fileName: src.fileName,
       installedTag,
       latestTag,
+      checkError,
       // A file that is missing entirely always counts as an update, otherwise
       // a fresh install with no bundled .dat would never fetch one.
       hasUpdate: !present || isNewer(latestTag, installedTag),
@@ -193,28 +198,30 @@ export async function checkGeoUpdate(): Promise<GeoUpdateInfo> {
 
   return {
     databases,
+    ready: areGeoDatabasesReady(),
     hasUpdate: databases.some((d) => d.hasUpdate),
     missing: databases.every((d) => !d.present)
   }
 }
 
 async function downloadTo(url: string, dest: string, minBytes: number): Promise<number> {
-  const res = await fetch(url, { headers: { 'User-Agent': REQUEST_HEADERS['User-Agent'] } })
-  if (!res.ok) throw new Error(`HTTP ${res.status}`)
+  const res = await updateFetch(url, { signal: AbortSignal.timeout(90_000), headers: { 'User-Agent': REQUEST_HEADERS['User-Agent'] } })
+  if (!res.ok || res.status !== 200) throw new Error(`HTTP ${res.status}`)
   const buf = Buffer.from(await res.arrayBuffer())
+  if (/text\/html/i.test(res.headers.get('content-type') ?? '') || /^\s*</.test(buf.subarray(0, 100).toString()))
+    throw new Error('Вместо базы получена веб-страница')
   if (buf.length < minBytes) {
     throw new Error(`файл подозрительно мал (${buf.length} байт)`)
   }
   // Write to a temp name and rename, so an interrupted download can never
   // leave Xray pointed at a half-written database.
   const tmp = `${dest}.tmp`
-  writeFileSync(tmp, buf)
   try {
-    if (existsSync(dest)) unlinkSync(dest)
-  } catch {
-    /* the rename below will surface any real problem */
+    writeFileSync(tmp, buf)
+    renameSync(tmp, dest)
+  } finally {
+    try { if (existsSync(tmp)) unlinkSync(tmp) } catch { /* файл занят */ }
   }
-  renameSync(tmp, dest)
   return buf.length
 }
 
@@ -228,7 +235,13 @@ export interface GeoInstallResult {
  * GitHub first, then jsDelivr; a failure on one database never aborts the
  * other, so a partial outage still refreshes what it can.
  */
-export async function installGeoUpdate(): Promise<GeoInstallResult> {
+let pendingInstall: Promise<GeoInstallResult> | undefined
+export function installGeoUpdate(): Promise<GeoInstallResult> {
+  pendingInstall ??= installGeodata().finally(() => { pendingInstall = undefined })
+  return pendingInstall
+}
+
+async function installGeodata(): Promise<GeoInstallResult> {
   const dir = incyRuntimeDir()
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
 
@@ -246,7 +259,7 @@ export async function installGeoUpdate(): Promise<GeoInstallResult> {
         size = await downloadTo(url, dest, src.minBytes)
         break
       } catch (e) {
-        lastError = e instanceof Error ? e.message : String(e)
+        lastError = networkReason(e)
       }
     }
 
@@ -255,7 +268,7 @@ export async function installGeoUpdate(): Promise<GeoInstallResult> {
       continue
     }
 
-    const tag = await fetchLatestTag(src.repo)
+    const tag = await fetchLatestTag(src.repo).catch(() => undefined)
     if (tag) state[src.id] = tag
     updated.push({ fileName: src.fileName, sizeBytes: size, tag })
   }

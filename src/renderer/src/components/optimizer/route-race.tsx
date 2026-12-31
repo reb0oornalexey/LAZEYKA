@@ -12,7 +12,8 @@ import '@renderer/components/lz/lz.css'
  */
 
 interface Props {
-  /** Пинг через лучший узел (null — ни один узел не быстрее или не замеряли). */
+  /** Победитель определяется по всей серии измерений, включая разброс и пропуски. */
+  nodeWins: boolean
   bestMs: number | null
   directMs: number | null
   measuring: boolean
@@ -43,10 +44,9 @@ const Track: React.FC<{ label: string; ms: number | null; max: number; lit: bool
   )
 }
 
-export const RouteRace: React.FC<Props> = ({ bestMs, directMs, measuring, progress, className }) => {
+export const RouteRace: React.FC<Props> = ({ nodeWins, bestMs, directMs, measuring, progress, className }) => {
   const max = Math.max(bestMs ?? 0, directMs ?? 0)
-  const headline = measuring ? null : bestMs ?? directMs
-  const bestWins = bestMs != null && (directMs == null || bestMs < directMs)
+  const headline = measuring ? null : nodeWins ? bestMs : directMs
   return (
     <div className={cn('flex w-[168px] shrink-0 flex-col gap-3', className)}>
       <div className="flex items-baseline gap-1.5">
@@ -62,8 +62,8 @@ export const RouteRace: React.FC<Props> = ({ bestMs, directMs, measuring, progre
         )}
         <span className="text-[12px] text-muted-foreground">{measuring ? 'путей' : 'мс'}</span>
       </div>
-      <Track label="через узел" ms={bestMs} max={max} lit={bestWins} busy={measuring} />
-      <Track label="напрямую" ms={directMs} max={max} lit={!bestWins && directMs != null} busy={measuring} />
+      <Track label="через узел" ms={bestMs} max={max} lit={nodeWins} busy={measuring} />
+      <Track label="напрямую" ms={directMs} max={max} lit={!nodeWins && directMs != null} busy={measuring} />
     </div>
   )
 }

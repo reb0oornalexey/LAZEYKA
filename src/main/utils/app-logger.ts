@@ -16,9 +16,9 @@ export function appLog(type: ControllerLog['type'], payload: string): void {
   }
   // Persist as well as broadcast: the renderer's buffer is capped and dies
   // with the window, so anything worth showing is worth keeping on disk.
-  logToFile(entry)
-  broadcast('log', entry)
+  const safe = logToFile(entry)
+  broadcast('log', safe)
   // Also mirror to stdout for dev convenience.
   const tag = type === 'error' ? '[app:error]' : type === 'warn' ? '[app:warn]' : '[app]'
-  console.log(`${tag} ${payload}`)
+  console.log(`${tag} ${safe.payload}`)
 }

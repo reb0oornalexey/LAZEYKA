@@ -1,3 +1,4 @@
+import { networkReason } from './network-reason'
 import { updateFetch } from '../core/update-route'
 
 export interface GhAsset {
@@ -31,26 +32,31 @@ const REQUEST_HEADERS = {
  * rate-limits (HTTP 403) or fails, ensuring update checks NEVER break.
  */
 export async function fetchLatestGithubRelease(repo: string): Promise<GhRelease> {
+  const failures = new Set<string>()
   // 1. Try GitHub REST API
   try {
     const res = await updateFetch(`https://api.github.com/repos/${repo}/releases/latest`, {
+      signal: AbortSignal.timeout(12_000),
       headers: REQUEST_HEADERS
     })
+    if (!res.ok) failures.add('HTTP ' + res.status)
     if (res.ok) {
       const data = (await res.json()) as GhRelease
       if (data && (data.tag_name || data.name)) {
         return data
       }
     }
-  } catch {
-    // API failed or rate-limited; fallback
+  } catch (error) {
+    failures.add(networkReason(error))
   }
 
   // 2. Fallback: Parse GitHub Atom XML Feed (un-rate-limited, public)
   try {
     const atomRes = await updateFetch(`https://github.com/${repo}/releases.atom`, {
+      signal: AbortSignal.timeout(12_000),
       headers: { 'User-Agent': 'LAZEYKA-Updater', Accept: 'application/atom+xml' }
     })
+    if (!atomRes.ok) failures.add('HTTP ' + atomRes.status)
     if (atomRes.ok) {
       const xml = await atomRes.text()
       // Первая запись ленты может быть пре-релизом (1.3.0-beta): в ленте нет
@@ -91,16 +97,18 @@ export async function fetchLatestGithubRelease(repo: string): Promise<GhRelease>
         }
       }
     }
-  } catch {
-    // Atom failed; fallback to redirect
+  } catch (error) {
+    failures.add(networkReason(error))
   }
 
   // 3. Fallback: /releases/latest HTTP 302 Redirect
   try {
     const redRes = await updateFetch(`https://github.com/${repo}/releases/latest`, {
       redirect: 'manual',
+      signal: AbortSignal.timeout(12_000),
       headers: { 'User-Agent': 'LAZEYKA-Updater' }
     })
+    if (redRes.status >= 400) failures.add('HTTP ' + redRes.status)
     const loc = redRes.headers.get('location')
     if (loc) {
       const match = loc.match(/\/releases\/tag\/(.+)$/)
@@ -114,11 +122,11 @@ export async function fetchLatestGithubRelease(repo: string): Promise<GhRelease>
         }
       }
     }
-  } catch {
-    // ignore
+  } catch (error) {
+    failures.add(networkReason(error))
   }
 
-  throw new Error(`Не удалось получить информацию о релизах для ${repo}`)
+  throw new Error(`Не удалось получить информацию о релизах для ${repo}` + (failures.size ? '. ' + [...failures].join(' · ') : ''))
 }
 
 // ---- История релизов (окно обновления) --------------------------------------
@@ -158,6 +166,7 @@ function atomHtmlToMarkdown(html: string): string {
 export async function fetchGithubReleases(repo: string, page = 1, perPage = 4): Promise<GhRelease[]> {
   try {
     const res = await updateFetch(`https://api.github.com/repos/${repo}/releases?per_page=${perPage}&page=${page}`, {
+      signal: AbortSignal.timeout(12_000),
       headers: REQUEST_HEADERS
     })
     if (res.ok) {
@@ -169,6 +178,7 @@ export async function fetchGithubReleases(repo: string, page = 1, perPage = 4): 
   }
 
   const atomRes = await updateFetch(`https://github.com/${repo}/releases.atom`, {
+    signal: AbortSignal.timeout(12_000),
     headers: { 'User-Agent': 'LAZEYKA-Updater', Accept: 'application/atom+xml' }
   })
   if (!atomRes.ok) throw new Error(`GitHub вернул ${atomRes.status}`)

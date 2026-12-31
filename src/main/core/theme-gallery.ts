@@ -481,8 +481,8 @@ export async function galleryInstall(id: string): Promise<InstallResult> {
     const buf = await fetchRepoFile(entry.theme, MAX_THEME_JSON_BYTES)
     theme = normalizeThemeFile(JSON.parse(buf.toString('utf-8')), entry.name)
   } catch (e) {
-    if (e instanceof SyntaxError) throw new Error('Файл темы повреждён')
-    if (e instanceof HttpError) throw new Error('Не удалось скачать тему. Попробуйте позже.')
+    if (e instanceof SyntaxError) throw new Error('Файл темы повреждён', { cause: e })
+    if (e instanceof HttpError) throw new Error('Не удалось скачать тему. Попробуйте позже.', { cause: e })
     throw e instanceof Error ? e : new Error(String(e))
   }
   theme.name = entry.name || theme.name
@@ -565,7 +565,7 @@ export async function prepareShare(input: ShareInput): Promise<ShareParts> {
   try {
     theme = normalizeThemeFile(JSON.parse(input.theme), name)
   } catch (e) {
-    throw new Error(e instanceof SyntaxError ? 'Не удалось прочитать тему' : e instanceof Error ? e.message : String(e))
+    throw new Error(e instanceof SyntaxError ? 'Не удалось прочитать тему' : e instanceof Error ? e.message : String(e), { cause: e })
   }
   theme.name = name
 

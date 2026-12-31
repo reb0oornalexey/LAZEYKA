@@ -3,7 +3,7 @@ import AiDnsCheckCard from '@renderer/components/ai-dns-check-card'
 import { toast } from 'sonner'
 import {
   BookOpen,
-  Bot,
+  ListChecks,
   Check,
   Download,
   ExternalLink,
@@ -181,7 +181,7 @@ export default function DnsPage(): React.ReactElement {
   const [plan, setPlan] = useState<DnsPlan | null>(null)
   const [removeTarget, setRemoveTarget] = useState<DohProvider | null>(null)
   const listRef = useRef<HTMLDivElement>(null)
-  // Вкладки раздела: список серверов и проверка нейросетей.
+  // Вкладки раздела: список серверов и проверка сервисов.
   const [tab, setTab] = useState<DnsTab>('list')
   useTourTab<DnsTab>('/dns', setTab)
   // Наведение на строку подсвечивает её дугу в кольце пульта.
@@ -856,18 +856,18 @@ export default function DnsPage(): React.ReactElement {
           <Segmented
             items={[
               { id: 'list', label: `Серверы ${listCount || ''}`.trim(), icon: Server, title: 'Список DNS-серверов: включить, изменить, поменять порядок' },
-              { id: 'ai', label: 'Нейросети', icon: Bot, title: 'Какой DNS открывает ChatGPT, Claude и Gemini в вашей сети' }
+              { id: 'ai', label: 'Проверка сервисов', icon: ListChecks, title: 'Сравнить DNS для выбранных сервисов и своих сайтов' }
             ]}
             value={tab}
             onChange={setTab}
             aria-label="Разделы DNS"
             data-tour="dns-tabs"
-            className="w-[300px]"
+            className="w-[386px] max-w-full"
           />
           <span className="min-w-0 flex-1 truncate text-[12px] text-muted-foreground">
             {tab === 'list'
               ? 'Нажмите «Включить» у сервера. Порядок меняется перетаскиванием за ручку слева.'
-              : 'Проверка, какой DNS открывает нейросети без VPN именно у вас.'}
+              : 'Сравнение DNS по доступности сайтов.'}
           </span>
         </div>
 

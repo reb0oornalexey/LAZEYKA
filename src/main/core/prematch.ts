@@ -12,7 +12,7 @@
  * Чистая логика (статистика, разбор вывода, детектор лагов, вердикты) —
  * в prematch-stats.ts, STUN — в nat-check.ts.
  */
-import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeImage } from 'electron'
+import { app, BrowserWindow, clipboard, ClipboardItem, dialog, ipcMain } from 'electron'
 import { execFile } from 'node:child_process'
 import dgram from 'node:dgram'
 import dns from 'node:dns'
@@ -89,7 +89,7 @@ export interface CheckResult {
   }
   gateway: { ip: string | null; stats: SeriesStats | null }
   link: LinkInfo
-  load: { grade: string; idleMs: number | null; loadedMs: number | null; increaseMs: number | null; lossPct: number; downloadMbps: number | null; verdict: string } | null
+  load: { target:string;idleReplies:number;loadedReplies:number;grade: string; idleMs: number | null; loadedMs: number | null; increaseMs: number | null; lossPct: number | null; downloadMbps: number | null; verdict: string } | null
   /** Замеры шли с адреса физического адаптера (мимо VPN). */
   viaPhysical: boolean
   verdict: Verdict
@@ -180,7 +180,7 @@ function run(file: string, args: string[], timeoutMs: number): Promise<RunResult
         file,
         args,
         { windowsHide: true, timeout: timeoutMs, encoding: 'buffer', maxBuffer: 16 * 1024 * 1024 },
-        (_e, stdout, stderr) => resolve({ out: decodeConsole(stdout ?? Buffer.alloc(0)), err: decodeConsole(stderr ?? Buffer.alloc(0)) })
+        (error, stdout, stderr) => resolve({ out: error?.killed ? "" : decodeConsole(stdout ?? Buffer.alloc(0)), err: decodeConsole(stderr ?? Buffer.alloc(0)) })
       )
     } catch {
       resolve({ out: '', err: '' })
@@ -296,7 +296,7 @@ function a2sOnce(ip: string, port: number, src: string | null, timeoutMs = 900):
     }
     sock.on('error', () => finish(null))
     sock.on('message', (msg, rinfo) => {
-      if (rinfo.address === ip && isA2sReply(msg)) finish(Math.max(1, Math.round(performance.now() - start)))
+      if (rinfo.address === ip && rinfo.port === port && isA2sReply(msg)) finish(Math.max(1, Math.round(performance.now() - start)))
     })
     let start = 0
     sock.bind(0, src ?? undefined, () => {
@@ -376,6 +376,10 @@ function sanitizeLag(v: Partial<LagSettings> | undefined, base: LagSettings): La
 }
 
 let settingsCache: PrematchSettings | null = null
+
+export function reloadPrematchPreferences(): void {
+  settingsCache = null
+}
 
 function loadSettings(): PrematchSettings {
   if (settingsCache) return settingsCache
@@ -505,6 +509,7 @@ async function runCheck(rawTarget: string, opts: { load?: boolean }): Promise<Ch
       try {
         const b = await runBufferbloatTest()
         load = {
+          target:b.target,idleReplies:b.idle.received,loadedReplies:b.loaded.received,
           grade: b.grade,
           idleMs: b.idle.avgMs,
           loadedMs: b.loaded.avgMs,
@@ -513,7 +518,7 @@ async function runCheck(rawTarget: string, opts: { load?: boolean }): Promise<Ch
           downloadMbps: b.downloadMbps,
           verdict: b.verdict
         }
-        sendProgress({ step: 'load', state: b.grade === 'unknown' ? 'fail' : 'done', detail: b.grade === 'unknown' ? 'не удалось нагрузить канал' : `оценка ${b.grade}` })
+        sendProgress({ step: 'load', state: b.grade === 'unknown' ? 'fail' : 'done', detail: b.grade === 'unknown' ? b.verdict : `оценка ${b.grade}` })
       } catch (e) {
         sendProgress({ step: 'load', state: 'fail', detail: e instanceof Error ? e.message : 'ошибка' })
       }
@@ -535,7 +540,7 @@ async function runCheck(rawTarget: string, opts: { load?: boolean }): Promise<Ch
         port: target.port,
         method: tgt.method,
         stats: tgt.stats,
-        route: 'напрямую, без VPN'
+        route: physNet.ip?'с адреса физического адаптера':'по системному маршруту'
       },
       gateway: { ip: physNet.gateway, stats: gwStats },
       link,
@@ -645,7 +650,7 @@ async function tick(s: LiveSession): Promise<void> {
       s.physNet = await getPhysNet(true)
     } catch { /* остаёмся на прежнем */ }
   }
-  let rtt: number | null = null
+  let rtt: number | null
   try {
     rtt = await pingOne(s.method, s.target.ip, s.target.port, s.physNet)
   } catch {
@@ -829,7 +834,8 @@ export function registerPrematchIpc(): void {
   })
   handle('prematch:saveImage', (dataUrl, name) => saveImage(dataUrl, name))
   handle('prematch:copyImage', (dataUrl) => {
-    clipboard.writeImage(nativeImage.createFromBuffer(pngFromDataUrl(dataUrl)))
+    const png = new Blob([new Uint8Array(pngFromDataUrl(dataUrl))], { type: 'image/png' })
+    return clipboard.write([new ClipboardItem({ 'image/png': png })])
   })
   handle('prematch:nat', async (): Promise<NatResult> => {
     const physNet = await getPhysNet(true)

@@ -497,6 +497,19 @@ export function openMiniWindow(): void {
   }
 }
 
+export function reloadMiniPreferences(): void {
+  if(saveTimer) clearTimeout(saveTimer)
+  saveTimer=null
+  settings=null
+  const old=win
+  if(old && !old.isDestroyed()){
+    win=null
+    old.destroy()
+    openMiniWindow()
+  }
+  emitChanged()
+}
+
 export function closeMiniWindow(): void {
   if (win && !win.isDestroyed()) win.close()
 }

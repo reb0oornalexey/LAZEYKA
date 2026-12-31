@@ -3,7 +3,7 @@
  *
  *   diag:services (force?: boolean) — плитки сервисов (кэш 10 минут, force — заново);
  *                                     свежий итог также рассылается событием diag:servicesUpdated
- *   diag:aiDns                      — нейросети по DNS; события diag:aiDnsCell
+ *   diag:aiDns                      — выбранные сайты по DNS; события diag:aiDnsCell
  *   diag:leaks                      — проверка утечек
  *   diag:wifi                       — Wi-Fi и соседние сети
  *   diag:whitelist                  — определение белых списков
@@ -12,7 +12,7 @@
  */
 import { ipcMain } from 'electron'
 import { getServicesReport } from './service-status'
-import { runAiDnsCheck } from './ai-dns-check'
+import { runAiDnsCheck, stopDnsComparison } from './ai-dns-check'
 import { runLeakCheck } from './leak-check'
 import { runWifiScan } from './wifi-scan'
 import { runWhitelistCheck } from './whitelist-detect'
@@ -31,7 +31,8 @@ function h<T>(fn: (...args: unknown[]) => Promise<T> | T) {
 
 export function registerDiagIpc(): void {
   ipcMain.handle('diag:services', h((force) => getServicesReport(force === true)))
-  ipcMain.handle('diag:aiDns', h(() => runAiDnsCheck()))
+  ipcMain.handle('diag:aiDns', h((selection) => runAiDnsCheck(selection)))
+  ipcMain.handle('diag:stopDnsComparison', h(stopDnsComparison))
   ipcMain.handle('diag:leaks', h(() => runLeakCheck()))
   ipcMain.handle('diag:wifi', h(() => runWifiScan()))
   ipcMain.handle('diag:whitelist', h(() => runWhitelistCheck()))

@@ -129,14 +129,18 @@ export function macIpsetSnapshot(): { mode: MacIpsetMode; lines: number; hasBack
 }
 
 export async function macSetIpsetMode(mode: MacIpsetMode): Promise<ReturnType<typeof macIpsetSnapshot>> {
+  writeMacIpsetMode(mode)
+  const cfg = await getAppConfig()
+  await patchAppConfig({ zapret: { ...(cfg.zapret as ZapretConfig), ipsetMode: mode } })
+  return macIpsetSnapshot()
+}
+
+export function writeMacIpsetMode(mode: MacIpsetMode): void {
   if (mode !== 'none' && mode !== 'loaded' && mode !== 'any') throw new Error('Неизвестный режим IPset')
   writeState('ipset-mode', mode)
   if (mode === 'loaded') {
     try { mergeLazeykaIpset() } catch { /* не критично */ }
   }
-  const cfg = await getAppConfig()
-  await patchAppConfig({ zapret: { ...(cfg.zapret as ZapretConfig), ipsetMode: mode } })
-  return macIpsetSnapshot()
 }
 
 /** После скачивания нового ipset-all.txt: режим «загружен». */
@@ -289,7 +293,7 @@ export async function startZapretMac(host: ZapretMacHost): Promise<void> {
   } catch (e) {
     const msg = `Не удалось подготовить рабочую папку Zapret: ${e instanceof Error ? e.message : String(e)}`
     host.setStatus({ state: 'error', lastError: msg })
-    throw new Error(msg)
+    throw new Error(msg, { cause: e })
   }
 
   // `start` на уже работающей службе перезапускает движок (kickstart -k) — отдельный restart не нужен.

@@ -92,7 +92,8 @@ const electronAPI = {
 
 // Только конкретные значения — без process.env.
 const api = {
-  platform: process.platform
+  platform: process.platform,
+  arch: process.arch
 }
 
 if (process.contextIsolated) {

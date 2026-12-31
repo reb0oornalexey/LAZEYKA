@@ -114,7 +114,7 @@ export const PingGauge: React.FC<Props> = ({ ms, mode, caption, lost, size = 136
         >
           {mode === 'value' && ms != null ? <LiveNumber value={ms} /> : lost ? '×' : '—'}
         </span>
-        <span className="mt-1 text-[11px] text-muted-foreground">{lost && mode === 'value' && ms == null ? 'потеря' : caption}</span>
+        <span className="mt-1 text-[11px] text-muted-foreground">{lost && mode === 'value' && ms == null ? 'нет ответа' : caption}</span>
       </div>
     </div>
   )

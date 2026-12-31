@@ -171,15 +171,20 @@ export function Segmented<T extends string | number>({
 }
 
 /** Поле формы: подпись, «необязательно», подсказка или ошибка под полем. */
-export const Field: React.FC<{ label: string; optional?: boolean; help?: string; error?: string | null; className?: string; children: React.ReactNode }> = ({
+export const Field: React.FC<{ group?: boolean; label: string; optional?: boolean; help?: string; error?: string | null; className?: string; children: React.ReactNode }> = ({
   label,
   optional,
   help,
   error,
   className,
+  group = false,
   children
-}) => (
-  <label className={cn('flex min-w-0 flex-col gap-1.5', className)}>
+}) => {
+  // У label наведение и щелчок по подписи передаются первому элементу формы.
+  // Несколько кнопок объединяем в именованную группу без привязки к первой.
+  const Container = group ? 'div' : 'label'
+  return (
+  <Container role={group ? 'group' : undefined} aria-label={group ? label : undefined} className={cn('flex min-w-0 flex-col gap-1.5', className)}>
     <span className="flex items-center gap-1.5 text-[12px] font-semibold text-foreground/90">
       {label}
       {optional && <span className="rounded-md bg-foreground/[0.06] px-1.5 py-px text-[10.5px] font-medium text-muted-foreground">необязательно</span>}
@@ -192,8 +197,9 @@ export const Field: React.FC<{ label: string; optional?: boolean; help?: string;
     ) : help ? (
       <span className="text-[11px] leading-snug text-muted-foreground">{help}</span>
     ) : null}
-  </label>
-)
+  </Container>
+  )
+}
 
 /** Поле ввода в стиле форм программы. */
 export const inputClass =

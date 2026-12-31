@@ -1,3 +1,5 @@
+import { downloadMessage } from '@renderer/utils/download-advice'
+import { DownloadProblem } from '@renderer/components/download-problem'
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { AnimatePresence, motion } from 'motion/react'
@@ -396,7 +398,7 @@ export default function ComponentUpdateDialog({
                 )}
                 {notesError && !loading && (
                   <div className="rounded-xl border border-st-warn/30 bg-st-warn/10 px-4 py-3 text-xs text-st-warn-text">
-                    {notesError}
+                    {downloadMessage(notesError)}
                     <button
                       type="button"
                       onClick={() => void loadPage(notes.length === 0 ? 1 : page + 1)}
@@ -420,7 +422,7 @@ export default function ComponentUpdateDialog({
 
             {/* Низ */}
             <div className="relative z-10 shrink-0 border-t border-border/50 bg-card/70 px-6 py-4">
-              {error && <div className="mb-3 text-xs text-destructive">Не удалось обновить: {error}</div>}
+              {error && <DownloadProblem title="Не удалось обновить" message={error} />}
               {installing && (
                 <div className="mb-3 space-y-1.5">
                   <div className="h-2 w-full overflow-hidden rounded-full bg-foreground/[0.08]">

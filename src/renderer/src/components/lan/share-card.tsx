@@ -9,6 +9,31 @@ import { lanCheckYouTubeProxy, type LanState } from '@renderer/utils/lan-api'
 import { Card, CopyButton, Notice, PhoneVpnHint } from './common'
 import { TelegramBlock } from './telegram-block'
 
+function RunningTelegramShare(): React.ReactElement {
+  const [tgwsShare, setTgwsShare] = useState<TgwsShareInfo | null>(null)
+  useEffect(() => {
+    let active = true
+    void tgwsGetShareLinks().then((info) => {
+      if (active) setTgwsShare(info)
+    }).catch(() => void 0)
+    return () => { active = false }
+  }, [])
+  return tgwsShare?.lanLink && tgwsShare.httpLanLink ? (
+    <TelegramBlock
+      links={{ tg: tgwsShare.lanLink, https: tgwsShare.httpLanLink }}
+      title="Telegram через TGWS на ПК"
+      hint="Подключает Telegram на телефоне к запущенному TGWS. В настройках Wi-Fi прокси задавать не нужно."
+      authRequired={false}
+      tour="lan-tgws-telegram"
+    />
+  ) : (
+    <div className="lz-control-surface space-y-2 rounded-xl border p-3">
+      <p className="text-xs">TGWS запущен. Чтобы телефон мог подключиться, откройте прокси для локальной сети в разделе Telegram.</p>
+      <Button size="sm" variant="outline" asChild><Link to="/telegram">Открыть Telegram</Link></Button>
+    </div>
+  )
+}
+
 export function ShareCard({ state }: { state: LanState }): React.ReactElement {
   const [tab, setTab] = useState(state.guides[0]?.id ?? 'ios')
   const guide = state.guides.find((g) => g.id === tab) ?? state.guides[0]
@@ -16,8 +41,11 @@ export function ShareCard({ state }: { state: LanState }): React.ReactElement {
   const [showPhoneCheck, setShowPhoneCheck] = useState(false)
   const [checkResult, setCheckResult] = useState<Awaited<ReturnType<typeof lanCheckYouTubeProxy>>>([])
   const [checkError, setCheckError] = useState<string | null>(null)
+  const [checkedEpoch, setCheckedEpoch] = useState<number | null>(null)
+  const outdated = checkedEpoch !== null && checkedEpoch !== state.diagnosticEpoch
   const checkProxy = async (): Promise<void> => {
     setChecking(true)
+    setCheckedEpoch(state.diagnosticEpoch)
     setCheckResult([])
     setCheckError(null)
     try {
@@ -29,16 +57,6 @@ export function ShareCard({ state }: { state: LanState }): React.ReactElement {
     }
   }
   const tgws = useTgwsStore((store) => store.status.state)
-  const [tgwsShare, setTgwsShare] = useState<TgwsShareInfo | null>(null)
-  useEffect(() => {
-    setTgwsShare(null)
-    if (tgws !== 'running') return
-    let active = true
-    void tgwsGetShareLinks().then((info) => {
-      if (active) setTgwsShare(info)
-    }).catch(() => void 0)
-    return () => { active = false }
-  }, [tgws])
   const phoneCheckUrl = 'http://lazeyka-proxy-check.invalid/'
   const p = state.proxy
   const s = state.stats
@@ -103,13 +121,22 @@ export function ShareCard({ state }: { state: LanState }): React.ReactElement {
                 <p className="min-w-40 flex-1 text-xs">Откройте адрес по HTTP на телефоне. Должно появиться сообщение «браузер подключён к прокси компьютера». Если браузер переключился на HTTPS, введите адрес с <code>http://</code>.</p>
               </div>
             )}
-            <p className="text-xs">{devices.length ? 'Есть недавние подключения к прокси. Проверьте, что среди них есть адрес вашего устройства.' : 'Прокси пока не видит подключений устройств.'}</p>
+            <p className="text-xs">{devices.length ? 'Есть недавние подключения к прокси. Проверьте, что среди них есть адрес вашего устройства.' : 'За последнюю минуту устройств на прокси не было.'}</p>
+            {state.deviceHint && (
+              <div className="space-y-1 rounded-xl border border-foreground/[0.08] bg-foreground/[0.025] px-3 py-2 text-xs leading-relaxed">
+                <p className="text-[11px] font-semibold text-muted-foreground">Запросы устройств за последние 5 минут</p>
+                <p className="whitespace-pre-line">{state.deviceHint}</p>
+                <p className="text-muted-foreground">Откройте ролик в браузере телефона, затем в приложении. Если прокси получил имя сайта, адрес ищет ПК. Если пришёл готовый IP, DNS компьютера для этого запроса не используется.</p>
+              </div>
+            )}
+            <div className="pt-1 text-xs font-semibold">Проверка с компьютера</div>
             <Button size="sm" variant="outline" disabled={!p.active || checking} onClick={() => void checkProxy()}>
               {checking ? 'Проверяю…' : 'Проверить YouTube через этот прокси'}
             </Button>
-            <p className="text-[11px]">Проверка идёт с компьютера через тот же прокси и показывает ответ сайта и сервера видео. Воспроизведение на телефоне проверяется отдельно.</p>
-            {checkError && <p className="text-xs text-st-err-text" role="status">{checkError}</p>}
-            {checkResult.length > 0 && (
+            <p className="text-[11px]">Проверяем сайт и передачу данных с Google Video. Воспроизведение ролика на телефоне нужно проверить отдельно.</p>
+            {outdated && !checking && <p className="text-xs" role="status">Настройки изменились. Повторите проверку через прокси.</p>}
+            {!outdated && checkError && <p className="text-xs text-st-err-text" role="status">{checkError}</p>}
+            {!outdated && checkResult.length > 0 && (
               <ul className="space-y-1 text-xs" role="status">
                 {checkResult.map((r) => (
                   <li key={r.label}><span className={r.ok ? 'text-st-ok-text' : 'text-st-err-text'}>{r.label}</span> — {r.detail}</li>
@@ -123,22 +150,7 @@ export function ShareCard({ state }: { state: LanState }): React.ReactElement {
             <Notice tone="warn">Пароля нет: прокси пустит любое устройство из локальной сети. В чужой сети включите пароль на вкладке «Настройки».</Notice>
           )}
 
-          {tgws === 'running' && (
-            tgwsShare?.lanLink && tgwsShare.httpLanLink ? (
-              <TelegramBlock
-                links={{ tg: tgwsShare.lanLink, https: tgwsShare.httpLanLink }}
-                title="Telegram через TGWS на ПК"
-                hint="Подключает Telegram на телефоне к запущенному TGWS. В настройках Wi-Fi прокси задавать не нужно."
-                authRequired={false}
-                tour="lan-tgws-telegram"
-              />
-            ) : (
-              <div className="lz-control-surface space-y-2 rounded-xl border p-3">
-                <p className="text-xs">TGWS запущен. Чтобы телефон мог подключиться, откройте прокси для локальной сети в разделе Telegram.</p>
-                <Button size="sm" variant="outline" asChild><Link to="/telegram">Открыть Telegram</Link></Button>
-              </div>
-            )
-          )}
+          {tgws === 'running' && <RunningTelegramShare />}
           {state.telegram && <TelegramBlock links={state.telegram} title="Telegram через SOCKS5" hint={state.telegramHint} authRequired={p.authRequired} tour="lan-share-telegram" />}
           </div>
 
@@ -162,8 +174,8 @@ export function ShareCard({ state }: { state: LanState }): React.ReactElement {
             {guide && (
               <div className="rounded-xl border border-foreground/[0.08] bg-foreground/[0.03] p-3">
                 <ol className="list-decimal space-y-1 pl-5 text-xs leading-relaxed">
-                  {guide.steps.map((st, i) => (
-                    <li key={i}>{st}</li>
+                  {guide.steps.map((st) => (
+                    <li key={st}>{st}</li>
                   ))}
                 </ol>
                 {guide.note && <p className="mt-2 text-[11px] leading-relaxed text-muted-foreground">{guide.note}</p>}

@@ -199,8 +199,8 @@ export const ClaimDialog: React.FC<{ camp: DonCampaignPublic | null; onClose: ()
       <div className="flex items-start gap-2.5 rounded-xl border border-primary/25 bg-primary/[0.07] p-3 text-[11.5px] leading-relaxed text-foreground/90">
         <Info className="mt-0.5 size-4 shrink-0 text-primary" />
         <span>
-          Сначала переведите пожертвование любым способом из сбора, потом заполните эту форму. Автор сверит перевод и добавит вас на стену благодарностей: ник и цвет по сумме. Ответ придёт в
-          уведомления (колокольчик в шапке).
+          Заполните заявку после перевода. Автор сверит его и добавит ник на стену благодарностей. Ответ появится в уведомлениях.
+          Если автор подарит оформление ника, его можно сохранить один раз. Закрыли редактор? Вернитесь в «Поддержку» и нажмите «Настроить ник».
         </span>
       </div>
       <div className="grid gap-3 sm:grid-cols-[9rem_minmax(0,1fr)]">

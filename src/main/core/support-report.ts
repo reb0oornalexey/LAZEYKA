@@ -1,3 +1,5 @@
+import { lanDiagnostics } from './lan-diagnostics'
+import { diagnosticSummary,limitReport } from './diagnostic-summary'
 /**
  * Отчёт для поддержки: ТЕКСТОВЫЙ файл с версией, системой, состоянием служб и
  * хвостом лога. Всё, что попадает в файл, проходит маскировку (hub-pure.ts):
@@ -5,6 +7,7 @@
  * сервера INCY в отчёт не попадают. Отправляет отчёт только сама кнопка
  * «Отправить» в окне предпросмотра.
  */
+import { groupEvents, parseLogRecord, recentProblems } from '../../shared/log-events'
 import { app } from 'electron'
 import os from 'node:os'
 import path from 'node:path'
@@ -14,11 +17,12 @@ import { getAppConfig } from '../config'
 import { isXrayAvailable, logDir } from '../utils/dirs'
 import { flushLogsNow } from '../utils/file-logger'
 import { getZapretStatus } from './zapret'
+import { inspectWindowsIpv6 } from './incy-ipv6'
 import { getIncyStatus } from './incy-engine'
 import { singBoxVersion, xrayVersion } from './incy-core-updater'
 import { getTgwsStatus } from './tgws'
 import { describeSystemDns } from './dns-doh'
-import { lastLines, maskLogLine, maskText, type MaskOptions } from './hub-pure'
+import { isRoutineTelegramRecord, lastLines, maskLogLine, maskText, type MaskOptions } from './hub-pure'
 import type { SiteCheckResult } from './site-check'
 
 export interface BuiltReport {
@@ -26,7 +30,11 @@ export interface BuiltReport {
   bytes: number
 }
 
-const LOG_TAIL_LINES = 400
+export function sessionDiagnostics(): string {
+  return [...lanDiagnostics.report(), ...diagnosticSummary()].join('\n')
+}
+
+const DEFAULT_LOG_LINES = 1000
 const MAX_REPORT_BYTES = 1_500_000
 
 // ---- То, что страницы могут сообщить отчёту (новых запросов в сеть отчёт не делает) ----
@@ -125,6 +133,10 @@ async function servicesSection(): Promise<string[]> {
 
   try {
     const i = getIncyStatus()
+    const ipv6 = await inspectWindowsIpv6()
+    if (ipv6) out.push(ipv6.summary)
+    if (i.activeAdapter) out.push('Адаптер TUN — ' + (i.activeAdapter === 'dual' ? 'IPv4 + IPv6' : 'IPv4'))
+    if (i.vpnDiagnostic) out.push('Диагностика VPN — ' + i.vpnDiagnostic)
     const [core, xray] = await Promise.all([
       withTimeout(singBoxVersion().catch(() => undefined), 9000, undefined),
       withTimeout(xrayVersion().catch(() => undefined), 9000, undefined)
@@ -175,6 +187,7 @@ function siteSection(): string[] {
     return out
   }
   const r = lastSite.result
+  out.push(r.expectedRoute,r.observedRoute,...r.resources)
   out.push(`Когда: ${new Date(lastSite.at).toLocaleString('ru-RU')}`)
   out.push(`Сайт: ${r.host}; загрузка: ${r.pageLoadMs != null ? `${r.pageLoadMs} мс` : r.pageTimedOut ? 'не завершилась' : 'нет данных'}${r.pageError ? `; ошибка: ${r.pageError}` : ''}`)
   out.push(`Через туннель: ${yn(r.viaTunnel)}; Zapret работал: ${yn(r.zapretRunning)}`)
@@ -200,28 +213,47 @@ async function tailOfFile(file: string, lines: number): Promise<string[]> {
     await fh.read(buf, 0, want, size - want)
     let text = buf.toString('utf-8')
     // Начало могло попасть в середину строки (и символа) — выбрасываем первую.
-    if (size > want) text = text.slice(text.indexOf('\n') + 1)
+    if (size > want) text = text.includes('\n') ? text.slice(text.indexOf('\n') + 1) : ''
     return lastLines(text, lines)
   } finally {
     await fh.close()
   }
 }
 
-async function logSection(): Promise<string[]> {
-  const out: string[] = [`== Лог (последние ~${LOG_TAIL_LINES} строк) ==`]
+async function logSection(limit: number): Promise<string[]> {
+  const out: string[] = [`== Лог (последние ~${limit} строк) ==`]
   try {
     await flushLogsNow()
     const dir = logDir()
     if (!existsSync(dir)) return [...out, 'Папка логов не найдена.']
     const files = (await readdir(dir)).filter((f) => /^\d{4}-\d{2}-\d{2}\.log$/.test(f)).sort().reverse()
     if (!files.length) return [...out, 'Файлов лога нет.']
+    // Search farther back for failures than for routine context. A burst of
+    // normal events should not push the most recent error out of the report.
+    const history: string[] = []
     const collected: string[] = []
     for (const f of files.slice(0, 3)) {
-      const chunk = await tailOfFile(path.join(dir, f), LOG_TAIL_LINES - collected.length)
-      collected.unshift(...chunk)
-      if (collected.length >= LOG_TAIL_LINES) break
+      const remaining = limit - collected.length
+      const chunk = (await tailOfFile(path.join(dir, f), limit * 3))
+        .filter(line => !isRoutineTelegramRecord(line))
+        .map(line => f.slice(0, 10) + ' ' + line)
+      history.unshift(...chunk)
+      if (remaining > 0) collected.unshift(...chunk.slice(-remaining))
     }
     const opts = maskOptions()
+    const incidents = groupEvents(history.flatMap(line => {
+      const record = parseLogRecord(line)
+      return record ? [record] : []
+    }))
+    const summary = recentProblems(incidents).map(e => {
+      const date = new Date(e.time)
+      const stamp = date.toLocaleTimeString('ru-RU', { hour12: false })
+      const detail = maskLogLine(stamp + ' [' + e.type + '] [' + e.source + '] ' + e.payload, opts)
+      return date.toLocaleDateString('ru-RU') + ' ' + detail + (e.count > 1 ? ' × ' + e.count : '')
+    })
+    out.unshift('== Последние ошибки и предупреждения в журнале ==',
+      ...(summary.length ? summary : ['В выбранном фрагменте нет записей с уровнем error или warn.']), '')
+    out[out.length - 1] = `== Лог (собрано ${collected.length} строк, лимит ${limit}) ==`
     out.push(...collected.map((l) => maskLogLine(l, opts)))
   } catch (e) {
     out.push(`Не удалось прочитать лог: ${e instanceof Error ? e.message : String(e)}`)
@@ -236,7 +268,7 @@ async function logSection(): Promise<string[]> {
  * full = false — человек выключил «Приложить логи и сведения о системе»: в файле только версия
  * и система (их сервер и так получает отдельными полями), без служб, проверки сайта и журнала.
  */
-export async function buildReport(opts: { full?: boolean } = {}): Promise<BuiltReport> {
+export async function buildReport(opts: { full?: boolean; lines?: unknown } = {}): Promise<BuiltReport> {
   if (opts.full === false) {
     const short = [
       'LAZEYKA — отчёт для поддержки',
@@ -260,12 +292,12 @@ export async function buildReport(opts: { full?: boolean } = {}): Promise<BuiltR
   ]
   const services = await servicesSection()
   const site = siteSection()
-  const logs = await logSection()
+  const logs = await logSection(opts.lines === 400 || opts.lines === 2000 ? opts.lines : DEFAULT_LOG_LINES)
+  const divider = logs.findIndex(line => line.startsWith('== Лог ('))
+  const summary = divider > 0 ? logs.splice(0, divider) : []
   // Службы и сайт маскируем целиком; строки лога уже прошли maskLogLine, повторная
   // маскировка безвредна (функция идемпотентна) и страхует от ошибок.
-  let text = maskForReport([...head, ...services, '', ...site, '', ...logs].join('\n')) + '\n'
-  if (Buffer.byteLength(text, 'utf-8') > MAX_REPORT_BYTES) {
-    text = text.slice(0, MAX_REPORT_BYTES) + '\n--- отчёт обрезан ---\n'
-  }
+  let text = maskForReport([...head, ...summary, ...services, '', sessionDiagnostics(), '', ...site, '', ...logs].join('\n')) + '\n'
+  text=limitReport(text,MAX_REPORT_BYTES)
   return { text, bytes: Buffer.byteLength(text, 'utf-8') }
 }

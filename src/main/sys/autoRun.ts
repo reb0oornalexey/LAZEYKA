@@ -117,8 +117,8 @@ export async function enableAutoRun(): Promise<void> {
     return
   }
   if (process.platform === 'darwin') {
-    // macOS: штатный Login Item; openAsHidden запускает приложение без окна.
-    app.setLoginItemSettings({ openAtLogin: true, openAsHidden: true })
+    // Видимость окна при запуске регулируют silentStart и доступность трея.
+    app.setLoginItemSettings({ openAtLogin: true })
     return
   }
   // Снимаем возможную запись в HKCU\Run: автозапуск ведётся через Task

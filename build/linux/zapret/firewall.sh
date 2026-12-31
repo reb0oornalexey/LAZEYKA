@@ -2,22 +2,42 @@
 set -eu
 
 marker=/run/lazeyka-zapret/firewall-installed
+queue=/proc/net/netfilter/nfnetlink_queue
+
+listening() {
+  [ -r "$queue" ] && awk '$1 == 17743 { found=1 } END { exit !found }' "$queue" 2>/dev/null
+}
+
 case "${1-}" in
   check)
-    if [ -r /proc/net/netfilter/nfnetlink_queue ] &&
-      awk '$1 == 17743 { found=1 } END { exit !found }' /proc/net/netfilter/nfnetlink_queue; then
+    if [ ! -x /usr/sbin/nft ]; then
+      echo 'Не найден nft. Установите зависимость nftables через менеджер пакетов.' >&2
+      exit 1
+    fi
+    if listening; then
       echo 'Очередь NFQUEUE 17743 уже занята другой службой' >&2
       exit 1
     fi
     ;;
   install)
     for i in 1 2 3 4 5 6 7 8 9 10; do
-      if awk '$1 == 17743 { found=1 } END { exit !found }' /proc/net/netfilter/nfnetlink_queue 2>/dev/null; then
-        break
-      fi
+      if listening; then break; fi
       sleep 0.15
     done
-    awk '$1 == 17743 { found=1 } END { exit !found }' /proc/net/netfilter/nfnetlink_queue
+    if ! listening; then
+      if [ -e "$queue" ] && [ ! -r "$queue" ]; then
+        echo 'Нет доступа к статистике NFQUEUE. Проверьте права службы на чтение /proc/net/netfilter.' >&2
+      elif [ -r "$queue" ]; then
+        echo 'NFQUEUE доступна, но очередь 17743 не открылась. Проверьте запуск nfqws и выбранную стратегию.' >&2
+      elif [ -d /sys/module/nfnetlink_queue ]; then
+        echo 'Ядро сообщает о nfnetlink_queue, но статистика NFQUEUE недоступна. Проверьте доступ службы к /proc/net/netfilter.' >&2
+      elif [ -x /usr/sbin/modprobe ] && /usr/sbin/modprobe -n nfnetlink_queue >/dev/null 2>&1; then
+        echo 'Статистика NFQUEUE недоступна. Попробуйте sudo modprobe nfnetlink_queue и снова включите Zapret.' >&2
+      else
+        echo 'Нет статистики NFQUEUE. Проверьте поддержку CONFIG_NETFILTER_NETLINK_QUEUE и наличие модуля nfnetlink_queue для текущего ядра. Пока можно использовать INCY.' >&2
+      fi
+      exit 1
+    fi
     opts=/opt/LAZEYKA/resources/zapret/zapret_options.py
     tcp=$(/usr/bin/python3 "$opts" tcp)
     udp=$(/usr/bin/python3 "$opts" udp)
@@ -40,8 +60,13 @@ NFT
     touch "$marker"
     ;;
   remove)
-    if [ -f "$marker" ] && /usr/sbin/nft list table inet lazeyka_zapret >/dev/null 2>&1; then
-      /usr/sbin/nft delete table inet lazeyka_zapret
+    if [ -f "$marker" ]; then
+      if /usr/sbin/nft list table inet lazeyka_zapret >/dev/null 2>&1; then
+        /usr/sbin/nft delete table inet lazeyka_zapret
+      else
+        /usr/sbin/nft list tables >/dev/null
+      fi
+      unlink "$marker"
     fi
     ;;
   *) exit 2 ;;

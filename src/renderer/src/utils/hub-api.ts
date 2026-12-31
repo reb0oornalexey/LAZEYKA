@@ -21,13 +21,15 @@ async function invoke<T>(channel: string, ...args: unknown[]): Promise<T> {
 
 // ---- Типы ---------------------------------------------------------------------------------------
 
-export type HubNoteKind = 'reply' | 'theme_ok' | 'theme_no' | 'announce' | 'warn' | 'ban' | 'don_ok' | 'don_no'
+export type HubNoteKind = 'reply' | 'theme_ok' | 'theme_no' | 'announce' | 'warn' | 'ban' | 'don_ok' | 'don_no' | 'don_style'
 
 /** Цвет акцента объявления — ключ набора DON_PALETTE. */
 export type AccentKey = 'gray' | 'violet' | 'gold' | 'blue' | 'cyan' | 'green' | 'orange' | 'red' | 'pink'
 
 /** Уведомление: ответ автора, решение по теме, объявление, предупреждение или ответ по заявке. */
 export interface HubNote {
+  /** Только в локальном снимке. null означает, что голосование уже недоступно. */
+  ballot?: HubAnnounce | null
   id: string
   kind: HubNoteKind
   title: string
@@ -47,6 +49,8 @@ export interface HubNote {
 }
 
 export interface HubAnnounce {
+  poll?: { multiple: boolean; options: string[] }
+  voted?: boolean
   id: string
   text: string
   at: number
@@ -58,7 +62,32 @@ export interface HubAnnounce {
   accent?: AccentKey
 }
 
+export interface Supporter {
+  signature?:{nick:string;ref:number;unlimited:boolean;style?:import('./hub-donations-api').DonStyle}
+  editions?:import('../../../main/core/hub-donations-logic').PersonalEdition[]
+  manual?:boolean
+  outsideCompetition?:boolean
+  privateOnly?:boolean
+  campaigns?: {id:number;title:string;goal:number;raised:number}[]
+  rank:number
+  payments:number
+  awards:string[]
+  serial:number
+  total:number
+  minimum:number
+  bonusId:number
+  unlocked:boolean
+  unlimited:boolean
+  scope:string
+  names: {key:string; id:number; nick:string; style?:import('./hub-donations-api').DonStyle}[]
+  stamps: {id:number; title:string; at:number}[]
+  messages: {id:number; text:string; at:number}[]
+  since:number
+  levels:import('./hub-donations-api').DonLevel[]
+  level:number
+}
 export interface HubInbox {
+  supporter?: Supporter | null
   /** Самое новое из показываемых (для мест, где ждут одно). */
   announce: HubAnnounce | null
   /** Все показываемые объявления: активные, не закрытые, новые сверху. */
@@ -125,6 +154,8 @@ export interface ShareThemeInput {
 /** Объявление и ответы из памяти main. refresh = true — спросить сервер прямо сейчас. */
 export const hubInbox = (refresh = false): Promise<HubInbox> => invoke('hub:inbox', refresh)
 /** Закрыть объявление: id — это одно, без id — все показанные. */
+export const hubVote = (id: string, choices:number[]): Promise<void> => invoke('hub:vote',id,choices)
+export const hubAnnounceSeen = (id: string): Promise<void> => invoke('hub:announceSeen', id)
 export const hubDismissAnnounce = (id?: string): Promise<void> => invoke('hub:dismissAnnounce', id)
 export const hubMarkRepliesRead = (): Promise<HubInbox> => invoke('hub:markRepliesRead')
 /** Отметить прочитанными: ids — только эти, без аргумента — все. */
@@ -134,7 +165,8 @@ export const hubNotesClear = (): Promise<HubInbox> => invoke('hub:notesClear')
 /** «Понятно» у предупреждения: плашка уходит, сервер узнаёт, что прочитано. */
 export const hubAck = (id: string): Promise<HubInbox> => invoke('hub:ack', id)
 /** full = false — без служб и журнала: только версия и система. */
-export const hubBuildReport = (full = true): Promise<BuiltReport> => invoke('hub:buildReport', full)
+export const maskSessionReport = (text: string): Promise<string> => invoke('hub:maskSessionReport', text)
+export const hubBuildReport = (full = true, lines = 1000): Promise<BuiltReport> => invoke('hub:buildReport', full, lines)
 export const hubSendReport = (note: string): Promise<HubSendResult> => invoke('hub:sendReport', note)
 export const hubSaveReport = (note: string): Promise<{ saved: boolean; path?: string }> => invoke('hub:saveReport', note)
 export const hubSendIdea = (text: string): Promise<HubSendResult> => invoke('hub:sendIdea', text)

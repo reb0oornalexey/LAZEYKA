@@ -1,9 +1,11 @@
+import { quitBlockcheck } from './core/zapret-blockcheck'
 import { electronApp, is, optimizer } from '@electron-toolkit/utils'
 import { app, BrowserWindow, dialog, Menu, screen } from 'electron'
 import windowStateKeeper from 'electron-window-state'
 import { join } from 'path'
 import icon from '../../resources/icon.png?asset'
 import { registerIpcMainHandlers } from './utils/ipc'
+import { attachNoticeWindow } from './utils/notifications'
 import { initWeather, stopWeatherOnQuit } from './core/weather'
 import { stopPrematchOnQuit } from './core/prematch'
 import { closeMiniWindowOnQuit } from './core/mini-window'
@@ -22,6 +24,8 @@ import { stopZapret, stopZapretChildSync, adoptRunningZapret, autoStartZapret } 
 import { stopZapretMacSync } from './core/zapret-mac'
 import { disconnectIncy, loadIncySettings, connectIncyNode } from './core/incy-engine'
 import { restoreAutopilotFromConfig } from './core/zapret-autopilot'
+import { stopWatch } from './core/scenario-monitor'
+import { refreshScenarioWatch } from './core/scenarios'
 import { restoreGameModeFromConfig } from './core/game-mode'
 import { clearSystemProxy, clearSystemProxySync } from './utils/system-proxy'
 import { appLog } from './utils/app-logger'
@@ -304,6 +308,7 @@ app.whenReady().then(async () => {
 
   await createWindow(appConfig)
   markStartupReady()
+  refreshScenarioWatch()
   // «Локальная сеть» поднимается сама, только если пользователь поставил «включать при запуске».
   void startLanIfAutostart()
 
@@ -336,6 +341,12 @@ app.on('window-all-closed', () => {
 
 let cleanupRan = false
 let isQuitting = false
+app.on('child-process-gone', (_event, details) => {
+  if (isQuitting || details.reason === 'clean-exit') return
+  const name = details.serviceName === 'network.mojom.NetworkService' ? 'Сетевая служба Chromium' : details.type
+  appLog(details.reason === 'crashed' || details.reason === 'oom' ? 'error' : 'warn',
+    '[Диагностика] ' + name + ' · процесс завершён · ' + details.reason + ' · код ' + details.exitCode)
+})
 
 /**
  * Synchronous, fire-and-forget cleanup that runs when the app quits. Kills
@@ -422,6 +433,7 @@ app.on('before-quit', async (e) => {
   e.preventDefault()
   if (isQuitting) return
   isQuitting = true
+  stopWatch()
   saveWindowState()
   appLog('info', 'Выход из приложения, остановка всех сервисов…')
   // Игровая сессия «Перед каткой»: сохранить отчёт до остановки служб.
@@ -438,6 +450,7 @@ app.on('before-quit', async (e) => {
       /* noop */
     }
   }
+  await quitBlockcheck().catch(() => undefined)
   // Drain the local network checks before Chromium shuts down.
   await Promise.allSettled([
     cleanupServices(),
@@ -451,7 +464,10 @@ app.on('before-quit', async (e) => {
 
 // Explicit exit and console signals delivered to Electron share the same cleanup.
 process.on('exit', () => syncKillChildren())
-process.on('SIGINT', () => app.quit())
+process.on('SIGINT', () => {
+  if (!isQuitting) appLog('info', 'Получен Ctrl+C из консоли. Завершаю приложение.')
+  app.quit()
+})
 process.on('SIGTERM', () => app.quit())
 
 /** Размер окна по умолчанию (2.0): на 1280×860 Главная видна целиком. */
@@ -609,6 +625,7 @@ export async function createWindow(appConfig?: AppConfig): Promise<void> {
 
   // Внешние ссылки — только http/https через фильтр; переход окна на чужой адрес запрещён.
   hardenAppWindow(mainWindow)
+  attachNoticeWindow(mainWindow)
   initWeather(mainWindow)
 
   if (is.dev && process.env['ELECTRON_RENDERER_URL']) {

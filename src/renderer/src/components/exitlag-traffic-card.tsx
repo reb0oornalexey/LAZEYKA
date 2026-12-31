@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { useWindowHidden } from '@renderer/store/lite-mode'
+import React, { useEffect, useMemo, useState } from 'react'
 import { Activity, Cable, CheckCircle2, Loader2, ShieldAlert } from 'lucide-react'
 import { EmptyState, LzPanel, LzSectionHead, Segmented } from '@renderer/components/lz'
 import {
@@ -42,26 +43,6 @@ function routeClass(route: string): string {
 
 const OWN = new Set(['xray.exe', 'sing-box.exe', 'python.exe', 'tgwsproxy_windows.exe', 'xray', 'sing-box', 'sing-box-lx', 'sing-box-lxd'])
 
-/** Опрос только пока карточка на экране и окно видимо. */
-function usePolling(enabled: boolean, ms: number, fn: () => Promise<void>): void {
-  const ref = useRef(fn)
-  ref.current = fn
-  useEffect(() => {
-    if (!enabled) return
-    let stopped = false
-    const run = async (): Promise<void> => {
-      if (stopped || document.visibilityState === 'hidden') return
-      await ref.current().catch(() => void 0)
-    }
-    void run()
-    const t = setInterval(() => void run(), ms)
-    return () => {
-      stopped = true
-      clearInterval(t)
-    }
-  }, [enabled, ms])
-}
-
 const ExitLagTrafficCard: React.FC<Props> = ({ apps, active, mode, onAddApp, onRemoveApp }) => {
   const [tab, setTab] = useState<'apps' | 'conns'>('apps')
   const [traffic, setTraffic] = useState<AppTraffic[] | null>(null)
@@ -77,17 +58,35 @@ const ExitLagTrafficCard: React.FC<Props> = ({ apps, active, mode, onAddApp, onR
     }
   }, [active])
 
-  usePolling(active && tab === 'apps', 2000, async () => {
-    const r = await incyGetAppTraffic(selected ?? undefined)
-    setTraffic(r.apps)
-    setHosts(r.apps.find((a) => a.name.toLowerCase() === selected?.toLowerCase())?.hosts ?? [])
-  })
+  const hidden = useWindowHidden()
+  useEffect(() => {
+    if (!active || hidden || tab !== 'apps') return
+    let disposed = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const poll = async (): Promise<void> => {
+      try {
+        const r = await incyGetAppTraffic(selected ?? undefined)
+        if (disposed) return
+        setTraffic(r.apps)
+        setHosts(r.apps.find((a) => a.name.toLowerCase() === selected?.toLowerCase())?.hosts ?? [])
+      } catch {
+        // Keep the last reading until the next successful poll.
+      } finally {
+        if (!disposed) timer = setTimeout(poll, 2000)
+      }
+    }
+    void poll()
+    return () => {
+      disposed = true
+      clearTimeout(timer)
+    }
+  }, [active, hidden, tab, selected])
 
   // Утечки: приложения не из списка, которые прямо сейчас идут через VPN (только режим белого списка).
   const leaks = useMemo(
     () =>
       mode === 'proxy_only' && traffic
-        ? traffic.filter((a) => a.open > 0 && a.route === 'VPN' && !listHasProc(apps, a.name, a.rule) && !OWN.has(a.name.toLowerCase()))
+        ? traffic.filter((a) => a.open > 0 && a.route === 'VPN' && !a.scenarioRoute && !listHasProc(apps, a.name, a.rule) && !OWN.has(a.name.toLowerCase()))
         : [],
     [traffic, apps, mode]
   )
@@ -195,6 +194,7 @@ const ExitLagTrafficCard: React.FC<Props> = ({ apps, active, mode, onAddApp, onR
                         )}
                       />
                       <span className="truncate font-semibold">{r.name}</span>
+                      {r.t?.scenarioRoute && <span className="shrink-0 rounded-md bg-primary/10 px-1.5 py-px text-[10.5px] font-semibold text-primary">сценарий</span>}
                       {r.inList && <span className="shrink-0 rounded-md bg-primary/10 px-1.5 py-px text-[10.5px] font-semibold text-primary">в списке</span>}
                     </span>
                     <span className="flex shrink-0 items-center gap-2 text-muted-foreground">

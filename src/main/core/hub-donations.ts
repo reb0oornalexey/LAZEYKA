@@ -17,6 +17,10 @@ const TIMEOUT_MS = 8000
 let cache: { at: number; data: DonationsPublic } | null = null
 let inflight: Promise<DonationsPublic | null> | null = null
 
+export function updateWallPreview(preview:NonNullable<DonationsPublic['preview']>) {
+  if(cache)cache.data={...cache.data,preview}
+}
+
 /** После правки автора в программе — следующий запрос идёт на сервер. */
 export function invalidateDonations(): void {
   cache = null

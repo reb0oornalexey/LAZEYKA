@@ -1,3 +1,6 @@
+import { appLog } from '../utils/app-logger'
+import { RepairError } from './ipv6-repair-logic'
+import { noteRescue } from './diagnostic-summary'
 /**
  * Мастер «Ничего не открывается».
  *
@@ -8,6 +11,8 @@
  * несёт действие «Откатить». Без нажатия ничего не меняется, записи Flowseal
  * в hosts не трогаются как «чужие».
  */
+import { ipv6Items, repairIpv6 } from './ipv6-repair'
+import { dnsFinding, siteFinding } from './rescue-findings'
 import net from 'node:net'
 import dns from 'node:dns'
 import { getZapretStatus, restartZapret, startZapret } from './zapret'
@@ -31,6 +36,8 @@ export interface RescueItem {
 
 export interface RescueFixResult {
   success: boolean
+  pendingRestart?: boolean
+  cancelled?: boolean
   message: string
   undo?: RescueAction
 }
@@ -68,87 +75,74 @@ export async function runRescue(): Promise<RescueItem[]> {
   const items: RescueItem[] = []
 
   // 1. Интернет вообще (по IP, без DNS).
-  const inet = (await Promise.all([tcpOk('1.1.1.1', 443), tcpOk('8.8.8.8', 443), tcpOk('77.88.8.8', 53)])).some(Boolean)
-  items.push(
-    inet
-      ? { id: 'internet', title: 'Подключение к интернету', status: 'ok', message: 'Интернет есть.' }
-      : {
-          id: 'internet',
-          title: 'Подключение к интернету',
-          status: 'fail',
-          message: 'Нет соединения даже по IP-адресу. Проверьте кабель/Wi-Fi и роутер — дело не в блокировках.'
-        }
-  )
-  if (!inet) return items
-
-  // 2. DNS.
-  const lookup = (h: string): Promise<boolean> =>
-    withTimeout(dns.promises.lookup(h).then(() => true), 5000, false)
-  const [ya, yt] = await Promise.all([lookup('ya.ru'), lookup('youtube.com')])
-  const active = readDnsActive()
-  if (ya && yt) {
-    items.push({ id: 'dns', title: 'DNS', status: 'ok', message: 'Имена сайтов определяются.' })
-  } else {
+  const targets = ['1.1.1.1', '8.8.8.8', '77.88.8.8']
+  const tests = await Promise.all(targets.map((host, i) => tcpOk(host, i === 2 ? 53 : 443)))
+  const count = tests.filter(Boolean).length
+  items.push({
+    id: 'internet',
+    title: 'Соединение по IP без DNS',
+    status: count ? 'ok' : 'fail',
+    message: count
+      ? 'TCP-соединение установлено с ' + count + ' из 3 адресов.'
+      : 'Ни один из трёх адресов не ответил по TCP. Проверьте Wi-Fi или кабель, правила сети и режим блокировки трафика VPN.'
+  })
+  try {
+    items.push(...(await ipv6Items()))
+  } catch (e) {
     items.push({
-      id: 'dns',
-      title: 'DNS',
-      status: 'fail',
-      message: active
-        ? 'DNS не отвечает. Возможно, выбранный в LAZEYKA сервер сейчас недоступен — вернём стандартный DNS провайдера.'
-        : 'DNS не отвечает. Проверьте DNS в настройках сети или выберите сервер на вкладке «DNS».',
-      fix: active ? { action: 'dns_reset', label: 'Вернуть стандартный DNS', arg: active.providerId } : undefined
+      id: 'ipv6',
+      title: 'IPv6 Windows',
+      status: 'warn',
+      message: e instanceof Error ? e.message : 'Проверка недоступна.'
     })
   }
+
+  const lookup = (h: string): Promise<boolean> =>
+    withTimeout(
+      dns.promises.lookup(h).then(() => true),
+      5000,
+      false
+    )
+  const [ya, yt] = await Promise.all([lookup('ya.ru'), lookup('youtube.com')])
+  items.push(dnsFinding(ya, yt, count > 0, readDnsActive()?.providerId))
 
   // 3. VPN.
   const incy = getIncyStatus()
   if (incy.state === 'running') {
-    const alive = await withTimeout(incyTunnelAlive(), 10_000, false)
+    const alive = await withTimeout(incyTunnelAlive(), 10_000, null)
     if (alive === false) {
       items.push({
         id: 'vpn',
         title: 'VPN-узел',
         status: 'fail',
-        message: 'Через подключённый узел трафик не проходит.',
+        message: 'Контрольные запросы через узел не прошли. Можно попробовать другой сервер.',
         fix: { action: 'incy_failover', label: 'Переключить на рабочий узел' }
       })
     } else {
-      items.push({ id: 'vpn', title: 'VPN-узел', status: 'ok', message: alive ? 'Трафик через узел проходит.' : 'Подключён.' })
+      items.push({
+        id: 'vpn',
+        title: 'VPN-узел',
+        status: alive ? 'ok' : 'warn',
+        message: alive
+          ? 'Контрольный запрос через узел прошёл.'
+          : 'VPN подключён, но проверить передачу данных не удалось.'
+      })
     }
   }
 
   // 4. Популярные сайты — та же проверка и те же правила, что у панели «Сервисы»
   // на главной (service-status.ts). Свежий результат уходит и в панель.
-  const rep = await getServicesReport(true)
-  const MAIN: string[] = ['youtube', 'discord', 'telegram', 'twitch', 'steam']
-  const main = rep.results.filter((r) => MAIN.includes(r.id))
-  const down = main.filter((r) => r.state === 'down')
-  const partial = main.filter((r) => r.state === 'partial')
-  const zapretOn = getZapretStatus().state === 'running'
-  const okNames = main.filter((r) => r.state === 'ok' || r.state === 'slow').map((r) => (r.via === 'proxy' ? `${r.name} (через прокси LAZEYKA)` : r.name))
-  if (down.length === 0 && partial.length === 0) {
-    items.push({ id: 'sites', title: 'Популярные сайты', status: 'ok', message: `Отвечают: ${okNames.join(', ')}.` })
-  } else {
-    const lines = [
-      down.length ? `Не открываются: ${down.map((r) => `${r.name} — ${r.detail}`).join('; ')}.` : '',
-      partial.length ? `Частично: ${partial.map((r) => `${r.name} — ${r.detail}`).join('; ')}.` : ''
-    ].filter(Boolean)
+  try {
+    const rep = await getServicesReport(true)
+    items.push(
+      siteFinding(rep.results, count > 0 && (ya || yt), getZapretStatus().state, incy.state)
+    )
+  } catch {
     items.push({
       id: 'sites',
-      title: 'Популярные сайты',
-      status: down.length ? 'fail' : 'warn',
-      message: `${lines.join(' ')}${
-        zapretOn
-          ? ' Zapret включён — перезапустите его; если не поможет, подберите стратегию на вкладке Zapret («Тест стратегий»).'
-          : incy.state === 'running'
-            ? ''
-            : ' Ни Zapret, ни VPN не включены.'
-      }`,
-      fix: zapretOn
-        ? { action: 'zapret_restart', label: 'Перезапустить Zapret' }
-        : incy.state === 'running'
-          ? undefined
-          : { action: 'zapret_start', label: 'Включить Zapret' }
+      title: 'Сервисы',
+      status: 'warn',
+      message: 'Не удалось получить результаты проверки сервисов.'
     })
   }
 
@@ -164,34 +158,121 @@ export async function runRescue(): Promise<RescueItem[]> {
           title: d.title,
           status: d.status === 'error' ? 'fail' : 'warn',
           message: d.message,
-          fix: d.fixAction ? { action: `diag:${d.fixAction}`, label: d.fixLabel || 'Исправить' } : undefined
+          fix: d.fixAction
+            ? { action: `diag:${d.fixAction}`, label: d.fixLabel || 'Исправить' }
+            : undefined
         })
       }
     } catch {
-      /* диагностика недоступна — не мешаем остальному */
+      items.push({
+        id: 'system',
+        title: 'Проверка Windows',
+        status: 'warn',
+        message: 'Проверить системные настройки не удалось.'
+      })
     }
   }
 
+  noteRescue(items, count, ya, yt)
+  appLog('info', '[Диагностика] Мастер восстановления · проверок ' + items.length +
+    ' · не прошли ' + items.filter(item => item.status === 'fail').length)
   return items
 }
 
+async function verifyDns(): Promise<string> {
+  const results = await Promise.all(
+    ['ya.ru', 'youtube.com'].map((h) =>
+      withTimeout(
+        dns.promises.lookup(h).then(() => true),
+        5000,
+        false
+      )
+    )
+  )
+  return (
+    'После изменения система определила адреса для ' +
+    results.filter(Boolean).length +
+    ' из 2 сайтов.'
+  )
+}
+
+const repairLabels = new Map([
+  ['tun_auto', 'Выбор «Авто» для TUN'],
+  ['tun_dual', 'Возврат IPv4 + IPv6 для TUN'],
+  ['ipv6_enable', 'Восстановление IPv6 в Windows'],
+  ['ipv6_restore', 'Откат IPv6 в Windows'],
+  ['dns_reset', 'Возврат автоматического DNS'],
+  ['dns_apply', 'Возврат прежнего DNS'],
+  ['incy_failover', 'Переключение узла VPN'],
+  ['zapret_start', 'Запуск Zapret'],
+  ['zapret_stop', 'Остановка Zapret'],
+  ['zapret_restart', 'Перезапуск Zapret'],
+  ['diag:enable_tcp_timestamps', 'Включение TCP timestamps'],
+  ['diag:start_bfe', 'Запуск BFE'],
+  ['diag:start_wmi', 'Запуск WMI'],
+  ['diag:disable_proxy', 'Отключение системного прокси'],
+  ['diag:remove_conflicts', 'Устранение конфликтов'],
+  ['diag:update_hosts', 'Обновление hosts'],
+  ['diag:restore_hosts', 'Возврат hosts'],
+  ['diag:clear_discord_cache', 'Очистка кэша Discord']
+])
+
 export async function rescueFix(action: string, arg?: string): Promise<RescueFixResult> {
+  const name = repairLabels.get(action)
+  if (!name) throw new Error('Неизвестное действие мастера восстановления.')
+  // Never log arbitrary error text, arguments, URLs or the TUN undo token.
+  const record = (level: 'info' | 'warn' | 'error', outcome: string): void => {
+    try {
+      appLog(level, '[Мастер восстановления] ' + name + ' — ' + outcome)
+    } catch {
+      // A closing window must not prevent delivery of the undo action.
+    }
+  }
+  try {
+    const result = await applyFix(action, arg)
+    if (result.cancelled) record('info', 'отменено пользователем')
+    else if (!result.success) record('warn', 'действие не выполнено')
+    else
+      record(
+        'info',
+        result.pendingRestart ? 'требуется перезагрузка Windows' : 'действие выполнено'
+      )
+    return result
+  } catch (error) {
+    if (error instanceof RepairError) record('warn', error.message)
+    else record('error', 'не удалось выполнить действие')
+    throw error
+  }
+}
+
+async function applyFix(action: string, arg?: string): Promise<RescueFixResult> {
+  if (['tun_auto', 'tun_dual', 'ipv6_restore', 'ipv6_enable'].includes(action))
+    return repairIpv6(action, arg)
   if (action === 'dns_reset') {
+    if (!arg || readDnsActive()?.providerId !== arg)
+      throw new Error('Настройки DNS изменились. Повторите проверку.')
     const r = await applySystemDns('dhcp')
     if (!r.success) throw new Error(r.message)
     return {
       success: true,
-      message: r.message,
+      message: r.message + ' ' + (await verifyDns()),
       undo: arg ? { action: 'dns_apply', label: 'Вернуть прежний DNS', arg } : undefined
     }
   }
   if (action === 'dns_apply' && arg) {
     const r = await applySystemDns(arg)
     if (!r.success) throw new Error(r.message)
-    return { success: true, message: r.message }
+    return { success: true, message: r.message + ' ' + (await verifyDns()) }
   }
   if (action === 'incy_failover') {
-    return { success: true, message: await forceIncyFailover() }
+    const message = await forceIncyFailover()
+    const ok = await withTimeout(incyTunnelAlive(), 10000, null)
+    return {
+      success: true,
+      message:
+        message +
+        (ok ? ' Контрольный запрос прошёл.' : ' Передачу данных пока подтвердить не удалось.')
+    }
   }
   if (action === 'zapret_restart') {
     await restartZapret()
@@ -199,7 +280,11 @@ export async function rescueFix(action: string, arg?: string): Promise<RescueFix
   }
   if (action === 'zapret_start') {
     await startZapret()
-    return { success: true, message: 'Zapret включён', undo: { action: 'zapret_stop', label: 'Выключить Zapret' } }
+    return {
+      success: true,
+      message: 'Zapret включён',
+      undo: { action: 'zapret_stop', label: 'Выключить Zapret' }
+    }
   }
   if (action === 'zapret_stop') {
     const { stopZapret } = await import('./zapret')
@@ -213,8 +298,41 @@ export async function rescueFix(action: string, arg?: string): Promise<RescueFix
     return {
       success: r.success,
       message: r.message,
-      undo: what === 'update_hosts' ? { action: 'diag:restore_hosts', label: 'Вернуть прежний hosts' } : undefined
+      undo:
+        what === 'update_hosts'
+          ? { action: 'diag:restore_hosts', label: 'Вернуть прежний hosts' }
+          : undefined
     }
   }
   throw new Error(`Неизвестное действие: ${action}`)
+}
+
+// Keep undo tokens in the main process. Do not retain runtime PID ownership across restarts.
+let group: ReturnType<typeof import('./rescue-group').createRepairGroup> | undefined
+export async function repairBatch(input: unknown) {
+  const { createRepairGroup } = await import('./rescue-group')
+  group ??= createRepairGroup({
+    scan: runRescue, fix: rescueFix, engine: getZapretStatus,
+    vpnIdle: () => {
+      const status = getIncyStatus()
+      return status.state === 'stopped' && !status.recovering && !status.killSwitchActive
+    },
+    confirm: async (labels, undo) => {
+      const { dialog } = await import('electron')
+      const result = await dialog.showMessageBox({
+        type: 'question', title: 'LAZEYKA', cancelId: 0, defaultId: 0,
+        buttons: ['Не менять', undo ? 'Вернуть' : 'Применить'],
+        message: undo ? 'Отменить изменения этой группы?' : 'Применить выбранные исправления?',
+        detail: labels.map((label,i) => (i+1) + '. ' + label).join('\n') + '\n\n' +
+          (undo ? 'Порядок действий обратный. Вручную перезапущенные службы останутся включёнными.'
+            : 'При ошибке предыдущие шаги будут отменены. Отменить группу можно до выхода из программы. Изменения Windows подтверждаются отдельно.')
+      })
+      return result.response === 1
+    }
+  })
+  return group.run(input)
+}
+export function repairSingle(action: string, arg?: string) {
+  if (group?.busy()) throw new Error('Дождитесь завершения исправлений.')
+  return rescueFix(action, arg)
 }

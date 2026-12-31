@@ -205,6 +205,7 @@ const MAC_PROGRAMS: [string, string][] = [
  * поэтому на Windows принимаем и обрезанное имя (не короче 12 знаков).
  */
 export function findStreamProgram(runningLower: string[], platform: NodeJS.Platform): string | null {
+  if (platform === 'linux') return runningLower.includes('obs') ? 'OBS' : null
   const table = platform === 'darwin' ? MAC_PROGRAMS : WIN_PROGRAMS
   for (const [name, label] of table) {
     for (const got of runningLower) {

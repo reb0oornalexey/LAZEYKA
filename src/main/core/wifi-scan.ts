@@ -76,11 +76,11 @@ export async function runWifiScan(): Promise<WifiScanResult> {
 
   const adapter = await physAdapter()
   let wifi: ReturnType<typeof parseNetshWlan>
-  let networks: ScanNetwork[] = []
+  let networks: ScanNetwork[]
   let ownBssid: string | null = null
-  let ownSsid: string | null = null
-  let rx: number | null = null
-  let tx: number | null = null
+  let ownSsid: string | null
+  let rx: number | null
+  let tx: number | null
   let needsLocation = false
   let serviceDown = false
 

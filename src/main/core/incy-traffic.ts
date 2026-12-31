@@ -1,3 +1,4 @@
+import { matchesVpnScenario } from './scenario-watch'
 /**
  * Учёт трафика по приложениям и список живых соединений (ExitLag →
  * «Приложения» / «Соединения»).
@@ -55,9 +56,11 @@ interface AppRec {
   route: string
   hosts: Map<string, HostTraffic>
   rule?: string
+  scenarioRoute?: boolean
 }
 
 export interface AppTraffic {
+  scenarioRoute?: boolean
   name: string
   download: number
   upload: number
@@ -76,6 +79,7 @@ export interface AppTraffic {
 }
 
 export interface LiveConnection {
+  scenarioRoute?: boolean
   id: string
   process: string
   host: string
@@ -140,7 +144,7 @@ async function tick(): Promise<void> {
     const dt = Math.max(0.2, (now - (lastTickAt || now - SAMPLE_MS)) / 1000)
     lastTickAt = now
     const alive = new Set<string>()
-    const speed = new Map<string, { d: number; u: number; open: number }>()
+    const speed = new Map<string, { d: number; u: number; open: number; viaScenario?: boolean }>()
 
     for (const c of data.connections ?? []) {
       alive.add(c.id)
@@ -169,6 +173,8 @@ async function tick(): Promise<void> {
       sp.d += dDown
       sp.u += dUp
       sp.open++
+      // Never hide an unlisted VPN connection if two applications share a filename.
+      if (route === 'VPN') sp.viaScenario = sp.viaScenario !== false && matchesVpnScenario(c.metadata?.processPath)
       speed.set(key, sp)
 
       const host = hostOf(c.metadata)
@@ -190,6 +196,7 @@ async function tick(): Promise<void> {
       a.downSpeed = sp ? sp.d / dt : 0
       a.upSpeed = sp ? sp.u / dt : 0
       a.open = sp?.open ?? 0
+      a.scenarioRoute = sp?.viaScenario
       trim(a.hosts, MAX_HOSTS)
     }
     trim(apps, MAX_APPS)
@@ -220,6 +227,7 @@ export function getAppTraffic(withHostsOf?: string): { active: boolean; apps: Ap
     .sort((a, b) => b.lastSeen - a.lastSeen)
     .map((a) => ({
       name: a.name,
+      scenarioRoute: a.scenarioRoute,
       download: a.download,
       upload: a.upload,
       downSpeed: Math.round(a.downSpeed),
@@ -244,6 +252,7 @@ export async function getConnections(): Promise<LiveConnection[] | null> {
   return (data.connections ?? []).map((c) => ({
     id: c.id,
     process: procName(c.metadata?.processPath),
+    scenarioRoute: matchesVpnScenario(c.metadata?.processPath),
     host: hostOf(c.metadata),
     port: Number(c.metadata?.destinationPort) || 0,
     network: String(c.metadata?.network || 'tcp').toLowerCase(),

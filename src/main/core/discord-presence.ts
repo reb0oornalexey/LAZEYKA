@@ -196,7 +196,7 @@ export class DiscordPresence {
     if (!this.enabled || this.connecting || this.linked()) return
     this.connecting = true
     this.clear('reconnectTimer')
-    let ok = false
+    let ok: boolean
     try {
       ok = await this.d.rpc.connect()
     } catch {

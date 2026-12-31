@@ -80,12 +80,14 @@ interface AppConfig {
   trayStatusTooltip?: boolean
   /** Какие системные уведомления показывать (по умолчанию все). */
   notifyKinds?: NotifyKindsConfig
+  notifyComponents?: Partial<Record<NoticeComponent, boolean>>
   /** Напоминание о трафике подписки INCY: остаток меньше этого процента. */
   subTrafficNotifyPct?: number
   /** Проверять и скачивать обновления через локальный прокси INCY, если VPN подключён. */
   updatesViaIncy?: boolean
   /** Сохранять профиль .lazeyka перед установкой новой версии (последние 3). */
   backupBeforeUpdate?: boolean
+  backupLimit?: number
 
   // ---- Shortcuts
   showWindowShortcut?: string
@@ -115,6 +117,8 @@ interface AppConfig {
   // to "all" while one is running, restoring the previous mode afterwards.
   // Persisted so the watcher can be restored on the next launch.
   smartGameModeEnabled?: boolean
+  /** Ручной режим до временного переключения, переживает выход во время игры. */
+  smartGameFilterBase?: 'off' | 'all' | 'tcp' | 'udp' | null
 
   // ---- Feature-specific sub-configs
   tgws?: TgwsConfig
@@ -125,6 +129,15 @@ interface AppConfig {
  * Виды системных уведомлений (Е6). Выключенный вид не показывает всплывашку
  * системы; предупреждения автора в окне (плашка) от этого не зависят.
  */
+type NoticeComponent = 'zapret' | 'tgws' | 'incy' | 'dns' | 'games'
+interface ServiceNotice {
+  component: NoticeComponent
+  title: string
+  time: number
+  count: number
+  id: number
+}
+
 interface NotifyKindsConfig {
   /** Горячие клавиши, сценарии, включение и выключение служб. */
   actions?: boolean
@@ -173,6 +186,7 @@ interface TgwsConfig {
 }
 
 interface ZapretConfig {
+  requiredSites?: ('twitch' | 'steam')[]
   enabled: boolean
   autoStart?: boolean
   activeStrategy?: string          // file name of the .bat strategy

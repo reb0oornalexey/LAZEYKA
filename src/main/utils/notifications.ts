@@ -1,4 +1,6 @@
-import { Notification, app } from 'electron'
+import { type BrowserWindow, Notification, app } from 'electron'
+import { createHash } from 'node:crypto'
+import { createNoticeGroups } from './notice-groups'
 import { streamerHidesNotifications } from '../core/streamer'
 import path from 'node:path'
 import { existsSync } from 'node:fs'
@@ -37,6 +39,30 @@ export function notifyKindEnabled(kind: NotifyKind): boolean {
  * срабатывал.
  */
 const alive = new Set<Notification>()
+
+const groupNotice = createNoticeGroups()
+let inbox: BrowserWindow | null = null
+
+export function attachNoticeWindow(owner: BrowserWindow): void {
+  inbox = owner
+  owner.once('closed', () => { if (inbox === owner) inbox = null })
+}
+
+// Store only the public heading. Raw server names, addresses and error text stay out of the bell.
+export function componentNotifier(component: NoticeComponent): typeof showSystemNotification {
+  return (title, body, onClick, kind = 'always') => {
+    if (getAppConfigSync().notifyComponents?.[component] === false) return
+    const hidden = streamerHidesNotifications()
+    const signature = createHash('sha256').update(JSON.stringify([kind, title, body, hidden])).digest('hex')
+    const notice = groupNotice(component, signature, hidden ? 'Событие службы' : title, Date.now())
+    try {
+      if (inbox && !inbox.isDestroyed() && !inbox.webContents.isDestroyed()) {
+        inbox.webContents.send('app:serviceNotice', notice)
+      }
+    } catch { /* The main window was closed during delivery. */ }
+    if (notice.count === 1) showSystemNotification(title, body, onClick, kind)
+  }
+}
 
 export function showSystemNotification(title: string, body: string, onClick?: () => void, kind: NotifyKind = 'always'): void {
   if (!Notification.isSupported()) return

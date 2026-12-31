@@ -1,3 +1,4 @@
+import { strategyDetails, strategyTargets } from '../../../../shared/strategy-check'
 import React from 'react'
 import { Compass, Gamepad2, Loader2, Network, Package, Repeat2, Server, Sparkles, WandSparkles, Wand2 } from 'lucide-react'
 import { Button } from '@renderer/components/ui/button'
@@ -6,7 +7,7 @@ import { Uptime } from '@renderer/components/incy/incy-console'
 import { cn } from '@renderer/lib/utils'
 import type { StrategyTestResult } from '@renderer/utils/ipc'
 import { ZapretDial } from './zapret-dial'
-import { ScoreCells } from './score-cells'
+import { StrategyRating, scoreSummary } from './strategy-score'
 import { useZapretMeta } from './zapret-meta'
 
 const GAME_LABEL = { off: 'выключен', all: 'TCP и UDP', tcp: 'только TCP', udp: 'только UDP' } as const
@@ -26,6 +27,9 @@ interface Props {
   busyReason: string
   picking: boolean
   catalogAutopick?: boolean
+  improvement?: StrategyTestResult
+  pickSummary?: string
+  blockcheckCount?: number
   testRunning: boolean
   checking: boolean
   version: string | null
@@ -54,6 +58,9 @@ export const ZapretConsole: React.FC<Props> = ({
   busyReason,
   picking,
   catalogAutopick,
+  improvement,
+  pickSummary,
+  blockcheckCount = 0,
   testRunning,
   checking,
   version,
@@ -90,7 +97,7 @@ export const ZapretConsole: React.FC<Props> = ({
 
   const level = score && score.totalCount > 0 ? score.okCount / score.totalCount : null
 
-  // Строка под стратегией: что происходит сейчас или что значат деления.
+  // Строка под стратегией: что происходит сейчас или результат по группам.
   const note = labBusy ? (
     <span className="inline-flex items-center gap-1.5 text-primary">
       <Loader2 className="size-3.5 animate-spin" />
@@ -110,11 +117,14 @@ export const ZapretConsole: React.FC<Props> = ({
       'Выберите стратегию в каталоге или нажмите «Подобрать автоматически»: программа сама найдёт рабочую для вашей сети.'
     )
   ) : score ? (
-    `Последняя проверка этой стратегии: открылось ${score.okCount} из ${score.totalCount} сайтов.`
+    scoreSummary(score)
   ) : (
-    'Эту стратегию ещё не проверяли. «Проверить все» в каталоге покажет, сколько сайтов она открывает.'
+    'Эту стратегию ещё не проверяли. «Проверить все» в каталоге покажет, какие проверки она проходит.'
   )
 
+  const missing = improvement ? strategyDetails(improvement).filter(check => !check.ok) : []
+  const point = missing.length === 1 ? strategyTargets.find(([host]) => missing[0].url === 'https://' + host) : undefined
+  const service = point && point[1] !== 'Контроль' ? point[1] : undefined
   const svc = meta.service
   const ap = meta.autopilot
   const gm = meta.gameMode
@@ -154,23 +164,19 @@ export const ZapretConsole: React.FC<Props> = ({
               )}
               {own && <span className="shrink-0 rounded-md bg-primary/12 px-1.5 py-px text-[11px] font-semibold text-primary">своя</span>}
             </span>
-            {strategy && (
-              <span className="flex items-center gap-2">
-                <ScoreCells ok={score?.okCount ?? null} total={score?.totalCount ?? null} dim={!running} className="w-[150px]" size="md" />
-                {score && (
-                  <span
-                    className={cn(
-                      'text-[12.5px] font-bold tabular-nums',
-                      score.okCount === score.totalCount ? 'text-primary' : score.okCount === 0 ? 'text-st-err-text' : 'text-st-warn-text'
-                    )}
-                  >
-                    {score.okCount} из {score.totalCount}
-                  </span>
-                )}
-              </span>
-            )}
+            {strategy && <StrategyRating result={score} label={strategy} />}
           </span>
-          <p className="mt-1.5 max-w-[64ch] text-[12.5px] leading-relaxed text-muted-foreground">{note}</p>
+          {(!improvement || labBusy || busy || status.lastError || (strategy && score)) && (
+            <p className="mt-1.5 max-w-[64ch] text-[12.5px] leading-relaxed text-muted-foreground">{note}</p>
+          )}
+          {improvement && !labBusy && !busy && (
+            <p className="mt-1 max-w-[65ch] text-xs leading-relaxed text-muted-foreground" data-hint="zapret-improve">
+              Лучший результат — {improvement.okCount}/{improvement.totalCount}. Нажмите{' '}
+              <button type="button" className="cursor-pointer font-medium text-primary hover:underline"
+                title={point ? 'Проверка · ' + point[2] + ' (' + point[0] + ')' : undefined}
+                onClick={onAutopick}>«Подобрать автоматически»</button>, чтобы попробовать улучшить {service ? 'доступ к ' + service : 'стратегию'}.
+            </p>
+          )}
         </div>
       }
       actions={
@@ -189,6 +195,20 @@ export const ZapretConsole: React.FC<Props> = ({
               {picking ? <Wand2 className="size-4 animate-pulse" /> : <WandSparkles className="size-4" />}
               {picking ? 'Идёт подбор…' : 'Подобрать автоматически'}
             </Button>
+          )}
+          {pickSummary && !improvement && !picking && <p className="text-center text-[11px] text-muted-foreground">{pickSummary}</p>}
+          {blockcheckCount > 0 && (
+            <button type="button" className="text-xs font-medium text-primary hover:underline"
+              onClick={() => {
+                onSettings()
+                requestAnimationFrame(() => {
+                  const target = document.querySelector<HTMLElement>('[data-setting="zapret-blockcheck"] button[title]')
+                  target?.scrollIntoView({ block: 'center' })
+                  target?.focus({ preventScroll: true })
+                })
+              }}>
+              Blockcheck 2 · В подборе · {blockcheckCount}
+            </button>
           )}
           <Button
             variant="outline"

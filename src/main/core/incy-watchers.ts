@@ -11,11 +11,13 @@
  * Each one is opt-in and re-reads its setting on every tick, so toggling a
  * switch takes effect immediately without a restart.
  */
-import { powerMonitor, BrowserWindow } from 'electron'
+import { app, powerMonitor, BrowserWindow } from 'electron'
+import { suspendWatch, resumeWatch, deferScenarioVpnResume } from './scenario-monitor'
 import { exec, execFile } from 'node:child_process'
 import {
   connectIncyNode,
   disconnectIncy,
+  incyCommandEpoch,
   getIncyStatus,
   loadIncySettings,
   loadIncySubscriptions,
@@ -28,36 +30,82 @@ import { getAppConfigSync } from '../config'
 
 // ---- Sleep / wake ---------------------------------------------------------
 
-/**
- * The node that was active when the machine went to sleep, so it can be
- * brought back on resume. Null when we did not disconnect it ourselves — we
- * must never "restore" a tunnel the user had deliberately switched off.
- */
-let nodeBeforeSuspend: string | null = null
-
 export function installSleepWatcher(): void {
-  powerMonitor.on('suspend', () => {
+  let timer: NodeJS.Timeout | undefined
+  let generation = 0
+  let asleep = false
+  let pending: {
+    status: ReturnType<typeof getIncyStatus>
+    epoch: number
+    disconnected: Promise<boolean>
+  } | undefined
+
+  const suspend = (): void => {
+    if (asleep) return
+    asleep = true
+    generation++
+    clearTimeout(timer)
+    suspendWatch()
     if (!loadIncySettings().disconnectOnSleep) return
     const status = getIncyStatus()
-    if (status.state !== 'running') return
-    nodeBeforeSuspend = status.activeNodeId
+    if (status.state !== 'running' || !status.activeNodeId) return
+    // A fast second suspend can arrive while the first disconnect is still settling.
+    if (pending?.epoch === incyCommandEpoch()) return
     appLog('info', 'Система уходит в сон — отключаем INCY')
-    void disconnectIncy().catch((e) => appLog('warn', `Отключение перед сном не удалось: ${e}`))
-  })
+    const disconnected = disconnectIncy('sleep').then(
+      result => result.state === 'stopped',
+      () => {
+        appLog('warn', 'Отключение INCY перед сном не удалось')
+        return false
+      }
+    )
+    pending = { status, epoch: incyCommandEpoch(), disconnected }
+  }
 
-  powerMonitor.on('resume', () => {
-    const nodeId = nodeBeforeSuspend
-    nodeBeforeSuspend = null
-    if (!nodeId) return
-    if (!loadIncySettings().disconnectOnSleep) return
-    // Give the network stack a moment to come back; connecting into a
-    // half-initialised adapter fails in a way that looks like a bad server.
-    setTimeout(() => {
+  const restore = async (version: number): Promise<void> => {
+    try {
+      const session = pending
+      if (!session || !(await session.disconnected) || version !== generation) return
+      const node = session.status.activeNodeId
+      if (!node) return
+      const allowed = (): boolean => {
+        if (incyCommandEpoch() !== session.epoch || !loadIncySettings().disconnectOnSleep) return false
+        const current = getIncyStatus()
+        return current.state === 'stopped' && current.selectedNodeId === node &&
+          !current.recovering && !current.killSwitchActive
+      }
+      // A game-owned connection needs a fresh process match. A manually started
+      // connection is independent of the game and stays under the user's control.
+      if (deferScenarioVpnResume(session.status, allowed) || !allowed()) return
       appLog('info', 'Система проснулась — восстанавливаем INCY')
-      void connectIncyNode(nodeId).catch((e) =>
-        appLog('warn', `Восстановление после сна не удалось: ${e}`)
-      )
-    }, 3000)
+      await connectIncyNode(node)
+    } catch {
+      appLog('warn', 'Восстановление INCY после сна не удалось')
+    } finally {
+      if (generation === version) {
+        pending = undefined
+        resumeWatch()
+      }
+    }
+  }
+
+  const resume = (): void => {
+    if (!asleep) return
+    asleep = false
+    const version = generation
+    // Give adapters time to return before connecting. Without a pending VPN
+    // restoration the process monitor can resume immediately.
+    if (pending) timer = setTimeout(() => void restore(version), 3000)
+    else resumeWatch()
+  }
+  powerMonitor.on('suspend', suspend)
+  powerMonitor.on('resume', resume)
+  app.once('before-quit', () => {
+    generation++
+    clearTimeout(timer)
+    pending = undefined
+    powerMonitor.removeListener('suspend', suspend)
+    powerMonitor.removeListener('resume', resume)
   })
 }
 

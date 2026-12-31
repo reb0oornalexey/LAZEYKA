@@ -79,34 +79,7 @@ async function initRuntimeBundles(): Promise<void> {
       }
     }
 
-    // 3. INCY cores in %APPDATA%/lazeyka/runtime/incy
-    //
-    // Two cores live here now: sing-box.exe (Hysteria2 + the TUN adapter) and
-    // xray.exe (VLESS/VMess/Trojan/SS, plus fragmentation and noise packets).
-    // wintun.dll is what lets sing-box create the TUN device on Windows.
-    //
-    // The old code copied the whole folder only when sing-box.exe was missing,
-    // so an install that already had sing-box from a previous version would
-    // never receive xray.exe. Each file is now topped up independently.
-    //
-    // The geo databases (geoip.dat / geosite.dat, ~30 MB together) are
-    // deliberately NOT copied: `xrayAssetsDir()` reads them straight from
-    // resources/, and duplicating them into runtime would just double the
-    // disk footprint.
-    const incyDest = incyRuntimeDir()
-    const incySrc = path.join(resourcesDir(), 'incy')
-    // На macOS ядра запускаются прямо из .app, копия в runtime не нужна.
-    if (process.platform === 'win32' && existsSync(incySrc)) {
-      for (const file of ['sing-box.exe', 'xray.exe', 'wintun.dll']) {
-        const from = path.join(incySrc, file)
-        const to = path.join(incyDest, file)
-        if (existsSync(from) && !existsSync(to)) {
-          try {
-            copyFileSync(from, to)
-          } catch { /* ignore — the resources/ copy is used as fallback */ }
-        }
-      }
-    }
+    // INCY runs bundled binaries until a verified update is installed.
   } catch (e) {
     console.warn('[init] initRuntimeBundles warning:', e)
   }

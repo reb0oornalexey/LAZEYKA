@@ -118,7 +118,7 @@ export async function checkTgwsUpdate(force = false): Promise<TgwsUpdateInfo> {
   try {
     release = await fetchLatestGithubRelease(REPO)
   } catch (e) {
-    throw new Error(`Не удалось проверить обновления TgWsProxy: ${e instanceof Error ? e.message : String(e)}`)
+    throw new Error(`Не удалось проверить обновления TgWsProxy: ${e instanceof Error ? e.message : String(e)}`, { cause: e })
   }
 
   const latestRaw = release.tag_name ?? release.name ?? ''
@@ -410,7 +410,7 @@ async function installRelease(tag: string, onProgress?: (msg: string) => void) {
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
     buf = Buffer.from(await res.arrayBuffer())
   } catch (e) {
-    throw new Error(`Не удалось скачать TgWsProxy: ${e instanceof Error ? e.message : String(e)}`)
+    throw new Error(`Не удалось скачать TgWsProxy: ${e instanceof Error ? e.message : String(e)}`, { cause: e })
   }
 
   const root = tgwsRuntimeDir()
@@ -449,7 +449,7 @@ async function installRelease(tag: string, onProgress?: (msg: string) => void) {
     if (smoke) throw new Error(`новая версия не запускается во встроенном Python: ${smoke}`)
   } catch (e) {
     try { rmSync(staging, { recursive: true, force: true }) } catch { /* noop */ }
-    throw new Error(`Обновление TgWsProxy отклонено: ${e instanceof Error ? e.message : String(e)}`)
+    throw new Error(`Обновление TgWsProxy отклонено: ${e instanceof Error ? e.message : String(e)}`, { cause: e })
   }
 
   // Остановить прокси, подменить пакет, при сбое — вернуть прежний.
@@ -467,7 +467,7 @@ async function installRelease(tag: string, onProgress?: (msg: string) => void) {
     try {
       if (!existsSync(target) && existsSync(backup)) renameSync(backup, target)
     } catch { /* noop */ }
-    throw new Error(`Не удалось заменить файлы TgWsProxy: ${e instanceof Error ? e.message : String(e)}`)
+    throw new Error(`Не удалось заменить файлы TgWsProxy: ${e instanceof Error ? e.message : String(e)}`, { cause: e })
   }
   // Подчистить незавершённые попытки прошлых запусков.
   for (const name of readdirSync(root)) {

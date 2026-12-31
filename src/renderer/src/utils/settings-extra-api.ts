@@ -1,5 +1,8 @@
 /** Е6: IPC новых строк «Настроек» (см. src/main/core/settings-extra.ts). */
 
+import { readProfileUi, restoreWithUi } from './profile-ui'
+import type { ProfileUi } from '../../../shared/profile-ui'
+
 interface IpcResult<T> {
   ok: boolean
   value?: T
@@ -30,11 +33,34 @@ export interface ProfileBackup {
   bytes: number
 }
 
-export const resetWindowBounds = (): Promise<{ width: number; height: number }> => invoke('settingsx:resetWindow')
+export const resetWindowBounds = (): Promise<{ width: number; height: number }> =>
+  invoke('settingsx:resetWindow')
 export const getCacheInfo = (): Promise<CacheItem[]> => invoke('settingsx:cacheInfo')
 export const clearAppCache = (): Promise<{ freedBytes: number }> => invoke('settingsx:clearCache')
 export const listProfileBackups = (): Promise<ProfileBackup[]> => invoke('settingsx:backups')
-export const restoreProfileBackup = (id: string): Promise<{ success: boolean; message: string }> => invoke('settingsx:restoreBackup', id)
+export type OptionalModule = 'lan' | 'streamer' | 'zapret2'
+export interface BackupPreview {
+  optional?: {key:OptionalModule;name:string;before:string;after:string;blocked:boolean}[]
+  watches?: number
+  hotkeys?: number
+  ui?: ProfileUi
+  token: string
+  fields: number
+  lists: number
+  changes: { name: string; before: string; after: string }[]
+}
+export const previewProfileBackup = (id: string): Promise<BackupPreview> =>
+  invoke('settingsx:previewBackup', id, readProfileUi())
+export const createProfileBackup = (): Promise<ProfileBackup[]> =>
+  invoke('settingsx:createBackup', readProfileUi())
+export const restoreProfileBackup = (
+  id: string,
+  preview: BackupPreview,
+  selected: OptionalModule[] = []
+): Promise<{ success: boolean; message: string }> =>
+  restoreWithUi(preview.ui, (current) =>
+    invoke('settingsx:restoreBackup', id, preview.token, current, selected)
+  )
 export const getUpdateRoute = (): Promise<{ viaIncy: boolean }> => invoke('settingsx:updateRoute')
 
 /** «1,7 МБ», «640 КБ», «0 Б». */
