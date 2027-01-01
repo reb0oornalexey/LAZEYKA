@@ -12,7 +12,7 @@
 <p align="center">
   <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/license-GPL--3.0-blue.svg"></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11%20%7C%20macOS%2014%2B%20%7C%20Ubuntu%2024.04-informational">
-  <img alt="Electron" src="https://img.shields.io/badge/electron-37-9feaf9">
+  <img alt="Electron" src="https://img.shields.io/badge/electron-45-9feaf9">
   <img alt="React" src="https://img.shields.io/badge/react-19-61dafb">
 </p>
 
@@ -27,7 +27,7 @@
 | **Windows** 10 / 11 (x64) | [`LAZEYKA_x64.exe`](https://github.com/reb0oornalexey/LAZEYKA/releases/latest/download/LAZEYKA_x64.exe) — установщик, или [`LAZEYKA_x64-portable.7z`](https://github.com/reb0oornalexey/LAZEYKA/releases/latest/download/LAZEYKA_x64-portable.7z) — портативная версия |
 | **macOS** 14+, Apple Silicon (серия M) | [`LAZEYKA_arm64.dmg`](https://github.com/reb0oornalexey/LAZEYKA/releases/latest/download/LAZEYKA_arm64.dmg) |
 | **macOS** 14+, Intel | [`LAZEYKA_x64.dmg`](https://github.com/reb0oornalexey/LAZEYKA/releases/latest/download/LAZEYKA_x64.dmg) |
-| **Linux — Ubuntu 24.04 (x64)** | [`LAZEYKA_amd64.deb`](https://github.com/reb0oornalexey/LAZEYKA/releases/download/v2.0.0/LAZEYKA_amd64.deb) — пакет для Ubuntu |
+| **Linux — Ubuntu 24.04 (x64)** | [`LAZEYKA_amd64.deb`](https://github.com/reb0oornalexey/LAZEYKA/releases/latest/download/LAZEYKA_amd64.deb) — пакет для Ubuntu |
 
 Все версии — на странице [последнего релиза](https://github.com/reb0oornalexey/LAZEYKA/releases/latest).
 На Mac откройте меню Apple → «Об этом Mac», чтобы узнать тип процессора.
@@ -541,7 +541,7 @@ pnpm build:win    # из консоли с правами администрат
 
 ### Стек
 
-- Electron 37 и TypeScript, сборка через `electron-vite`
+- Electron 45 и TypeScript, сборка через `electron-vite`
 - React 19, Vite, Tailwind CSS 4, shadcn/ui, Radix, Lucide
 - Zustand для состояния, типизированный IPC между main и renderer
 - electron-builder: NSIS на Windows (установщик для всех пользователей с
