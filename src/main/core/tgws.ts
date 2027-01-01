@@ -1,5 +1,5 @@
 import { trackActivity } from './activity'
-import { isRoutineTelegramInfo, telegramLogKey, telegramLogLevel } from './hub-pure'
+import { telegramJournal } from './telegram-journal'
 import { ChildProcess, spawn, exec, execFile } from 'child_process'
 import { emitServiceStatusChanged } from '../utils/status-bus'
 import { createConnection, createServer } from 'net'
@@ -428,45 +428,11 @@ async function ensureCloudflareInZapret(userDomains: string[]): Promise<void> {
  */
 let generation = 0
 
-/**
- * Фильтр вывода Flowseal. На уровне INFO он пишет строку на КАЖДОЕ соединение
- * Telegram («pool hit», «WS session closed», «trying CF proxy»…) и раз в
- * минуту — статистику. Telegram держит десятки соединений, поэтому лог
- * забивался только TgWsProxy, а в отчёт не попадало ничего другого.
- *
- *  - строки отдельных соединений ([127.0.0.1:порт]) уровня INFO не выводим;
- *  - штатные счётчики и успешное обновление списка прокси пропускаем;
- *  - предупреждения и ошибки — с точностью до порта клиента не чаще раза в
- *    минуту, с числом пропущенных повторов;
- *  - служебные строки запуска и прочее INFO — как есть (с тем же ограничением
- *    на повторы).
- */
-const TGWS_DEDUPE_MS = 60_000
-const tgwsRecent = new Map<string, { at: number; skipped: number }>()
+let currentJournal: ReturnType<typeof telegramJournal> | undefined
 
-function emitTgwsLine(raw: string): void {
-  // Flowseal ставит своё время («22:22:16  INFO   ») — у нас оно уже есть.
-  const line = raw.trimEnd().replace(/^\d{2}:\d{2}:\d{2}\s+/, '')
-  if (!line.trim()) return
-  const level = telegramLogLevel(line)
-  if (level === 'info') {
-    if (/\[127\.0\.0\.1:\d+\]/.test(line)) return
-    if (isRoutineTelegramInfo(line)) return
-  }
-  const key = telegramLogKey(maskSecrets(line))
-  const now = Date.now()
-  const prev = tgwsRecent.get(key)
-  if (prev && now - prev.at < TGWS_DEDUPE_MS) {
-    prev.skipped++
-    return
-  }
-  if (tgwsRecent.size > 500) tgwsRecent.clear()
-  tgwsRecent.set(key, { at: now, skipped: 0 })
-  log(level, prev && prev.skipped > 0 ? `${line} (ещё ${prev.skipped} таких за минуту)` : line)
-}
-
-function pipeLines(stream: NodeJS.ReadableStream | null | undefined): void {
+function pipeLines(stream: NodeJS.ReadableStream | null | undefined, emitTgwsLine: (line: string) => void): void {
   if (!stream) return
+  stream.setEncoding('utf8')
   let tail = ''
   stream.on('data', (buf: Buffer) => {
     const text = tail + buf.toString()
@@ -514,7 +480,7 @@ async function startTgwsImpl(autoScenario: boolean): Promise<void> {
   setStatus({ state: 'starting', startedAt: Date.now(), lastError: undefined })
   log('info', '═══ TG WS PROXY STARTUP ═══')
 
-  tgwsRecent.clear()
+  currentJournal?.flush()
   const myGen = ++generation
   let proc: ChildProcess | null = null
   try {
@@ -613,7 +579,6 @@ async function startTgwsImpl(autoScenario: boolean): Promise<void> {
       log('warn', 'режим: tray-бинарник Flowseal (консольный Python не найден) — возможна иконка в трее')
     }
 
-    log('info', `spawning: ${bin} ${spawnArgs.join(' ')}`)
     proc = spawn(bin, spawnArgs, {
       windowsHide: true,
       cwd,
@@ -623,8 +588,11 @@ async function startTgwsImpl(autoScenario: boolean): Promise<void> {
     registerChild(proc.pid, bin)
     const thisProc = proc
 
-    pipeLines(thisProc.stdout)
-    pipeLines(thisProc.stderr)
+    const journal = telegramJournal(log)
+    currentJournal = journal
+    const emit = (line: string) => journal.add(maskSecrets(line))
+    pipeLines(thisProc.stdout, emit)
+    pipeLines(thisProc.stderr, emit)
     thisProc.on('error', (err) => {
       unregisterChild(thisProc.pid)
       if (myGen !== generation) return
@@ -632,9 +600,13 @@ async function startTgwsImpl(autoScenario: boolean): Promise<void> {
       setStatus({ state: 'error', lastError: err.message, pid: undefined })
       child = null
     })
+    thisProc.on('close', () => {
+      journal.flush()
+      if (currentJournal === journal) currentJournal = undefined
+    })
     thisProc.on('exit', (code, signal) => {
       unregisterChild(thisProc.pid)
-      log('info', `${stopRequested ? 'остановлен по запросу' : 'exited'} code=${code} signal=${signal ?? 'none'}`)
+      log(stopRequested || code === 0 || signal === 'SIGTERM' ? 'info' : 'error', `${stopRequested ? 'остановлен по запросу' : 'exited'} code=${code} signal=${signal ?? 'none'}`)
       // Процесс уже заменён или остановлен намеренно — состояние не трогаем.
       if (myGen !== generation) return
       const wasGraceful = stopRequested || code === 0 || signal === 'SIGTERM'
@@ -689,6 +661,7 @@ async function stopTgwsImpl(): Promise<void> {
   // изменит статус и не обнулит ссылку на следующий процесс.
   generation++
   setStatus({ state: 'stopping', lastError: undefined })
+  currentJournal?.flush()
   log('info', 'stopping TG WS Proxy…')
   const proc = child
   const pid = proc.pid

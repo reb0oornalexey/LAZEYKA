@@ -1165,6 +1165,7 @@ function checkYouTubeThroughProxy(): Promise<{ label: string; ok: boolean; detai
 }
 
 export function registerLanIpc(): void {
+  ipcMain.handle('lan:activity', h(() => lanDiagnostics.snapshot()))
   ipcMain.handle('lan:checkYouTubeProxy', h(() => checkYouTubeThroughProxy()))
   ipcMain.handle('lan:getState', h(() => buildState()))
   ipcMain.handle('lan:setEnabled', h((on) => setEnabled(Boolean(on))))

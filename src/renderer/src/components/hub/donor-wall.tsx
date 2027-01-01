@@ -235,7 +235,7 @@ export function DonorWall({refresh,preview,update}:{refresh:()=>void;preview?:Wa
                   /></PublicNick>
                   <div className="flex flex-wrap items-center justify-center gap-3 text-xs text-muted-foreground">
                     {row.count !== undefined && <span>Сборов · {row.count}</span>}
-                    {row.total !== undefined && <span>{money(row.total, '₽')}</span>}
+                    {row.total !== undefined && <span className="text-base font-bold tabular-nums text-foreground">{money(row.total, '₽')}</span>}
                     {row.total === undefined && row.count === undefined && (
                       <span>{row.team?'Команда проекта':'Поддержка проекта'}</span>
                     )}
@@ -296,7 +296,7 @@ export function DonorWall({refresh,preview,update}:{refresh:()=>void;preview?:Wa
               Номер установки, личная карточка и ответы автора останутся у вас.
             </p>}
             {(mine.canDecorate || mine.decorated) && <WallDecoration
-              sent={published} nick={team?alias:mine.choices[selected].nick} decorated={!!mine.decorated}
+              sent={published} team={team} nick={team?alias.trim():mine.choices[selected].nick} decorated={!!mine.decorated}
               busy={busy} change={look=>request(async()=>{
                 const response=await donorWall.patches(look)
                 if(response!==true)update(response)

@@ -56,15 +56,15 @@ export const ProxyPath: React.FC<{ port: number; on: boolean }> = ({ port, on })
 export const PingMeter: React.FC<{ node: string | null; ping: number | null; on: boolean }> = ({ node, ping, on }) => {
   const bars = ping === null ? 0 : ping < 60 ? 5 : ping < 100 ? 4 : ping < 160 ? 3 : ping < 250 ? 2 : 1
   return (
-    <div className={cn(box, 'flex items-center gap-3')}>
+    <div className={cn(box, 'flex flex-wrap items-center gap-2 @[320px]:gap-3')}>
       <div className="min-w-0 flex-1">
         <div className="text-[11px] text-muted-foreground">{on ? 'Узел' : 'Выбранный узел'}</div>
-        <div data-sensitive="node" className="truncate text-[13px] font-semibold text-foreground" title={node ?? undefined}>
+        <div data-sensitive="node" className="wrap-anywhere text-[13px] font-semibold text-foreground" title={node ?? undefined}>
           {node ?? 'не выбран'}
         </div>
       </div>
       <div className="flex shrink-0 items-end gap-2" title={ping !== null ? `Пинг до узла: ${ping} мс` : 'Пинг неизвестен'}>
-        <div className="flex h-5 items-end gap-[3px]">
+        <div className="hidden h-5 items-end gap-[3px] @[285px]:flex">
           {[1, 2, 3, 4, 5].map((b) => (
             <span
               key={b}

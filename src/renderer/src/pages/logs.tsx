@@ -1,5 +1,14 @@
-import { groupEvents, describeEvent } from '../../../shared/log-events'
-import { maskSessionReport } from '@renderer/utils/hub-api'
+import {
+  groupEvents,
+  describeEvent,
+  groupOf,
+  logNames as SOURCE_NAME,
+  levelNames,
+  type LogGroup,
+  type LogEvent
+} from '../../../shared/log-events'
+import { LogItem, LanActivity } from '@renderer/components/logs/log-item'
+import { maskSessionReport, readLogHistory } from '@renderer/utils/hub-api'
 import React, { useMemo, useState } from 'react'
 import { Virtuoso } from 'react-virtuoso'
 import {
@@ -16,9 +25,10 @@ import {
   Stethoscope,
   Server,
   ArrowDownToLine,
-  ChevronDown,
-  CircleAlert,
-  CircleX,
+  History,
+  Radio,
+  RefreshCw,
+  MessagesSquare,
   Pause,
   Play,
   ClipboardCopy,
@@ -61,22 +71,8 @@ function redact(text: string): string {
     .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '********-uuid')
 }
 
-type LogGroup = CoreSource | 'lan' | 'dns' | 'diagnostics' | 'scenarios' | 'downloads'
-function groupOf(log: ControllerLog): LogGroup {
-  if (log.source !== 'app') return log.source
-  const msg = log.payload
-  if (/^\[Локальная сеть\]/i.test(msg)) return 'lan'
-  if (/^\[?(?:авто)?сценари/i.test(msg)) return 'scenarios'
-  if (/^\[?(?:dns|doh)\b/i.test(msg)) return 'dns'
-  if (/^\[?(?:диагностика|мастер восстановления|rescue|diagnostics)/i.test(msg))
-    return 'diagnostics'
-  if (/^\[?(?:mirror|update|обновлени)/i.test(msg)) return 'downloads'
-  if (/^\[?(?:zapret|blockcheck)/i.test(msg)) return 'zapret'
-  if (/^\[?(?:incy|ядро (?:xray|sing-box))/i.test(msg)) return 'incy'
-  return 'app'
-}
-
 const sourceColor: Record<LogGroup, string> = {
+  hub: 'text-st-info-text',
   lan: 'text-primary',
   dns: 'text-st-info-text',
   diagnostics: 'text-st-ok-text',
@@ -99,19 +95,42 @@ const SOURCES: { id: LogGroup; label: string; icon: React.ReactNode }[] = [
   { id: 'diagnostics', label: 'Диагностика', icon: <Stethoscope /> },
   { id: 'scenarios', label: 'Сценарии', icon: <Workflow /> },
   { id: 'downloads', label: 'Загрузки', icon: <ArrowDownToLine /> },
+  { id: 'hub', label: 'Hub', icon: <MessagesSquare /> },
   { id: 'app', label: 'Система', icon: <Cpu /> }
 ]
-const SOURCE_NAME = Object.fromEntries(SOURCES.map((s) => [s.id, s.label])) as Record<
-  LogGroup,
-  string
->
 
-type Level = 'all' | 'problems' | 'error'
+type Level = 'all' | 'problems' | 'error' | 'warn'
 const LEVELS: { id: Level; label: string }[] = [
   { id: 'all', label: 'Все' },
   { id: 'problems', label: 'Проблемы' },
-  { id: 'error', label: 'Ошибки' }
+  { id: 'error', label: 'Ошибки' },
+  { id: 'warn', label: 'Предупреждения' }
 ]
+
+function stamp(time: number, dated: boolean) {
+  const d = new Date(time)
+  const day = [
+    d.getFullYear(),
+    String(d.getMonth() + 1).padStart(2, '0'),
+    String(d.getDate()).padStart(2, '0')
+  ].join('-')
+  return (dated ? day + ' ' : '') + formatLogTime(time)
+}
+
+function serialize(log: ControllerLog, count = 1): string {
+  const prefix = stamp(log.time, true) + ' [' + log.type + '] [' + log.source + '] '
+  return prefix + (count > 1 ? '×' + count + ' ' : '') + log.payload.replace(/\s*\r?\n\s*/g, ' ')
+}
+
+async function copyLogs(rows: readonly (ControllerLog | LogEvent)[]) {
+  try {
+    const text = rows.map((r) => serialize(r, 'count' in r ? r.count : 1)).join('\n')
+    await navigator.clipboard.writeText(await maskSessionReport(redact(text), true))
+    toast.success(rows.length === 1 ? 'Запись скопирована' : 'Выбранные записи скопированы')
+  } catch {
+    toast.error('Не удалось скопировать журнал')
+  }
+}
 
 async function generateDiagnosticReport(): Promise<string> {
   const lines: string[] = []
@@ -128,17 +147,11 @@ async function generateDiagnosticReport(): Promise<string> {
   lines.push('## Последние проблемы текущего запуска')
   if (!problems.length)
     lines.push('С начала сеанса или очистки журнала ошибок и предупреждений не зарегистрировано.')
-  for (const r of problems)
-    lines.push(
-      '- ' +
-        formatLogTime(r.time) +
-        ' · ' +
-        SOURCE_NAME[groupOf(r)] +
-        ' · ' +
-        describeEvent(r) +
-        ' × ' +
-        r.count
-    )
+  for (const r of problems) {
+    const title = describeEvent(r)
+    const details = title === r.payload ? r.payload : title + ' · ' + r.payload
+    lines.push(serialize({ ...r, payload: SOURCE_NAME[groupOf(r)] + ' · ' + details }, r.count))
+  }
   lines.push('')
 
   try {
@@ -195,11 +208,7 @@ async function generateDiagnosticReport(): Promise<string> {
   lines.push('## События текущего запуска · ' + records.length + ' после объединения повторов')
   lines.push('```')
   for (const log of records) {
-    const ts = formatLogTime(log.time)
-    lines.push(
-      `${ts} [${log.type}] [${log.source}] ${log.payload.slice(0, 2000)}` +
-        (log.count > 1 ? ' × ' + log.count : '')
-    )
+    lines.push(serialize(log, log.count))
   }
   lines.push('```')
 
@@ -212,43 +221,77 @@ const Logs: React.FC = () => {
   const [sourceFilter, setSourceFilter] = useState<LogGroup | 'all'>('all')
   const [level, setLevel] = useState<Level>('all')
   const [trace, setTrace] = useState(true)
-  const logs = useVisibleLogs(trace)
+  const [history, setHistory] = useState<ControllerLog[] | null>(null)
+  const [loading, setLoading] = useState(false)
+  const session = useVisibleLogs(trace && !history)
+  const logs = history ?? session
   const [mode, setMode] = useState<'events' | 'raw'>('events')
   const [generatingReport, setGeneratingReport] = useState(false)
-  const events = useMemo(() => groupEvents(logs), [logs])
-
-  const filteredLogs = useMemo(() => {
-    const fl = filter.toLowerCase()
-    const rows = mode === 'events' ? events : logs.map((l) => ({ ...l, first: l.time, count: 1 }))
-    return rows
-      .filter((log) => {
-        if (sourceFilter !== 'all' && groupOf(log) !== sourceFilter) return false
-        if (level === 'error' && log.type !== 'error') return false
-        if (level === 'problems' && log.type !== 'error' && log.type !== 'warn') return false
-        if (!fl) return true
-        return [log.payload, log.type, SOURCE_NAME[groupOf(log)], describeEvent(log)]
+  const showHistory = async () => {
+    setLoading(true)
+    try {
+      setHistory(await readLogHistory())
+    } catch {
+      toast.error('Не удалось прочитать файлы журнала')
+    } finally {
+      setLoading(false)
+    }
+  }
+  const reset = () => {
+    setFilter('')
+    setSourceFilter('all')
+    setLevel('all')
+  }
+  const rows = useMemo(
+    () =>
+      mode === 'events'
+        ? groupEvents(logs)
+        : logs.map((l, index) => ({ ...l, first: l.time, count: 1, index })),
+    [logs, mode]
+  )
+  const { counts, totals, filteredLogs } = useMemo(() => {
+    const terms = filter.trim().toLowerCase().split(/\s+/).filter(Boolean)
+    const counts = Object.fromEntries(
+      ['all', ...SOURCES.map((s) => s.id)].map((k) => [k, { n: 0, err: 0, warn: 0 }])
+    )
+    const totals = { all: 0, problems: 0, error: 0, warn: 0 }
+    const filteredLogs: LogEvent[] = []
+    for (const log of rows) {
+      const group = groupOf(log)
+      if (terms.length) {
+        const haystack = [
+          log.payload,
+          log.type,
+          levelNames[log.type],
+          log.source,
+          SOURCE_NAME[group],
+          describeEvent(log),
+          stamp(log.time, true),
+          group === 'incy' ? 'VPN ВПН' : ''
+        ]
           .join(' ')
           .toLowerCase()
-          .includes(fl)
-      })
-      .reverse()
-  }, [logs, events, mode, filter, sourceFilter, level])
-
-  // Счётчики по каналам: всего и ошибок (по всему журналу, без учёта поиска).
-  const counts = useMemo(() => {
-    const c = {} as Record<LogGroup, { n: number; err: number; warn: number }>
-    for (const s of SOURCES) c[s.id] = { n: 0, err: 0, warn: 0 }
-    for (const l of logs) {
-      const x = c[groupOf(l)]
-      if (!x) continue
-      x.n++
-      if (l.type === 'error') x.err++
-      else if (l.type === 'warn') x.warn++
+        if (!terms.every((t) => haystack.includes(t))) continue
+      }
+      const problem = log.type === 'error' || log.type === 'warn'
+      const inSource = sourceFilter === 'all' || group === sourceFilter
+      if (inSource) {
+        totals.all++
+        if (problem) {
+          totals.problems++
+          totals[log.type]++
+        }
+      }
+      if (level !== 'all' && !(level === 'problems' ? problem : level === log.type)) continue
+      for (const bucket of [counts.all, counts[group]]) {
+        bucket.n++
+        if (log.type === 'error') bucket.err++
+        if (log.type === 'warn') bucket.warn++
+      }
+      if (inSource) filteredLogs.push(log)
     }
-    return c
-  }, [logs])
-  const errors = SOURCES.reduce((n, s) => n + counts[s.id].err, 0)
-  const warnings = SOURCES.reduce((n, s) => n + counts[s.id].warn, 0)
+    return { counts, totals, filteredLogs: filteredLogs.reverse() }
+  }, [rows, filter, sourceFilter, level])
   const toggleTrace = (): void => setTrace((prev) => !prev)
 
   const handleGenerateReport = async (): Promise<void> => {
@@ -294,71 +337,94 @@ const Logs: React.FC = () => {
       title="Логи"
       contentClassName="flex flex-col"
       header={
-        <Button
-          variant="outline"
-          size="sm"
-          className="mr-1 h-8 rounded-lg text-xs"
-          title="Очистить журнал этого запуска"
-          onClick={() => {
-            clearLogs()
-          }}
-        >
-          <Trash2 className="size-3.5" /> Очистить
-        </Button>
+        <div className="flex items-center gap-2">
+          {history && (
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={loading}
+              onClick={showHistory}
+              aria-label="Обновить историю"
+            >
+              <RefreshCw className={cn(loading && 'animate-spin')} />
+            </Button>
+          )}
+          <Button
+            data-tour="logs-history"
+            size="sm"
+            variant="outline"
+            disabled={loading}
+            onClick={() => (history ? setHistory(null) : void showHistory())}
+            title={
+              history
+                ? 'Вернуться к текущему запуску'
+                : 'Прочитать до 2 000 строк из трёх последних файлов на этом устройстве'
+            }
+          >
+            {loading ? <Loader2 className="animate-spin" /> : history ? <Radio /> : <History />}
+            {history ? 'К текущим' : 'История'}
+          </Button>
+          {!history && (
+            <Button
+              variant="outline"
+              size="sm"
+              title="Очистить только журнал текущего запуска. Файлы останутся на диске."
+              onClick={clearLogs}
+            >
+              <Trash2 /> Очистить
+            </Button>
+          )}
+        </div>
       }
     >
       <div className="mx-auto flex h-full w-full max-w-[1080px] flex-col lz-page-gap lz-page-x pb-5">
         <LzPanel data-tour="logs-hero" className="shrink-0 p-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h2 className="text-lg font-bold tracking-tight">Журнал событий</h2>
-              <div className="mt-1 flex flex-wrap items-center gap-3 text-xs font-medium tabular-nums text-muted-foreground">
-                <span title="Последние 500 записей текущего запуска">Записей {logs.length}</span>
-                <span
-                  className={cn('inline-flex items-center gap-1', errors > 0 && 'text-st-err-text')}
+              <h2 className="text-lg font-bold tracking-tight">
+                {history ? 'История на этом устройстве' : 'Журнал событий'}
+              </h2>
+              <p className="mt-1 text-xs text-muted-foreground">
+                {history
+                  ? 'До 2 000 строк из трёх последних файлов · адреса скрыты'
+                  : 'Текущий запуск · последние 500 записей'}
+              </p>
+            </div>
+            {!history && (
+              <div className="flex gap-2">
+                <Button
+                  size="sm"
+                  disabled={generatingReport}
+                  onClick={() => void handleGenerateReport()}
                 >
-                  <CircleX className="size-3.5" />
-                  Ошибок {errors}
-                </span>
-                <span
-                  className={cn(
-                    'inline-flex items-center gap-1',
-                    warnings > 0 && 'text-st-warn-text'
-                  )}
+                  {generatingReport ? <Loader2 className="animate-spin" /> : <ClipboardCopy />}{' '}
+                  Скопировать отчёт
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={generatingReport}
+                  onClick={() => void handleSaveReport()}
                 >
-                  <CircleAlert className="size-3.5" />
-                  Предупреждений {warnings}
-                </span>
+                  <Download /> Сохранить в файл
+                </Button>
               </div>
-            </div>
-            <div className="flex gap-2">
-              <Button
-                size="sm"
-                disabled={generatingReport}
-                onClick={() => void handleGenerateReport()}
-              >
-                {generatingReport ? <Loader2 className="animate-spin" /> : <ClipboardCopy />}{' '}
-                Скопировать отчёт
-              </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={generatingReport}
-                onClick={() => void handleSaveReport()}
-              >
-                <Download /> Сохранить в файл
-              </Button>
-            </div>
+            )}
           </div>
-          <div className="mt-3 flex flex-wrap gap-1 border-t border-foreground/10 pt-3">
+          <div
+            aria-label="Источники"
+            className="mt-3 flex flex-wrap gap-1 border-t border-foreground/10 pt-3"
+          >
             {[{ id: 'all', label: 'Все', icon: <ScrollText /> } as const, ...SOURCES].map((s) => {
               const active = sourceFilter === s.id
-              const count = s.id === 'all' ? logs.length : counts[s.id].n
+              const count = counts[s.id]
               return (
                 <button
                   key={s.id}
                   type="button"
                   aria-pressed={active}
+                  data-log-source={s.id}
+                  title={s.label + ' · Ошибок ' + count.err + ' · Предупреждений ' + count.warn}
                   className={cn(
                     'flex items-center justify-center gap-1.5 rounded-xl border px-2 py-1.5 text-xs font-semibold transition-colors [&_svg]:size-3.5',
                     active
@@ -369,8 +435,21 @@ const Logs: React.FC = () => {
                 >
                   {s.icon}
                   {s.label}
-                  <span className="rounded-md bg-foreground/5 px-1.5 py-0.5 text-[11px] tabular-nums">
-                    {count}
+                  <span
+                    className={cn(
+                      'rounded-md px-1.5 py-0.5 text-[11px] tabular-nums',
+                      'bg-foreground/5 inline-flex items-center gap-1'
+                    )}
+                  >
+                    {!!(count.err || count.warn) && (
+                      <span
+                        className={cn(
+                          'size-1.5 rounded-full',
+                          count.err ? 'bg-st-err' : 'bg-st-warn'
+                        )}
+                      />
+                    )}
+                    {count.n}
                   </span>
                 </button>
               )
@@ -384,19 +463,47 @@ const Logs: React.FC = () => {
             <Input
               className="h-9 rounded-xl pl-8 text-xs"
               value={filter}
-              placeholder="Поиск по тексту или уровню"
+              placeholder="Текст, код или время…"
               onChange={(e) => setFilter(e.target.value)}
               aria-label="Поиск по журналу"
             />
           </div>
-          <Segmented
-            items={LEVELS}
-            value={level}
-            onChange={setLevel}
+          <div
+            role="group"
             aria-label="Уровень"
-            size="sm"
-            className="w-[300px]"
-          />
+            className="lz-control-surface flex flex-wrap gap-0.5 rounded-xl border p-1"
+          >
+            {LEVELS.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                aria-pressed={level === item.id}
+                data-log-level={item.id}
+                title={item.id === 'problems' ? 'Ошибки и предупреждения' : item.label}
+                className={cn(
+                  'flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-semibold transition-colors',
+                  level === item.id
+                    ? 'bg-primary text-primary-foreground'
+                    : 'hover:bg-foreground/5 text-muted-foreground'
+                )}
+                onClick={() => setLevel(item.id)}
+              >
+                {item.label}
+                <span
+                  className={cn(
+                    'tabular-nums',
+                    level !== item.id &&
+                      totals[item.id] > 0 &&
+                      (item.id === 'error'
+                        ? 'text-st-err-text'
+                        : item.id === 'warn' && 'text-st-warn-text')
+                  )}
+                >
+                  {totals[item.id]}
+                </span>
+              </button>
+            ))}
+          </div>
           <Segmented
             items={[
               { id: 'events', label: 'События' },
@@ -408,35 +515,74 @@ const Logs: React.FC = () => {
             size="sm"
             className="w-[210px]"
           />
-          <Button
-            size="sm"
-            variant={trace ? 'default' : 'outline'}
-            className="h-9 rounded-xl text-xs"
-            title={
-              trace
-                ? 'Приостановить обновление экрана. Запись в файл продолжится и в трее.'
-                : 'Показать новые записи'
-            }
-            aria-pressed={trace}
-            onClick={toggleTrace}
-          >
-            {trace ? (
-              <>
-                <Pause /> Пауза
-              </>
-            ) : (
-              <>
-                <Play /> Продолжить
-              </>
-            )}
-          </Button>
         </div>
 
-        <LzPanel data-sensitive="ip" className="min-h-[260px] flex-1 p-1.5 text-xs">
+        {!history && sourceFilter === 'lan' && <LanActivity />}
+        <LzPanel data-sensitive="ip" className="flex min-h-[180px] flex-1 flex-col p-2 text-xs">
+          <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border/60 px-2 pb-2 text-[11px] text-muted-foreground">
+            <span
+              className={cn(
+                'size-1.5 rounded-full',
+                history ? 'bg-muted-foreground' : trace ? 'bg-st-ok' : 'bg-st-warn'
+              )}
+            />
+            <b className="text-foreground">
+              {history ? 'Из файлов' : trace ? 'В эфире' : 'Экран на паузе · запись идёт'}
+            </b>
+            <span>{sourceFilter === 'all' ? 'Все источники' : SOURCE_NAME[sourceFilter]}</span>
+            {!history && (
+              <Button
+                size="xs"
+                variant={trace ? 'ghost' : 'outline'}
+                className="rounded-lg text-xs"
+                title={
+                  trace
+                    ? 'Приостановить обновление экрана. Запись в файл продолжится и в трее.'
+                    : 'Показать новые записи'
+                }
+                aria-pressed={trace}
+                onClick={toggleTrace}
+              >
+                {trace ? (
+                  <>
+                    <Pause /> Пауза
+                  </>
+                ) : (
+                  <>
+                    <Play /> Продолжить
+                  </>
+                )}
+              </Button>
+            )}
+            <span className="ml-auto tabular-nums">
+              {mode === 'events' ? 'Событий' : 'Строк'} · {filteredLogs.length}
+            </span>
+            {(filter || level !== 'all' || sourceFilter !== 'all') && !!filteredLogs.length && (
+              <Button size="xs" variant="ghost" onClick={reset}>
+                Сбросить фильтры
+              </Button>
+            )}
+            {!!filteredLogs.length && (
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() => void copyLogs([...filteredLogs].reverse())}
+              >
+                <ClipboardCopy />
+                Копировать выборку
+              </Button>
+            )}
+          </div>
           {filteredLogs.length === 0 ? (
             <EmptyState
               icon={<ScrollText />}
-              title={logs.length ? 'Под фильтр ничего не попало' : 'Записей пока нет'}
+              title={
+                logs.length
+                  ? 'Под фильтр ничего не попало'
+                  : history
+                    ? 'В файлах нет записей'
+                    : 'Записей пока нет'
+              }
               text={
                 logs.length
                   ? 'Сбросьте поиск, уровень или канал.'
@@ -444,15 +590,7 @@ const Logs: React.FC = () => {
               }
               action={
                 logs.length ? (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() => {
-                      setFilter('')
-                      setLevel('all')
-                      setSourceFilter('all')
-                    }}
-                  >
+                  <Button size="sm" variant="outline" onClick={reset}>
                     Сбросить фильтры
                   </Button>
                 ) : undefined
@@ -460,111 +598,33 @@ const Logs: React.FC = () => {
             />
           ) : (
             <Virtuoso
-              key={mode + sourceFilter + level}
+              key={mode + sourceFilter + level + Boolean(history) + filter}
               data={filteredLogs}
-              className="custom-scrollbar"
-              computeItemKey={(i, log) =>
-                log.first + '-' + log.source + '-' + (filteredLogs.length - i)
+              className="custom-scrollbar min-h-0 flex-1"
+              computeItemKey={(_i, log) =>
+                log.first +
+                '-' +
+                log.source +
+                '-' +
+                log.index +
+                '-' +
+                log.type +
+                '-' +
+                log.payload.slice(0, 60)
               }
               itemContent={(_i, log) => {
-                const bad = log.type === 'error'
-                const warn = log.type === 'warn'
-                const time = formatLogTime(log.time)
                 const group = groupOf(log)
-                const tone = bad
-                  ? 'text-st-err-text'
-                  : warn
-                    ? 'text-st-warn-text'
-                    : 'text-muted-foreground'
-                if (mode === 'raw')
-                  return (
-                    <div className="px-2 pt-1.5 last:pb-2">
-                      <div className="flex items-start gap-3 rounded-xl border border-border/50 bg-background/25 px-3 py-2.5 transition-colors hover:border-primary/30">
-                        <div className="w-24 shrink-0 text-[11px]">
-                          <time className="font-mono tabular-nums text-muted-foreground">
-                            {time}
-                          </time>
-                          <div
-                            className={cn(
-                              'mt-1 flex items-center gap-1.5 font-semibold [&_svg]:size-3.5',
-                              sourceColor[group]
-                            )}
-                          >
-                            {SOURCES.find((s) => s.id === group)?.icon}
-                            {SOURCE_NAME[group]}
-                          </div>
-                        </div>
-                        <code className="flex-1 border-l border-border/70 pl-3 font-mono text-[12px] leading-relaxed whitespace-pre-wrap wrap-anywhere select-text">
-                          {log.payload}
-                        </code>
-                        <span
-                          className={cn(
-                            'rounded-md bg-foreground/5 px-2 py-1 font-mono text-[10px] font-semibold uppercase',
-                            tone
-                          )}
-                        >
-                          {log.type}
-                        </span>
-                      </div>
-                    </div>
-                  )
                 return (
-                  <div className="px-2 pt-2 last:pb-2">
-                    <details className="group overflow-hidden rounded-2xl border border-border/60 bg-background/20 transition-colors hover:border-primary/30 open:border-primary/30 open:bg-primary/[0.035]">
-                      <summary className="flex cursor-pointer list-none items-center gap-3 px-3 py-3 hover:bg-foreground/[0.025] group-open:hover:bg-transparent focus-visible:ring-inset focus-visible:ring-2 focus-visible:ring-primary">
-                        <span
-                          className={cn(
-                            'grid size-8 shrink-0 place-items-center rounded-xl bg-foreground/5 [&_svg]:size-4',
-                            sourceColor[groupOf(log)]
-                          )}
-                        >
-                          {SOURCES.find((s) => s.id === groupOf(log))?.icon}
-                        </span>
-                        <span className="min-w-0 flex-1">
-                          <span className="flex items-center gap-2 text-[11px] font-semibold">
-                            <span className={sourceColor[groupOf(log)]}>
-                              {SOURCE_NAME[groupOf(log)]}
-                            </span>
-                            <span
-                              className={
-                                bad
-                                  ? 'text-st-err-text'
-                                  : warn
-                                    ? 'text-st-warn-text'
-                                    : 'text-muted-foreground'
-                              }
-                            >
-                              {bad
-                                ? 'Ошибка'
-                                : warn
-                                  ? 'Предупреждение'
-                                  : log.type === 'debug'
-                                    ? 'Отладка'
-                                    : 'Информация'}
-                            </span>
-                            {log.count > 1 && (
-                              <span className="rounded-md bg-foreground/10 px-1.5 tabular-nums">
-                                × {log.count}
-                              </span>
-                            )}
-                          </span>
-                          <span className="mt-0.5 block text-[13px] leading-snug font-medium wrap-anywhere">
-                            {describeEvent(log)}
-                          </span>
-                        </span>
-                        <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
-                          {log.count > 1 &&
-                            formatLogTime(log.first) !== time &&
-                            formatLogTime(log.first) + ' – '}
-                          {time}
-                        </span>
-                        <ChevronDown className="size-4 text-muted-foreground group-open:rotate-180" />
-                      </summary>
-                      <pre className="mx-3 mb-3 mt-1 rounded-xl border border-border/50 bg-background/50 p-3 font-mono text-xs leading-relaxed wrap-anywhere whitespace-pre-wrap select-text">
-                        {log.payload}
-                      </pre>
-                    </details>
-                  </div>
+                  <LogItem
+                    log={log}
+                    raw={mode === 'raw'}
+                    source={SOURCE_NAME[group]}
+                    icon={SOURCES.find((s) => s.id === group)?.icon}
+                    color={sourceColor[group]}
+                    records={logs}
+                    dated={!!history}
+                    copy={copyLogs}
+                  />
                 )
               }}
             />

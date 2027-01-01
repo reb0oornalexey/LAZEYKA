@@ -1,4 +1,5 @@
-/** Сравнение DoH по запросу пользователя. HTTPS подключается только к проверенному адресу из ответа выбранного DNS. */
+/** HTTPS подключается только к проверенному адресу из ответа выбранного DNS. */
+import { Resolver } from 'node:dns/promises'
 import { dnsSites, normalizeSelection } from '../../shared/dns-sites'
 import { net as enet } from 'electron'
 import { allProviders, type DohProvider } from './dns-doh'
@@ -32,7 +33,7 @@ export interface AiDnsCell {
 export type AiDnsEvent =
   | {
       kind: 'plan'
-      providers: { id: string; name: string }[]
+      providers: { id: string; name: string; transport: string }[]
       services: { id: string; name: string }[]
     }
   | {
@@ -47,7 +48,7 @@ export type AiDnsEvent =
 
 export interface AiDnsResult {
   checkedAt: number
-  providers: { id: string; name: string }[]
+  providers: { id: string; name: string; transport: string }[]
   services: { id: string; name: string }[]
   cells: AiDnsCell[]
   /** Лучший DNS: больше всего открывшихся сайтов, при равенстве — быстрее. null — не открыл никто. */
@@ -134,6 +135,26 @@ async function dohResolve(
   }
 }
 
+async function plainResolve(ip: string, host: string, signal: AbortSignal): Promise<{ ips: string[]; error?: string }> {
+  signal.throwIfAborted()
+  if (!isPublicAnswer(ip)) return { ips: [], error: 'Нужен публичный IPv4 сервера DNS' }
+  const resolver = new Resolver({timeout: DOH_TIMEOUT_MS, tries: 1})
+  resolver.setServers([ip])
+  const cancel = () => resolver.cancel()
+  const timer = setTimeout(cancel, DOH_TIMEOUT_MS)
+  signal.addEventListener('abort',cancel,{once:true})
+  try {
+    return { ips: await resolver.resolve4(host) }
+  } catch (e) {
+    signal.throwIfAborted()
+    const code = (e as NodeJS.ErrnoException).code
+    return { ips: [], error: code === 'ECANCELLED' || code === 'ETIMEOUT' ? 'DNS не ответил за 5 с' : 'DNS · ' + (code || 'ошибка запроса') }
+  } finally {
+    clearTimeout(timer)
+    signal.removeEventListener('abort', cancel)
+  }
+}
+
 async function checkCell(
   provider: DohProvider,
   site: Site,
@@ -141,7 +162,7 @@ async function checkCell(
 ): Promise<AiDnsCell> {
   const base = { providerId: provider.id, serviceId: site.id }
   const { host, spec } = site
-  const dns = await dohResolve(provider, host, signal)
+  const dns = provider.url ? await dohResolve(provider, host, signal) : await plainResolve(provider.ip, host, signal)
   const real = dns.ips.filter(isPublicAnswer)
   if (real.length === 0) {
     const detail =
@@ -239,9 +260,10 @@ export async function runAiDnsCheck(input?: unknown): Promise<AiDnsResult> {
   running = controller
   const { signal } = controller
   try {
-    const providers = (await allProviders()).filter((p) => p.url)
-    if (!providers.length) throw new Error('Нет серверов с настроенным DoH')
-    const provList = providers.map((p) => ({ id: p.id, name: p.name }))
+    const { includePlain } = normalizeSelection(input)
+    const providers = (await allProviders()).filter(p => p.url || (includePlain && !p.strict && isPublicAnswer(p.ip)))
+    if (!providers.length) throw new Error(includePlain ? 'Нет подходящих DNS-серверов' : 'Нет серверов с настроенным DoH')
+    const provList = providers.map(p => ({ id:p.id, name:p.name, transport:p.url ? 'DoH' : 'DNS · ' + p.ip }))
     const svcList = targets.map((s) => ({ id: s.id, name: s.name }))
     broadcast('diag:aiDnsCell', {
       kind: 'plan',

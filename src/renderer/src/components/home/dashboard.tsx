@@ -4,7 +4,7 @@ import { WidgetRulers } from './widget-rulers'
 import { Popover } from 'radix-ui'
 import { ScenarioIcon } from '../scenario-icon'
 import { chipsOf } from '../scenarios/actions'
-import { describeEvent, groupEvents } from '../../../../shared/log-events'
+import { describeEvent, groupEvents, groupOf, logNames, levelNames } from '../../../../shared/log-events'
 import { Server, ScrollText, ListChecks, ChevronRight, ChevronDown, Check } from 'lucide-react'
 import { Fragment, useLayoutEffect, useRef, useState, useEffect } from 'react'
 import {
@@ -59,6 +59,12 @@ const names: Record<number, string> = {
   8: '⅔',
   9: '¾',
   12: '100%'
+}
+function actionPosition(e: React.PointerEvent<HTMLButtonElement>): number {
+  const bounds = e.currentTarget.getBoundingClientRect()
+  const ratio = (e.clientX - bounds.left - 37) / Math.max(1, bounds.width - 74)
+  const x = Math.max(0, Math.min(100, Math.round(ratio * 100)))
+  return Math.abs(x-50)<3 ? 50 : x
 }
 function WidgetSize({
   slot,
@@ -190,12 +196,40 @@ function WidgetSize({
           {!['status','sites','events','traffic'].includes(id) && <>
             <p className="mb-2 mt-3 text-xs text-muted-foreground">Кнопки и действия</p>
             <div className="flex gap-1 rounded-xl bg-muted/50 p-1">
-              {(['left','right'] as const).map(side => <button key={side} type="button"
+              {(['left','right','top','bottom'] as const).map(side => <button key={side} type="button"
                 data-action-position={side}
                 className="flex-1 rounded-lg py-1.5 text-xs cursor-pointer hover:bg-muted aria-pressed:bg-primary aria-pressed:text-primary-foreground"
                 aria-pressed={(slot.actions ?? 'right') === side}
-                onClick={() => onUpdate({actions: side})}>{side === 'left' ? 'Слева' : 'Справа'}</button>)}
+                onClick={() => onUpdate({actions: side})}>{({left:'Слева',right:'Справа',top:'Сверху',bottom:'Снизу'})[side]}</button>)}
             </div>
+            {(slot.actions==='top'||slot.actions==='bottom') && <div className="mt-2">
+              <button type="button" className="relative block h-14 w-full touch-none cursor-ew-resize rounded-xl border border-border bg-muted/30"
+                role="slider" aria-label="Положение кнопок по горизонтали" aria-valuenow={slot.actionX??50}
+                aria-valuemin={0} aria-valuemax={100}
+                onKeyDown={e=>{
+                  const x=slot.actionX??50
+                  const next=({ArrowLeft:x-1,ArrowRight:x+1,Home:0,End:100} as Record<string,number>)[e.key]
+                  if (next===undefined) return
+                  e.preventDefault()
+                  onUpdate({actionX:Math.max(0, Math.min(100,next))})
+                }}
+                onPointerDown={e=>{
+                  if (e.button!==0) return
+                  e.stopPropagation()
+                  e.currentTarget.setPointerCapture(e.pointerId)
+                  onUpdate({actionX:actionPosition(e)})
+                }}
+                onPointerMove={e=>{
+                  if(e.currentTarget.hasPointerCapture(e.pointerId)) onUpdate({actionX:actionPosition(e)})
+                }}>
+                <span className={cn('absolute left-3 right-8 h-1.5 rounded-full bg-foreground/10',slot.actions==='top'?'bottom-2':'top-2')}/>
+                <span className={cn('absolute inset-x-1 h-6',slot.actions==='top'?'top-1':'bottom-1')}>
+                  <span style={{left:(slot.actionX??50)+'%',translate:'-'+(slot.actionX??50)+'% 0'}}
+                    className="absolute grid h-6 w-16 place-items-center rounded-lg bg-primary text-xs font-semibold text-primary-foreground">{slot.actionX??50}%</span>
+                </span>
+              </button>
+              <p className="mt-1 text-[11px] text-muted-foreground">Перетащите кнопку на образце. Стрелки сдвигают её на 1%.</p>
+            </div>}
           </>}
           <p className="mb-2 mt-3 text-xs text-muted-foreground">Положение в ряду</p>
           <div className="flex gap-1 rounded-xl bg-muted/50 p-1">
@@ -836,6 +870,7 @@ export function Dashboard({
       <div
         className={cn(
           'relative flex flex-wrap items-start gap-[12px]',
+          !canvas && !editing && 'widget-rows',
           editing && canvas && 'mt-5'
         )}
         data-home-grid
@@ -1270,7 +1305,8 @@ export function Dashboard({
                     </div>
                   )
                 })}
-              <div data-widget-preview data-actions={rows[index].actions ?? 'right'}>
+              <div data-widget-preview data-actions={rows[index].actions ?? 'right'}
+                style={{'--action-x':(rows[index].actionX??50)+'%'} as React.CSSProperties}>
                 <div
                   data-density={padding ? 'custom' : (density ?? 'normal')}
                   style={
@@ -1308,62 +1344,75 @@ export function Dashboard({
   )
 }
 
+type Reading = [label: string, value: React.ReactNode]
 export function Shortcut({
-  title,
-  detail,
-  action,
-  sub,
-  onClick,
-  icon,
-  secondary
+  title, shortTitle, detail, action, sub, onClick, icon, secondary, readings = [], compact
 }: {
   title: string
-  sub: string
+  shortTitle?: string
+  sub: React.ReactNode
+  compact?: React.ReactNode
   detail?: React.ReactNode
+  readings?: Reading[]
   action?: string
   onClick: () => void
   secondary?: { title: string; run: () => void }
   icon: React.ReactNode
 }): React.JSX.Element {
   return (
-    <div data-home-shortcut className="group flex min-h-20 min-w-0 items-center gap-2 rounded-2xl border border-border bg-card/85 px-3 py-3 transition-colors hover:border-primary/40 hover:bg-card @[300px]:px-4">
-    <button
-      type="button"
-      className="flex flex-1 min-w-0 cursor-pointer items-center gap-2.5 text-left hover:text-primary active:opacity-70"
-      onClick={onClick}
-    >
-      <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-primary/10 text-primary [&_svg]:size-4">
-        {icon}
-      </span>
-      <span className="min-w-0 flex-1">
-        <span className="block text-[13px] leading-snug font-semibold wrap-anywhere">{title}</span>
-        <span className="block mt-0.5 text-xs text-muted-foreground wrap-anywhere">{sub}</span>
-        {detail && (
-          <span className="mt-1 hidden text-xs leading-relaxed wrap-anywhere @[320px]:block">
-            {detail}
+    <div data-home-shortcut className="group flex min-h-20 min-w-0 flex-wrap items-center gap-x-3 gap-y-2 rounded-2xl border border-border bg-card/85 p-3 transition-colors hover:border-primary/40 hover:bg-card @[300px]:px-4">
+      <button type="button" aria-label={title} title={title}
+        className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 text-left hover:text-primary active:opacity-70"
+        onClick={onClick}>
+        <span className="grid size-8 shrink-0 place-items-center rounded-xl bg-primary/10 text-primary @[320px]:size-9 [&_svg]:size-4 @[320px]:[&_svg]:size-[18px]">{icon}</span>
+        <span className="min-w-0 flex-1">
+          <span className="block text-[13px] leading-snug font-semibold wrap-anywhere">
+            <span className="@[240px]:hidden">{shortTitle ?? title}</span>
+            <span className="hidden @[240px]:inline">{title}</span>
           </span>
-        )}
-      </span>
-      <span data-widget-action className="hidden shrink-0 items-center gap-1 text-xs font-semibold text-primary @[260px]:inline-flex">
-        <span className={secondary ? 'hidden @[620px]:inline' : 'hidden @[430px]:inline'}>{action ?? 'Открыть'}</span>
-        <ChevronRight className="size-4" />
-      </span>
-    </button>
-    {secondary && <Button type="button" size="sm" variant="outline" data-widget-action
-      className="hidden shrink-0 text-xs @[370px]:inline-flex" onClick={secondary.run}>{secondary.title}</Button>}
+          <span className="mt-1 block text-xs leading-snug text-muted-foreground wrap-anywhere">
+            <span className="@[240px]:hidden">{compact ?? sub}</span>
+            <span className="hidden @[240px]:inline">{sub}</span>
+          </span>
+          {detail && <span className="mt-1 hidden text-xs leading-snug wrap-anywhere @[520px]:block">{detail}</span>}
+        </span>
+        <span data-widget-action className="hidden shrink-0 items-center gap-1 text-xs font-semibold text-primary @[280px]:inline-flex">
+          <span className={secondary ? 'hidden @[620px]:inline' : 'hidden @[430px]:inline'}>{action ?? 'Открыть'}</span>
+          <ChevronRight className="size-4" />
+        </span>
+      </button>
+      {secondary && <Button type="button" size="sm" variant="outline" data-widget-action
+        className="hidden shrink-0 text-xs @[390px]:inline-flex" onClick={secondary.run}>{secondary.title}</Button>}
+      {!!readings.length && <div data-widget-readings className="hidden w-full min-w-0 gap-2 border-t border-border/70 pt-2 @[320px]:flex">
+        {readings.map(([label,value],i) => <div key={label} className={cn(
+          'min-w-0 flex-1 pl-2 first:pl-0 not-first:border-l not-first:border-border/60',
+          i===2 && 'hidden @[420px]:block', i>2 && 'hidden @[620px]:block')}>
+          <div className="text-[11px] leading-snug text-muted-foreground">{label}</div>
+          <div className="mt-0.5 text-[13px] leading-snug font-semibold tabular-nums wrap-anywhere">{value}</div>
+        </div>)}
+      </div>}
     </div>
   )
+}
+
+export function LogShortcut({onClick,secondary}: {onClick:()=>void;secondary:{title:string;run:()=>void}}) {
+  const logs = useVisibleLogs()
+  const errors = logs.filter(l=>l.type==='error').length
+  const warnings = logs.filter(l=>l.type==='warn').length
+  return <Shortcut title="Логи и отчёт" shortTitle="Логи" action="К журналу" icon={<ScrollText/>} onClick={onClick} secondary={secondary}
+    compact={logs.length?'Записей · '+logs.length:'Журнал пуст'} sub={logs.length?'Записей в журнале · '+logs.length:'Журнал пуст'}
+    readings={[[ 'Ошибки',errors ],['Предупреждения',warnings],['Последняя запись',logs.length?formatLogTime(logs.at(-1)!.time):'—']]} />
 }
 
 export function DnsWidget(): React.JSX.Element {
   const navigate = useNavigate()
   const [label, setLabel] = useState('Проверяю…')
-  const [count, setCount] = useState(0)
+  const [servers, setServers] = useState<string[]>([])
   useEffect(() => {
     let live = true
     dnsGetSystemState()
       .then((s) => {
-        if (live) setCount(s.servers.length)
+        if (live) setServers([...new Set(s.servers)])
         if (live)
           setLabel(
             s.changedByApp
@@ -1383,12 +1432,15 @@ export function DnsWidget(): React.JSX.Element {
   return (
     <Shortcut
       title="Системный DNS"
+      shortTitle="DNS"
+      compact={servers.length ? 'Серверов · '+servers.length : label}
       secondary={{title:'Проверка сайтов',run:()=>{requestTourFocus({route:'/dns',tab:'ai'});navigate('/dns')}}}
       sub={label}
       onClick={() => navigate('/dns')}
       icon={<Server />}
       action="Настроить"
-      detail={count ? 'DNS-серверов в системе · ' + count : 'Посмотреть доступные провайдеры'}
+      detail={servers.length > 4 ? 'Всего серверов · ' + servers.length : undefined}
+      readings={servers.slice(0,4).map((ip,i)=>['Сервер '+(i+1),<span key={ip} data-sensitive="ip">{ip}</span>])}
     />
   )
 }
@@ -1400,11 +1452,11 @@ export function EventWidget(): React.JSX.Element {
     <button
       type="button"
       onClick={() => navigate('/logs')}
-      className="min-h-20 cursor-pointer space-y-2 rounded-2xl border border-border bg-card/85 p-3 text-left transition-colors hover:border-primary/40 active:bg-primary/10"
+      className="min-h-20 min-w-0 cursor-pointer space-y-2 rounded-2xl border border-border bg-card/85 p-3 text-left transition-colors hover:border-primary/40 active:bg-primary/10"
     >
       <strong className="flex items-center gap-2 text-[13px]">
         <ScrollText className="size-4 text-primary" />
-        Последние события
+        <span className="hidden @[230px]:inline">Последние события</span><span className="@[230px]:hidden">События</span>
         <ChevronRight className="ml-auto size-4 text-muted-foreground" />
       </strong>
       {!logs.length && <div className="text-xs text-muted-foreground">Журнал пуст</div>}
@@ -1413,13 +1465,13 @@ export function EventWidget(): React.JSX.Element {
         .reverse()
         .map((log, i) => (
           <span
-            key={i}
+            key={log.source + '-' + log.first + '-' + log.index}
             className={cn(
-              'items-baseline gap-2 text-xs',
-              i === 0 ? 'flex' : i === 1 ? 'hidden @[250px]:flex' : 'hidden @[420px]:flex'
+              'flex-wrap items-baseline gap-x-2 gap-y-1 text-xs',
+              i === 0 ? 'flex' : i === 1 ? 'hidden @[280px]:flex' : 'hidden @[520px]:flex'
             )}
           >
-            <time className="shrink-0 tabular-nums text-muted-foreground">
+            <time className="hidden shrink-0 tabular-nums text-muted-foreground @[225px]:inline">
               {formatLogTime(log.time)}
             </time>
             <span
@@ -1432,15 +1484,10 @@ export function EventWidget(): React.JSX.Element {
                     : 'text-primary'
               )}
             >
-              {log.source === 'tgws'
-                ? 'Telegram'
-                : log.source === 'app'
-                  ? 'Система'
-                  : log.source === 'incy'
-                    ? 'VPN'
-                    : log.source}
+              {logNames[groupOf(log)]}
             </span>
-            <span data-sensitive="log" className="hidden truncate @[300px]:block">
+            <span className="text-[11px] text-muted-foreground">{levelNames[log.type]}</span>
+            <span data-sensitive="log" className="order-last hidden w-full leading-snug wrap-anywhere @[320px]:block @[620px]:w-auto @[620px]:flex-1">
               {describeEvent(log)}
             </span>
             {log.count > 1 && <span className="shrink-0 text-muted-foreground">×{log.count}</span>}
@@ -1488,12 +1535,13 @@ export function ScenarioWidget(): React.JSX.Element {
         onClick={() => navigate('/scenarios')}
       >
         <ListChecks className="size-4 text-primary" />
-        Сценарии <ChevronRight className="ml-auto size-4 text-muted-foreground" />
+        Сценарии <span className="text-xs text-muted-foreground">{items.length}</span>
+        <ChevronRight className="ml-auto size-4 text-muted-foreground" />
       </button>
-      <div data-scenario-actions className="flex flex-wrap justify-end gap-2">
+      <div data-scenario-actions className="flex flex-wrap gap-1.5 @[320px]:gap-2">
         {items.length === 0 && (
           <Button size="sm" variant="outline" onClick={() => navigate('/scenarios')}>
-            Создать сценарий
+            Создать<span className="hidden @[220px]:inline"> сценарий</span>
           </Button>
         )}
         {items.slice(0, 8).map((s, i) => (
@@ -1504,7 +1552,7 @@ export function ScenarioWidget(): React.JSX.Element {
             variant="outline"
             className={cn(
               'h-auto min-h-8 max-w-full justify-start gap-2 rounded-xl px-2.5 py-1.5 @[420px]:min-w-40 @[420px]:flex-1',
-              i >= 4 && 'hidden @[510px]:inline-flex'
+              i >= 4 ? 'hidden @[510px]:inline-flex' : i >= 2 && 'hidden @[260px]:inline-flex'
             )}
             onClick={() => void run(s.id)}
           >
@@ -1512,7 +1560,8 @@ export function ScenarioWidget(): React.JSX.Element {
               <ScenarioIcon icon={s.icon} emoji={s.emoji || '▶'} className="size-5 text-base" />
             </span>
             <span className="min-w-0 text-left">
-              <span className="block truncate">{s.name}</span>
+              <span className="block whitespace-normal wrap-anywhere">{s.name}</span>
+              <span className="hidden text-[11px] font-normal text-muted-foreground @[320px]:block @[420px]:hidden">Действий · {chipsOf(s,{nodes:[],dns:[]}).length}</span>
               <span className="mt-0.5 hidden text-[11px] leading-relaxed font-normal whitespace-normal text-muted-foreground wrap-anywhere @[420px]:block">
                 {chipsOf(s, { nodes: [], dns: [] })
                   .map(

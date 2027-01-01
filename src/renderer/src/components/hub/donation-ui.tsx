@@ -194,7 +194,7 @@ export const DonorChip: React.FC<{
           : nick}
       </span>
       {amount && (
-        <span className="shrink-0 border-l border-current/20 pl-2 text-[11px] font-medium tabular-nums opacity-85">
+        <span className="shrink-0 border-l border-current/20 pl-2 text-[14px] font-bold tabular-nums">
           {amount}
         </span>
       )}

@@ -20,12 +20,13 @@
  * Событие окнам: hubAdmin:changed (привязка появилась или пропала).
  */
 import { app, BrowserWindow, ipcMain, safeStorage } from 'electron'
+import { achievements } from '../../shared/achievements'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs'
 import path from 'node:path'
 import { dataDir } from '../utils/dirs'
 import { writeFileAtomic } from '../utils/atomic-write'
-import { logToFile } from '../utils/file-logger'
+import { appLog } from '../utils/app-logger'
 import { devHubUrl, HUB_URL } from './hub-pure'
 import { loadCatalogCache, loadOverrides, removeOverride } from './dns-catalog-store'
 import { validateCatalog, type Catalog, type CatalogPreset } from './dns-catalog-logic'
@@ -195,7 +196,7 @@ async function postJson(route: string, method: 'POST' | 'PUT' | 'DELETE', body: 
   } catch (error) {
     const cause = (error as { cause?: { code?: string } })?.cause?.code
     const code = cause && /^[A-Z0-9_]+$/.test(cause) ? cause : error instanceof Error ? error.name : 'unknown'
-    logToFile({ time: Date.now(), type: 'warn', source: 'app', payload: `Hub ${method} ${route}: ${code}` })
+    appLog('warn', `Hub ${method} ${route.split('?')[0]}: ${code}`)
     throw new AdminError('Сервер недоступен. Проверьте подключение к интернету.')
   }
 }
@@ -796,12 +797,18 @@ export function registerHubAdminIpc(): void {
     return { now: Number(d.now) || 0, day: Number(d.day) || 0, label: typeof d.label === 'string' ? d.label : '' }
   })
   handle('hubAdmin:stats', async () => (await adminCall('/admin/stats', 'POST')).stats)
-  handle('hubAdmin:reports', async (before) =>
-    (await adminCall('/admin/reports', 'POST', { before })).reports)
+  handle('hubAdmin:reports', async (before, pending) =>
+    (await adminCall('/admin/reports', 'POST', { before, pending: pending === true })).reports)
   handle('hubAdmin:reportFile', async (id) =>
     (await adminCall('/admin/reports/file', 'POST', { id })).text)
   handle('hubAdmin:reportReply', async (id, text, nonce) =>
     (await adminCall('/admin/reports/reply', 'POST', { id, text, nonce })).id)
+  handle('hubAdmin:message', async (person, prefix, text, nonce) => {
+    if (!Number.isSafeInteger(person) || typeof prefix !== 'string' || !/^[a-f0-9]{6}$/.test(prefix) ||
+        typeof text !== 'string' || !text.trim() || text.length > 2000 || typeof nonce !== 'string' ||
+        !/^[a-f0-9-]{36}$/i.test(nonce)) throw new AdminError('Проверьте получателя и текст сообщения.')
+    return (await adminCall('/admin/message', 'POST', { person, prefix, text, nonce })).id
+  })
   /** Только локально: какие встроенные DNS автор изменил у себя. */
   handle('hubAdmin:dnsDiff', () => (readStored() ? dnsEdits() : []))
   handle('hubAdmin:dnsPublish', (arg) => dnsPublish(arg))
@@ -830,7 +837,8 @@ export function registerHubAdminIpc(): void {
       const pendingId=typeof x.pendingId==='string' && /^[a-f0-9]{12}$/.test(x.pendingId)?x.pendingId:undefined
       if(!Number.isSafeInteger(x.person) || (pendingId?x.person!==0:Number(x.person)<1) || !Number.isSafeInteger(x.version) || Number(x.version)<0 ||
          typeof x.enabled!=='boolean' || !prefix(x.prefix)) return null
-      return {styleMode:Number.isInteger(x.styleMode)?Number(x.styleMode):undefined,styleVersion:x.styleVersion,hasSignature:x.hasSignature===true,person:Number(x.person),admin:x.admin===true,honor:Number.isInteger(x.honor)?Number(x.honor):undefined,pendingId,version:Number(x.version),enabled:x.enabled,all:x.all===true,independent:x.independent===true,prefix:prefix(x.prefix)}
+      const picks=Array.isArray(x.picks)?x.picks.filter(k=>typeof k==='string' && k.length<32).slice(0,150):undefined
+      return {picks,styleMode:Number.isInteger(x.styleMode)?Number(x.styleMode):undefined,styleVersion:x.styleVersion,hasSignature:x.hasSignature===true,person:Number(x.person),admin:x.admin===true,honor:Number.isInteger(x.honor)?Number(x.honor):undefined,pendingId,version:Number(x.version),enabled:x.enabled,all:x.all===true,independent:x.independent===true,prefix:prefix(x.prefix)}
     }
     const target=(v:unknown)=>{
       const r=row(v)
@@ -846,6 +854,14 @@ export function registerHubAdminIpc(): void {
     if(action==='find' && typeof r.query==='string' && r.query.length<=32){
       const t=target(await adminCall(endpoint,'POST',{action,query:r.query}))
       if(t.access)return t
+    }
+    if(action==='pick' && Number.isSafeInteger(r.person) && Number.isSafeInteger(r.version) && typeof r.add==='boolean' &&
+       typeof r.key==='string' && achievements.some(a=>a.id===r.key && a.group!=='early')){
+      const pendingId=typeof r.pendingId==='string' && /^[a-f0-9]{12}$/.test(r.pendingId)?r.pendingId:undefined
+      const d=await adminCall(endpoint,'PUT',{action,person:r.person,pendingId,version:r.version,key:r.key,add:r.add})
+      const a=access(d.access)
+      if(a && a.person===r.person && a.pendingId===pendingId && a.picks?.includes(r.key)===r.add)return a
+      throw new AdminError('Проверьте установку и обновите список.')
     }
     if(action==='style' && Number.isSafeInteger(r.person) && Number.isSafeInteger(r.styleVersion) && [0,1,2].includes(Number(r.mode))){
       const pendingId=typeof r.pendingId==='string' && /^[a-f0-9]{12}$/.test(r.pendingId)?r.pendingId:undefined

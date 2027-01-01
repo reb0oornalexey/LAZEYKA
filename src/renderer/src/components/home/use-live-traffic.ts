@@ -25,6 +25,8 @@ export function useLiveTraffic(active: boolean): LiveTraffic {
   useEffect(() => {
     let mounted = true
     if (!active) {
+      setRx([])
+      setTx([])
       setCurrentRx(0)
       setCurrentTx(0)
       return

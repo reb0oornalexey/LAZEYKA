@@ -67,12 +67,12 @@ export interface AiDnsCell {
 }
 
 export type AiDnsEvent =
-  | { kind: 'plan'; providers: { id: string; name: string }[]; services: { id: string; name: string }[] }
+  | { kind: 'plan'; providers: { id: string; name: string; transport?: string }[]; services: { id: string; name: string }[] }
   | { kind: 'cell'; providerId: string; serviceId: string; state: AiDnsState | 'running'; ip?: string | null; ms?: number | null; detail?: string }
 
 export interface AiDnsResult {
   checkedAt: number
-  providers: { id: string; name: string }[]
+  providers: { id: string; name: string; transport?: string }[]
   services: { id: string; name: string }[]
   cells: AiDnsCell[]
   bestId: string | null

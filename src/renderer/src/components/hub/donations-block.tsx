@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import {Link} from 'react-router-dom'
-import { Gift, CalendarClock, ChevronDown, ExternalLink, Heart, PartyPopper, Send, Users } from 'lucide-react'
+import { Gift, CalendarClock, ChevronDown, ExternalLink, Heart, PartyPopper, RefreshCw, Send, Users } from 'lucide-react'
 import { cn } from '@renderer/lib/utils'
 import { Button } from '@renderer/components/ui/button'
 import { LzPanel, LzSectionHead } from '@renderer/components/lz'
@@ -38,7 +38,17 @@ const Campaign: React.FC<{ stamp:number;refresh:()=>void;c: DonCampaignPublic; l
   const [extra,setExtra]=useState<DonWallItem[]>([])
   const [pending,setPending]=useState(false)
   const [failed,setFailed]=useState('')
-  const wall=all?[...c.wall,...extra]:c.wall.slice(0,WALL_SHOWN)
+  const wall = useMemo(() => {
+    // The public wall has no installation IDs. Equal display names may have
+    // different artwork. Only truly identical entries need a tie-breaker.
+    const copies = new Map<string, number>()
+    return (all ? [...c.wall, ...extra] : c.wall.slice(0, WALL_SHOWN)).map(item => {
+      const signature = JSON.stringify([item.nick, item.total, item.personal, item.look])
+      const count = copies.get(signature) ?? 0
+      copies.set(signature, count + 1)
+      return { item, key: signature + ':' + count }
+    })
+  }, [all, c.wall, extra])
   const expand=async()=>{
     if(!all && c.wall.length>WALL_SHOWN){setAll(true);return}
     if(wall.length>=c.donors){setAll(false);return}
@@ -160,10 +170,10 @@ const Campaign: React.FC<{ stamp:number;refresh:()=>void;c: DonCampaignPublic; l
         <div data-donor-strip className="mt-3 space-y-2">
           <div className="flex items-center gap-2 text-sm font-bold">Стена благодарностей <span className="rounded-full bg-primary/10 px-2 text-xs text-primary">{c.donors}</span></div>
           <div className="flex flex-wrap items-center gap-3">
-            {wall.map((w, index) => (
-              <span key={index+w.nick} className="inline-flex max-w-full items-center gap-2 rounded-xl">
+            {wall.map(({item:w, key}) => (
+              <span key={key} className="inline-flex max-w-full items-center gap-2.5 rounded-xl">
                 <PublicNick look={w.look}><DonorChip nick={w.nick} levels={levels} level={w.level} amount={w.look ? undefined : money(w.total, c.cur)} st={w.personal ?? styleOf(styles, w.nick)} title={`${w.nick}${levels[w.level] ? ' · ' + levels[w.level].name : ''}`} /></PublicNick>
-                {w.look && <span className="shrink-0 text-xs font-bold tabular-nums text-foreground">{money(w.total,c.cur)}</span>}
+                {w.look && <span data-donation-amount className="shrink-0 whitespace-nowrap text-base font-bold tabular-nums text-foreground">{money(w.total,c.cur)}</span>}
               </span>
             ))}
           </div>
@@ -221,7 +231,8 @@ const Campaign: React.FC<{ stamp:number;refresh:()=>void;c: DonCampaignPublic; l
 export const DonationsBlock: React.FC<{ onLoaded?: (hasCampaign: boolean) => void; giftsOnly?:boolean; onMinimum?:(v:number|undefined)=>void; onAccess?:(v:'error'|'private'|'ready')=>void }> = ({ onLoaded,giftsOnly,onMinimum,onAccess }) => {
   useEffect(() => attachHubStore(), [])
   const [manual, setManual] = useState(0)
-  const [check, setCheck] = useState(false)
+  const [check, setCheck] = useState<'loading'|'ready'|'private'|'error'>('loading')
+  const [checkError, setCheckError] = useState('')
   const [gifts, setGifts] = useState<OpenGift[]>([])
   const [editing, setEditing] = useState<number | null>(null)
   const [data, setData] = useState<DonationsPublic | null>(null)
@@ -244,14 +255,22 @@ export const DonationsBlock: React.FC<{ onLoaded?: (hasCampaign: boolean) => voi
     void openGifts(manual > 0).then(list => {
       if (!alive) return
       onAccess?.(list === null ? 'private' : 'ready')
-      setCheck(list === null)
+      setCheck(list === null ? 'private' : 'ready')
       if (list) setGifts(list.filter(g => !spent.has(g.id)))
-    }).catch(() => { if (alive) {onAccess?.('error');setCheck(true)} })
+    }).catch((error: unknown) => {
+      if (!alive) return
+      const message = error instanceof Error ? error.message : ''
+      setCheckError(/^(Код установки |Не удалось прочитать код установки\.|Входящие временно недоступны\.)/.test(message)
+        ? message : 'Не удалось проверить награды. Уже выданные подарки сохраняются. Повторите проверку, когда появится связь.')
+      onAccess?.('error')
+      setCheck('error')
+    })
     const reload = (e: Event): void => {
       const id = (e as CustomEvent<number>).detail
       spent.add(id)
       setGifts(list => list.filter(g => g.id !== id))
-      if(!giftsOnly && id<2_000_000_000_000)load(true)
+      // The main process invalidates a personal edit only for a public team preview.
+      if(!giftsOnly)load(id<2_000_000_000_000)
     }
     window.addEventListener('lazeyka:donor-style', reload)
     return () => {
@@ -260,12 +279,22 @@ export const DonationsBlock: React.FC<{ onLoaded?: (hasCampaign: boolean) => voi
     }
   }, [manual, onLoaded,onMinimum,onAccess,giftsOnly])
   const refresh=()=>void donationsGet(true).then(d=>{if(d)setData(d)}).catch(()=>undefined)
-  if ((!data?.allTimeWall || giftsOnly) && !data?.campaigns.length && !gifts.length && !editing && !check) return null
+  if (!giftsOnly && !data?.allTimeWall && !data?.campaigns.length && !gifts.length && !editing && check==='ready') return null
   return (
     <>
-      {check && <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-        <span>Чтобы проверить награды и подарки, программа передаст код этой установки.</span>
-        <Button size="sm" variant="outline" onClick={() => {setCheck(false); setManual(x => x + 1)}}><Gift /> {giftsOnly ? 'Проверить мою поддержку' : 'Проверить подарки'}</Button>
+      {(giftsOnly || check==='private' || check==='error' || manual>0 && check==='loading') &&
+        <div data-gift-sync={check} className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+        <span role="status" className="min-w-48 flex-1 leading-relaxed">
+          {check==='loading' ? 'Проверяем награды и подарки…'
+            : check==='private' ? 'Автоматическая проверка выключена. При ручной проверке Hub получит идентификатор этой установки.'
+            : check==='error' ? checkError
+            : manual ? 'Награды и подарки обновлены.' : 'Если подарок только что выдали, обновите награды.'}
+        </span>
+        <Button data-refresh-gifts size="sm" variant="outline" disabled={check==='loading'}
+          onClick={() => {setCheck('loading'); setManual(x => x + 1)}}>
+          <RefreshCw className={check==='loading'?'animate-spin':''}/>
+          {check==='error' ? 'Повторить' : check==='private' ? 'Проверить вручную' : 'Обновить награды'}
+        </Button>
       </div>}
       {gifts.map(g => <LzPanel key={'gift-' + g.id} className="flex flex-wrap items-center gap-3 border-primary/25 p-4">
         <Gift className="size-5 text-primary" />

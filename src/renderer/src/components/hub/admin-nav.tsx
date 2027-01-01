@@ -1,5 +1,6 @@
 import React from 'react'
-import { BarChart3, ListChecks, Cloud, Globe, HandHeart, Inbox, KeyRound, LayoutDashboard, Megaphone, TriangleAlert } from 'lucide-react'
+import { MessageSquare } from 'lucide-react'
+import { BarChart3, ListChecks, Cloud, Globe, HandHeart, Inbox, KeyRound, LayoutDashboard, Megaphone, TriangleAlert, Gift } from 'lucide-react'
 import { cn } from '@renderer/lib/utils'
 import { LzPanel, TONE_FILL, type LzTone } from '@renderer/components/lz'
 
@@ -9,14 +10,16 @@ import { LzPanel, TONE_FILL, type LzTone } from '@renderer/components/lz'
  * и, если что-то ждёт решения, счётчик справа. Открытый раздел запоминается.
  */
 
-export type AdminTab = 'overview' | 'reports' | 'announce' | 'polls' | 'donations' | 'warn' | 'stats' | 'dns' | 'cloudflare' | 'device'
+export type AdminTab = 'overview' | 'reports' | 'messages' | 'announce' | 'polls' | 'donations' | 'rewards' | 'warn' | 'stats' | 'dns' | 'cloudflare' | 'device'
 
 export const ADMIN_TABS: { id: AdminTab; title: string; icon: React.ComponentType<{ className?: string }> }[] = [
   { id: 'overview', title: 'Обзор', icon: LayoutDashboard },
   { id: 'reports', title: 'Отчёты', icon: Inbox },
+  { id: 'messages', title: 'Написать', icon: MessageSquare },
   { id: 'announce', title: 'Объявления', icon: Megaphone },
   { id: 'polls', title: 'Опросы', icon: ListChecks },
   { id: 'donations', title: 'Пожертвования', icon: HandHeart },
+  { id: 'rewards', title: 'Выдача', icon: Gift },
   { id: 'warn', title: 'Предупреждения', icon: TriangleAlert },
   { id: 'stats', title: 'Статистика', icon: BarChart3 },
   { id: 'dns', title: 'Каталог DNS', icon: Globe },

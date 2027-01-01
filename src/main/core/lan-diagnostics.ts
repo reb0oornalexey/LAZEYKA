@@ -31,6 +31,7 @@ export class LanDiagnostics {
   private browserAt = 0
   private check = ''
   private previous: string[] = []
+  private priorActivity: ReturnType<LanDiagnostics['activity']> | undefined
   private clearCache: (() => void) | null = null
   private write: Writer | null = null
   private since = 0
@@ -40,6 +41,7 @@ export class LanDiagnostics {
   start(clear: () => void, log: Writer): void {
     this.counts.clear()
     this.previous = []
+    this.priorActivity = undefined
     this.check = ''
     this.media.clear()
     this.browserAt = 0
@@ -57,6 +59,7 @@ export class LanDiagnostics {
     if (!this.clearCache) return
     this.clearCache()
     this.previous = this.lines()
+    this.priorActivity = this.activity()
     this.counts.clear()
     this.check = ''
     this.media.clear()
@@ -77,7 +80,8 @@ export class LanDiagnostics {
     this.counts.set(key, entry)
     if (!local && media) this.media.set(target, { at: now, result })
     if (!local && result === 'browser') this.browserAt = now
-    if (result === 'connected' && (!media || local)) return
+    // Keep the first device connection visible even when the app sent an IP instead of a name.
+    if (result === 'connected' && (local || (!media && entry.total > 1))) return
     if (entry.logged && now - entry.logged < minute) return
     entry.logged = now
     this.write(result === 'browser' || result === 'connected' ? 'info' : 'warn', key)
@@ -101,6 +105,19 @@ export class LanDiagnostics {
     else if (recent.some(([, event]) => event.result === 'connected'))
       lines.push('Соединение установлено. Проверьте воспроизведение на устройстве.')
     return browser + lines.join('\n')
+  }
+
+  private activity() {
+    return {
+      since: this.since,
+      rows: Array.from(this.counts, ([label, {total,last}]) => ({label,total,last}))
+        .sort((a,b) => b.last - a.last),
+      check: this.check
+    }
+  }
+
+  snapshot() {
+    return { active: Boolean(this.clearCache), current: this.activity(), previous: this.priorActivity }
   }
 
   private lines(): string[] {

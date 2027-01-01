@@ -34,6 +34,7 @@ export default function Rewards() {
   },[tour,streaming])
   const total = profile?.total || 0
   const limit = profile?.minimum || minimum
+  const showLocked = !profile?.unlocked && (!!profile || access === 'ready')
   const support = () => {
     navigate('/support')
     scrollToDonations()
@@ -70,7 +71,7 @@ export default function Rewards() {
             </div>
             <Button size="sm" data-edit-signature onClick={()=>setEditing(profile.signature!.ref)}>Настроить личный ник</Button>
           </LzPanel>}
-          {!profile?.unlocked && (
+          {showLocked && (
             <div className="lz-art-card lz-reward-intro">
               <LandscapeArt theme={landscapes[0]} />
               <div className="lz-art-body">
@@ -142,7 +143,7 @@ export default function Rewards() {
               </div>
             </div>
           )}
-          {!profile?.unlocked && (
+          {showLocked && (
             <LzPanel className="flex items-start gap-3 p-4 text-sm">
               <BadgeCheck className="mt-0.5 size-5 shrink-0 text-primary" />
               <div className="space-y-1">
@@ -187,9 +188,6 @@ export default function Rewards() {
               )}
             </div>
           )}
-          {access === 'error' && <p role="status" className="text-sm text-muted-foreground">
-            Не удалось обновить сведения о поддержке. Попробуйте проверить ещё раз.
-          </p>}
           <DonationsBlock
             giftsOnly
             onMinimum={setMinimum}
@@ -229,9 +227,9 @@ export default function Rewards() {
                     ) : (
                       <Medal group={i === 1 ? 'patron' : 'app'} grade={i === 1 ? 8 : 0} size={66} />
                     )}
-                    <span className="absolute top-2 right-2 rounded-full bg-black/50 p-1.5 text-white">
+                    {showLocked && <span className="absolute top-2 right-2 rounded-full bg-black/50 p-1.5 text-white">
                       <LockKeyhole size={13} />
-                    </span>
+                    </span>}
                   </div>
                   <h3 className="text-sm font-bold">{title}</h3>
                   <p className="text-xs leading-relaxed text-muted-foreground">{hint}</p>
@@ -287,7 +285,7 @@ export default function Rewards() {
               }}
             />
           )}
-          <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-muted-foreground">
+          {(profile || access==='ready') && <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-muted-foreground">
             <p className="min-w-52 flex-1 leading-relaxed">
               Складываем все подтверждённые переводы в рублях для этой установки. Если перевод не
               учтён, напишите автору в «Поддержке».
@@ -295,7 +293,7 @@ export default function Rewards() {
             <Button size="sm" variant="ghost" onClick={support}>
               К сбору <ChevronRight />
             </Button>
-          </div>
+          </div>}
         </div>
       </div>
     </BasePage>

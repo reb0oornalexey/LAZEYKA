@@ -16,14 +16,21 @@ const TIMEOUT_MS = 8000
 
 let cache: { at: number; data: DonationsPublic } | null = null
 let inflight: Promise<DonationsPublic | null> | null = null
+let generation = 0
 
 export function updateWallPreview(preview:NonNullable<DonationsPublic['preview']>) {
+  generation++
+  inflight = null
   if(cache)cache.data={...cache.data,preview}
 }
 
 /** После правки автора в программе — следующий запрос идёт на сервер. */
-export function invalidateDonations(): void {
+export function invalidateDonations(personal = false): void {
+  // Only an already published team entry can use a private signature.
+  if (personal && !inflight && !cache?.data.preview?.items.some(row => row.team)) return
+  generation++
   cache = null
+  inflight = null
 }
 
 async function fetchDonations(): Promise<DonationsPublic | null> {
@@ -45,16 +52,18 @@ export async function getDonations(force = false): Promise<DonationsPublic | nul
   if (hubDisabled()) return null
   if (!force && cache && Date.now() - cache.at < CACHE_MS) return cache.data
   if (inflight) return inflight
+  const request = generation
   inflight = (async () => {
     try {
       const data = await fetchDonations()
+      if (request !== generation) return inflight ?? cache?.data ?? null
       if (data) cache = { at: Date.now(), data }
       // Сервер не ответил — показываем прежние данные, если они есть.
       return data ?? cache?.data ?? null
     } catch {
       return cache?.data ?? null
     } finally {
-      inflight = null
+      if (request === generation) inflight = null
     }
   })()
   return inflight

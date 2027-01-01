@@ -112,7 +112,7 @@ export const UpdatesGroup: React.FC<UpdatesProps> = ({ cfg, version, update, che
   <SettingsGroup
     data-tour="settings-updates"
     title="Обновления и приватность"
-    hint="Программа ходит в сеть только за тем, что здесь включено: проверка новой версии на GitHub и анонимный счётчик онлайна."
+    hint="Здесь настраиваются обновления, участие в статистике и получение личных уведомлений."
     sub={`Установлена версия ${version || '…'}`}
   >
     <Rows>
@@ -153,6 +153,15 @@ export const UpdatesGroup: React.FC<UpdatesProps> = ({ cfg, version, update, che
         desc="Анонимная статистика онлайна и показов объявлений"
         checked={cfg?.onlineStats ?? true}
         onChange={onOnlineStats}
+      />
+      <SwitchRow
+        id="privateInbox"
+        icon={<Send />}
+        title="Личные уведомления без счётчика"
+        hint="При включённом счётчике личные уведомления уже доступны. Если его выключить, этот параметр разрешает передавать код установки при обычной проверке входящих. Статистика онлайна и показов останется выключенной. После обращения в поддержку ответы доступны 14 дней и без этой настройки."
+        desc="Получать сообщения автора и подарки, даже если отключена статистика"
+        checked={cfg?.privateInbox === true}
+        onChange={(v) => onPatch({ privateInbox: v })}
       />
     </Rows>
   </SettingsGroup>

@@ -1,4 +1,4 @@
-import { Gift, Merge, MessageSquareReply } from 'lucide-react'
+import { Award, Gift, Merge, MessageSquareReply, Monitor } from 'lucide-react'
 import { DonationActions, type DonationAction } from './donation-actions'
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import { toast } from 'sonner'
@@ -59,7 +59,8 @@ import { StylesPanel } from './admin-styles'
 
 import { Medal } from './achievement-gallery'
 import { achievements,tracks } from '../../../../shared/achievements'
-export type DonTab = 'rewards' | 'list' | 'claims' | 'styles' | 'levels'
+export type DonTab = 'list' | 'claims' | 'styles' | 'levels'
+type GrantTab = 'installation' | 'payment' | 'edition'
 type Tab = DonTab
 
 import { AdminTabs, Field, Segmented, inputClass, insetClass } from './admin-section'
@@ -369,7 +370,6 @@ function RewardsConsole({data,saved,reward}:{data: DonationsAdmin; saved:(d:Dona
     finally{setBusy(false)}
   }
   return <div data-rewards-console className="space-y-3">
-    <RewardAccessPanel enabled={!!data.accessControl} />
     <CardMinimum key={data.cardMinimum} value={data.cardMinimum!} saved={saved}/>
     <p className="text-xs leading-relaxed text-muted-foreground">За 1 000 ₽ суммарно открывается одна смена стиля, за 3 000 ₽ — постоянная. Ручные подарки учитываются отдельно. Код установки виден в «Наградах» и в уведомлениях Telegram.</p>
     <div className="flex flex-wrap items-center gap-2">
@@ -632,7 +632,10 @@ export const AdminDonationsSection: React.FC<{
   /** Открытая вкладка (управляет страница: кнопка «Заявки» на пульте). */
   tab?: DonTab
   onTab?: (t: DonTab) => void
-}> = ({ data, loading, onData, tab: tabProp, onTab }) => {
+  standalone?: boolean
+  onGrants?: () => void
+}> = ({ data, loading, onData, tab: tabProp, onTab, standalone, onGrants }) => {
+  const [grantTab, setGrantTab] = useState<GrantTab>('installation')
   const [sel, setSel] = useState<number | null>(null)
   const [campDlg, setCampDlg] = useState<{ camp: DonCampaignAdmin | null } | null>(null)
   const [donAction, setDonAction] = useState<DonationAction | null>(null)
@@ -786,12 +789,9 @@ export const AdminDonationsSection: React.FC<{
           </Button>
         }
       />
-      {data && data.campaigns.length > 0 && <div className="mt-3 flex flex-wrap items-center gap-3">
-        <Button data-open-access size="sm" onClick={()=>{
-          setTab('rewards')
-          requestAnimationFrame(()=>document.querySelector('[data-reward-access]')?.scrollIntoView({block:'center'}))
-        }}><Gift/>Выдать доступ к наградам</Button>
-        <span className="text-xs text-muted-foreground">Администраторам и другим пользователям по коду установки</span>
+      {onGrants && <div className="mt-3 flex flex-wrap items-center gap-3">
+        <Button data-open-access size="sm" variant="outline" onClick={onGrants}><Gift/>Перейти к выдаче</Button>
+        <span className="text-xs text-muted-foreground">Смена стиля ника и награды по установке или за донат</span>
       </div>}
       {data && data.campaigns.length > 1 && (
         <div className="mt-3 flex flex-wrap gap-1.5" role="tablist" aria-label="Сборы">
@@ -820,14 +820,43 @@ export const AdminDonationsSection: React.FC<{
     </LzPanel>
   )
 
+  function grantContent() {
+    if (grantTab === 'installation') return <RewardAccessPanel enabled={!data || !!data.accessControl} />
+    if (!data) return <p className="text-xs text-muted-foreground">{loading ? 'Загрузка…' : 'Обновите данные сборов'}</p>
+    if (grantTab === 'payment') {
+      if (!data.cardMinimum) return <p className="text-xs text-muted-foreground">Для выдачи за донат нужно обновить Hub.</p>
+      return <>
+        <p className="text-xs leading-relaxed text-muted-foreground">Откройте участника, чтобы выдать достижение, именной значок, карточку или одну смену стиля на стене за выбранный перевод.</p>
+        <RewardsConsole data={data} saved={apply} reward={item=>setDonAction({item,mode:'reward'})}/>
+      </>
+    }
+    if (!data.editions) return <p className="text-xs text-muted-foreground">Памятные выпуски появятся после обновления Hub.</p>
+    if (!camp) return <p className="text-xs text-muted-foreground">Сначала создайте сбор в «Пожертвованиях».</p>
+    return <>
+      {data.campaigns.length > 1 && <div className="flex flex-wrap gap-2">
+        {data.campaigns.map(c => <Button key={c.id} size="sm" variant={sel===c.id?'default':'outline'} aria-pressed={sel===c.id} onClick={()=>setSel(c.id)}>{c.title}</Button>)}
+      </div>}
+      <EditionEditor key={camp.id} data={data} camp={camp} saved={apply}/>
+    </>
+  }
+
   return (
     <div className="flex flex-col gap-3" data-tour="admin-donations">
-      {head}
-      {!data ? (
+      {!standalone && head}
+      {standalone ? (
+        <LzPanel data-grant-center className="space-y-4 p-4">
+          <LzSectionHead title="Выдача" sub="Личный стиль, доступ к коллекции, достижения и значки" />
+          <AdminTabs<GrantTab> label="Способ выдачи" value={grantTab} onChange={setGrantTab} items={[
+            {id:'installation',label:'По установке',icon:Monitor},
+            {id:'payment',label:'За донат',icon:HandHeart},
+            {id:'edition',label:'Памятные выпуски',icon:Award}
+          ]}/>
+          {grantContent()}
+        </LzPanel>
+      ) : !data ? (
         <LzPanel className="flex h-28 items-center justify-center text-[12px] text-muted-foreground">{loading ? <Loader2 className="size-4 animate-spin" /> : 'Нет данных'}</LzPanel>
       ) : !data.campaigns.length ? (
         <LzPanel className="p-4">
-          <RewardAccessPanel enabled={!!data.accessControl} />
           <EmptyState
             icon={<HandHeart />}
             title="Сборов пока нет"
@@ -876,8 +905,7 @@ export const AdminDonationsSection: React.FC<{
               { id: 'list', label: 'Пожертвования', icon: HandHeart },
               ...(data.hasClaims ? [{ id: 'claims' as const, label: 'Заявки', icon: Inbox, badge: waitN }] : []),
               { id: 'styles', label: 'Стили ников', icon: Sparkles },
-              { id: 'levels', label: 'Уровни цвета', icon: Palette },
-              {id:'rewards' as const,label:'Награды',icon:Gift}
+              { id: 'levels', label: 'Уровни цвета', icon: Palette }
             ]}
           />
 
@@ -892,9 +920,6 @@ export const AdminDonationsSection: React.FC<{
           )}
           {tab === 'claims' && <ClaimsPanel data={data} onSaved={apply} />}
           {tab === 'styles' && <StylesPanel data={data} onSaved={apply} />}
-          {tab === 'rewards' && !data.cardMinimum && <RewardAccessPanel enabled={false}/>}
-          {tab === 'rewards' && data.cardMinimum && <RewardsConsole data={data} saved={apply} reward={item=>setDonAction({item,mode:'reward'})}/>}
-          {tab === 'rewards' && camp && data.editions && <EditionEditor key={camp.id} data={data} camp={camp} saved={apply}/>}
           {tab === 'levels' && (
             <div className="space-y-2" data-tour="admin-donations-levels">
               <p className="text-[12px] text-muted-foreground">Уровень зависит от общей суммы переводов участника в этом сборе. Выберите основной цвет или введите код #rrggbb.</p>

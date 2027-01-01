@@ -4,7 +4,11 @@ import { incyPingNode } from '@renderer/utils/ipc'
 import type { Widget } from '../../../shared/widget-layout'
 import { downloadMessage } from '@renderer/utils/download-advice'
 import { AnnounceBanner } from '@renderer/components/hub/announce-banner'
-import { Dashboard, DnsWidget, EventWidget, ScenarioWidget, Shortcut, useDashboard } from '@renderer/components/home/dashboard'
+import { Dashboard, DnsWidget, EventWidget, LogShortcut, ScenarioWidget, Shortcut, useDashboard } from '@renderer/components/home/dashboard'
+import { lastGameMeasurement as game } from '@renderer/lib/game-measurement'
+import { readLast, saveSpeed, ago, fmt } from '@renderer/components/incy/speed-tile'
+import { useHubStore } from '@renderer/store/hub-store'
+import { measuredTargets, strategyDetails } from '../../../shared/strategy-check'
 import { LayoutGrid } from 'lucide-react'
 import { useLiteMode, useWindowHidden } from '@renderer/store/lite-mode'
 import React, { useEffect, useMemo, useState } from 'react'
@@ -63,7 +67,6 @@ import {
   Power,
   RotateCw,
   Route,
-  ScrollText,
   Server,
   ShieldAlert,
   Stethoscope,
@@ -249,6 +252,9 @@ const Home: React.FC = () => {
   // ---- Общие действия ----
   const [diagOpen, setDiagOpen] = useState(false)
   const [speedOpen, setSpeedOpen] = useState(false)
+  const [lastSpeed, setLastSpeed] = useState(readLast)
+  const unread = useHubStore(s => s.unread)
+  const notes = useHubStore(s => s.notes.length)
   const [appVersion, setAppVersion] = useState<string | null>(null)
   const [checkingUpdate, setCheckingUpdate] = useState(false)
   // Подписка на исходе (срок ≤ 3 дн. или трафика < 10 %) — заметно на главной.
@@ -432,12 +438,13 @@ const Home: React.FC = () => {
   const nodePing = incyNode && typeof incyNode.latencyMs === 'number' && incyNode.latencyMs > 0 ? incyNode.latencyMs : null
   // Баллы последней проверки выбранной стратегии — один запрос при открытии и после теста, без опросов.
   const [strategyReport, setStrategyReport] = useState<StrategyTestReport | null>(null)
+  const needsScore = lite ? simple.has('strategy') : layout.has('strategy') || layout.has('zapret')
   useEffect(() => {
-    if (isZapretTesting || lite) return
+    if (isZapretTesting || !needsScore) return
     zapretGetStrategyTestResults()
       .then(setStrategyReport)
       .catch(() => setStrategyReport(null))
-  }, [isZapretTesting, lite])
+  }, [isZapretTesting, needsScore])
   const strategyScore = (zapretStrategy && strategyReport?.results?.[zapretStrategy]) || null
 
   const ping = incyOn && incyNode && typeof incyNode.latencyMs === 'number' && incyNode.latencyMs > 0 ? incyNode.latencyMs : null
@@ -490,40 +497,91 @@ const Home: React.FC = () => {
     setSpeedNode(incyNode.id)
     setSpeedOpen(true)
   }
-  const tools = [
-    {
-      icon: <Gauge />,
-      title: 'Скорость интернета',
-      sub: incyOn ? 'Через подключённый VPN' : 'Напрямую, без VPN',
-      onClick: () => { setSpeedNode(undefined); setSpeedOpen(true) }
-    },
-    ...(!isLinux ? [{ icon: <Target />, title: 'Пинг до FACEIT', sub: 'Лучший узел для матча', onClick: () => navigate('/optimizer') }] : []),
-    {
-      icon: <Zap />,
-      title: 'Сменить узел',
-      sub: nodes.length ? `Серверов в подписке: ${nodes.length}` : 'Добавить подписку',
-      onClick: () => openTab('/incy','servers')
-    },
-    { icon: <ScrollText />, title: 'Логи и отчёт', sub: 'Если что-то не работает', onClick: () => navigate('/logs') }
-  ]
-
   const speedDialog = <NetSpeedDialog open={speedOpen} onClose={() => setSpeedOpen(false)}
-    vpnOn={incyOn} nodes={speedNode ? nodes : undefined} initialNodeId={speedNode} />
+    vpnOn={incyOn} nodes={speedNode ? nodes : undefined} initialNodeId={speedNode}
+    onResult={(result, id) => setLastSpeed(saveSpeed(result, id
+      ? nodes.find(n => n.id === id)?.name ?? 'через узел'
+      : result.viaVpn ? 'текущее подключение' : 'напрямую'))} />
+  const { measured, fastest } = useMemo(() => {
+    let count = 0, min = Infinity
+    for (const { latencyMs: ms } of nodes) {
+      if (ms == null || ms <= 0 || !Number.isFinite(ms)) continue
+      count++
+      min = Math.min(min, ms)
+    }
+    return { measured: count, fastest: count ? min : null }
+  }, [nodes])
+  const delay = (ms: number | null) => ms == null ? '—' : ms + ' мс'
+  const speed = (mbps: number | null) => mbps == null ? '—' : fmt(mbps) + ' Мбит/с'
+  const server = incyNode ? <span data-sensitive="node">{incyNode.name}</span> : 'Не выбран'
+  const protocol = incyNode?.protocol?.toUpperCase() ?? '—'
+  const vpn = incyOn ? 'Включён' : 'Выключен'
+  const siteData = (lite ? simple : layout).has('sites') && sites?.checked ? sites : null
+  const score = strategyScore && !strategyScore.notRun ? strategyScore : null
+  const scoreLabel = isZapretTesting ? 'Проверяю…' : score ? score.okCount + ' из ' + score.totalCount : 'Нет результата'
+  const strategyName = zapretStrategy?.replace(/\.bat$/i,'') || 'Не выбрана'
+  const checks = score ? strategyDetails(score) : []
+  const groupScore = (group: string) => {
+    if (!checks.length) return '—'
+    const hosts = measuredTargets(score?.checks).filter(([, name]) => name === group)
+    const passed = hosts.filter(([host]) => checks.some(c => c.ok && c.url === 'https://' + host))
+    return hosts.length ? passed.length + ' из ' + hosts.length : '—'
+  }
   const shortcuts = {
-    speed: <Shortcut secondary={{title: incyNode ? 'Через узел' : 'Выбрать узел', run: throughNode}} action="Измерить" detail={'Проверить скорость приёма и отдачи'} {...tools[0]} />,
-    faceit: isLinux ? null : <Shortcut secondary={{title: 'Регионы Valve', run: () => openTab('/optimizer','valve')}} action="К замерам" detail={'Сравнить задержку до игровых серверов'} {...tools[1]} />,
-    nodes: <Shortcut secondary={{title: 'Маршруты', run: () => openTab('/incy','routing')}} action="Выбрать" detail={incyNode ? <span data-sensitive="node">{incyNode.name}</span> : "Управление подписками"} {...tools[tools.length-2]} />,
-    logs: <Shortcut secondary={{title: 'В поддержку', run: () => openTab('/support','report')}} action="К журналу" detail={'Открыть журнал и сохранить отчёт'} {...tools[tools.length-1]} />,
+    speed: <Shortcut icon={<Gauge />} title="Скорость интернета" shortTitle="Скорость" action="Измерить"
+      onClick={() => { setSpeedNode(undefined); setSpeedOpen(true) }}
+      secondary={{title: incyNode ? 'Через узел' : 'Выбрать узел', run: throughNode}}
+      compact={lastSpeed ? speed(lastSpeed.down) : 'Измерить'}
+      sub={lastSpeed ? <><span className="@[320px]:hidden">{speed(lastSpeed.down)} · </span>
+        <span className="hidden @[320px]:inline">Замер · </span>{ago(lastSpeed.at)}
+        <span data-sensitive="node" className="hidden @[520px]:inline"> · {lastSpeed.via}</span></> : 'Замерить приём и отдачу'}
+      readings={lastSpeed ? [['Приём',speed(lastSpeed.down)],['Отдача',speed(lastSpeed.up)],['Пинг',delay(lastSpeed.ping)]]
+        : [['VPN',vpn],['Узел',server]]} />,
+    faceit: isLinux ? null : <Shortcut icon={<Target />} title="Пинг до FACEIT" shortTitle="FACEIT" action="К замерам"
+      onClick={() => navigate('/optimizer')} secondary={{title: 'Регионы Valve', run: () => openTab('/optimizer','valve')}}
+      compact={game ? delay(game.best ?? game.direct) : 'Сравнить пинг'}
+      sub={game ? 'Замер · ' + ago(game.at) : 'Сравнить маршруты'}
+      detail={game && !game.comparable ? 'Не хватает данных для сравнения' : 'Задержка до игрового сервера'}
+      readings={game ? [['Напрямую',delay(game.direct)],['Через узел',delay(game.best)],['Проверено узлов',game.measured]]
+        : [['Доступно узлов',nodes.length],['VPN',vpn]]} />,
+    nodes: <Shortcut icon={<Zap />} title="Сменить узел" shortTitle="Узлы" action="Выбрать"
+      onClick={() => openTab('/incy','servers')} secondary={{title: 'Маршруты', run: () => openTab('/incy','routing')}}
+      compact={nodes.length ? 'Серверов · ' + nodes.length : 'Добавить'}
+      sub={nodes.length ? server : 'Добавить подписку'} detail={incyOn ? incyMode : 'Нет подключения'}
+      readings={[['Серверов',nodes.length],['Протокол',protocol],['Пинг узла',delay(nodePing)],['С замером',measured]]} />,
+    logs: <LogShortcut secondary={{title: 'В поддержку', run: () => openTab('/support','report')}} onClick={() => navigate('/logs')} />,
     dns: <DnsWidget />,
     events: <EventWidget />,
     scenarios: <ScenarioWidget />,
-    traffic: <TrafficChip className="min-h-20 flex-wrap !rounded-2xl !border-border !bg-card/85 !p-3 [&>div:last-child]:min-w-16 @[390px]:[&>div:last-child]:h-14" t={traffic} active={tgwsOn || zapretOn || incyOn} />,
-    route: <Shortcut secondary={{title: 'Статистика', run: () => openTab('/incy','stats')}} action="Настроить" detail={incyOn ? "VPN работает · "+incyMode : "Проверить настройки маршрутизации"} icon={<Route />} title="Режим VPN" sub={incyOn ? incyMode : 'Нет подключения'} onClick={()=>openTab('/incy','routing')} />,
-    strategy: <Shortcut secondary={{title: 'Настройки', run: () => openTab('/zapret','settings')}} action="К стратегиям" detail={zapretStrategy?.replace(/\.bat$/i,"")} icon={<ZapretIcon />} title="Последняя проверка Zapret" sub={strategyScore ? strategyScore.okCount+' из '+strategyScore.totalCount : 'Нет результата'} onClick={()=>openTab('/zapret','strategies')} />,
-    network: <Shortcut secondary={{title: 'Под нагрузкой', run: () => openTab('/diagnostics','bufferbloat')}} action="Проверить" detail={"Проверка сайта, DNS и стабильности связи"} icon={<Gauge />} title="Диагностика сети" sub="Сайты и соединение" onClick={()=>navigate('/diagnostics')} />,
-    rescue: <Shortcut secondary={{title: 'Настроить DNS', run: () => navigate('/dns')}} action="Открыть" detail={"Проверить подключение и доступные исправления"} icon={<Stethoscope />} title="Восстановление" sub="Ничего не открывается?" onClick={()=>setDiagOpen(true)} />,
-    ping: <Shortcut secondary={{title: pinging ? 'Проверяю…' : incyNode ? 'Измерить' : 'Выбрать узел', run: incyNode ? () => void checkPing() : () => openTab('/incy','servers')}} action="К узлам" detail={incyNode ? <span data-sensitive="node">{incyNode.name}</span> : "Выберите сервер для проверки"} icon={<Target />} title="Пинг узла" sub={nodePing !== null && nodePing >= 0 ? 'Последний замер · '+nodePing+' мс' : 'Нет замера'} onClick={()=>openTab('/incy','servers')} />,
-    support: <Shortcut secondary={{title: 'Есть идея', run: () => openTab('/support','idea')}} action="Написать" detail={"Сообщить о проблеме или предложить идею"} icon={<Headset />} title="Поддержка" sub="Сообщения и отчёты" onClick={()=>openTab('/support','report')} />
+    traffic: <TrafficChip widget t={traffic} active={tgwsOn || zapretOn || incyOn} />,
+    route: <Shortcut icon={<Route />} title="Режим VPN" action="Настроить" sub={incyOn ? incyMode : 'Нет подключения'}
+      onClick={() => openTab('/incy','routing')} secondary={{title: 'Статистика', run: () => openTab('/incy','stats')}}
+      detail={server} readings={[[incyOn ? 'VPN' : 'Режим',incyOn ? vpn : incyMode],['Протокол',protocol],['Пинг узла',delay(nodePing)]]} />,
+    strategy: <Shortcut icon={<ZapretIcon />} title="Проверка Zapret" shortTitle="Zapret" sub={scoreLabel} action="К стратегиям"
+      onClick={() => openTab('/zapret','strategies')} secondary={{title: 'Настройки', run: () => openTab('/zapret','settings')}}
+      detail={score?.testedAt ? 'Проверено · ' + ago(score.testedAt) : undefined}
+      readings={checks.length ? [['YouTube',groupScore('YouTube')],['Discord',groupScore('Discord')],['Стратегия',strategyName]]
+        : [['Стратегия',strategyName],['Zapret',zapretOn ? 'Работает' : 'Выключен']]} />,
+    network: <Shortcut icon={<Gauge />} title="Диагностика сети" shortTitle="Диагностика" action="Проверить"
+      onClick={() => navigate('/diagnostics')} secondary={{title: 'Под нагрузкой', run: () => openTab('/diagnostics','bufferbloat')}}
+      sub={siteData ? 'Проверено сайтов · ' + siteData.checked : 'Сайты и связь'} detail="Проверка DNS, задержки и потерь пакетов"
+      readings={siteData ? [['Открываются',siteData.ok],['Частично',siteData.partial],['С ошибкой',siteData.bad]]
+        : [['Служб включено',runningCount + ' из ' + totalServices],['VPN',vpn]]} />,
+    rescue: <Shortcut icon={<Stethoscope />} title="Восстановление" shortTitle="Помощь" action="Открыть"
+      onClick={() => setDiagOpen(true)} secondary={{title: 'Настроить DNS', run: () => navigate('/dns')}}
+      compact={errNames.length ? 'Ошибок · ' + errNames.length : 'Проверить'}
+      sub={errNames.length ? 'Ошибка · ' + joinRu(errNames) : 'Ничего не открывается?'}
+      detail="Проверить подключение и выбрать исправление"
+      readings={[['Включены',joinRu(onNames) || '—'],['Отключены',joinRu(offNames.filter(n => !errNames.includes(n))) || '—'],['С ошибкой',errNames.length]]} />,
+    ping: <Shortcut icon={<Target />} title="Пинг узла" action="К узлам" compact={nodePing == null ? 'Нет замера' : delay(nodePing)}
+      onClick={() => openTab('/incy','servers')} secondary={{title: pinging ? 'Проверяю…' : incyNode ? 'Измерить' : 'Выбрать узел',
+        run: incyNode ? () => void checkPing() : () => openTab('/incy','servers')}}
+      detail={server} sub={nodePing != null ? 'Последний замер · ' + delay(nodePing) : 'Нет замера'}
+      readings={[['С замером',measured + ' из ' + nodes.length],['Минимум',delay(fastest)],['Протокол',protocol]]} />,
+    support: <Shortcut icon={<Headset />} title="Поддержка" action="Написать" sub="Сообщить о проблеме" compact="Написать"
+      onClick={() => openTab('/support','report')} secondary={{title: 'Есть идея', run: () => openTab('/support','idea')}}
+      detail="Ответ придёт в колокольчик"
+      readings={[['Уведомления',notes],['Непрочитанные',unread],['Версия',appVersion ?? '—']]} />
   }
   if (lite) {
     const controls = [
@@ -533,19 +591,20 @@ const Home: React.FC = () => {
       { name: 'INCY Proxy', path: '/incy', on: incyOn, busy: incyBusy, error: incy.state === 'error', change: toggleIncy }
     ]
     const quick: Partial<Record<Widget, React.ReactNode>> = {...shortcuts,
-      sites: <SiteStrip />,
+      sites: <SiteStrip onSummary={setSites} />,
       traffic: <div data-lite-traffic>{shortcuts.traffic}</div>,
       rescue: <div data-tour="home-rescue" className="flex flex-col [&>*]:grow">{shortcuts.rescue}</div>
     }
     for (const item of controls) {
       const key = item.path.slice(1) as Widget
-      quick[key] = <LzPanel className="flex min-h-20 flex-wrap items-center gap-2 p-3 @[360px]:gap-3 @[360px]:px-5">
+      quick[key] = <LzPanel data-quick-controls="" className="flex min-h-20 flex-wrap items-center gap-2 p-3 @[360px]:gap-3 @[360px]:px-5">
         <button type="button" className="flex flex-1 items-center gap-2 text-left font-semibold hover:text-primary" onClick={() => navigate(item.path)}>
           <span className={cn('size-2.5 rounded-full shrink-0', item.error ? 'bg-st-err' : item.busy ? 'bg-st-warn' : item.on ? 'bg-st-ok' : 'bg-muted-foreground/30')} />
           <span className="wrap-anywhere">{item.name}</span>
           <ChevronRight className="size-4 shrink-0 text-muted-foreground" />
         </button>
         <span className="text-xs text-muted-foreground">{item.locked ? 'Идёт проверка' : item.cancel ? 'Ожидание сети' : item.busy ? 'Подождите…' : item.error ? 'Ошибка' : item.on ? 'Работает' : 'Выключен'}</span>
+        <span className="hidden min-w-0 flex-1 text-xs wrap-anywhere @[490px]:block">{key === 'zapret' ? strategyName : key === 'telegram' ? 'Порт ' + (appConfig?.tgws?.port || 1443) : server}</span>
         <Button data-widget-action data-connect-accent={!item.on&&!item.cancel&&accents?.connect||undefined} className="w-full @[330px]:w-28" variant={item.on ? 'outline' : 'default'} disabled={item.locked || (item.busy && !item.cancel)}
           onClick={() => void item.change(!(item.on || item.cancel))}>
           {item.cancel ? 'Отменить' : item.on ? 'Выключить' : 'Включить'}
@@ -601,7 +660,7 @@ const Home: React.FC = () => {
           data-tour="home-status"
           tone={heroTone}
           visual={
-            <StatusRing
+            <div className="hidden @[650px]:block"><StatusRing
               size={150}
               waves
               active={hot}
@@ -620,9 +679,9 @@ const Home: React.FC = () => {
               <div className="mt-1 text-[10.5px] font-medium text-muted-foreground">
                 {runningCount === 1 ? 'служба' : 'службы'} {runningCount === 1 ? 'работает' : 'работают'}
               </div>
-            </StatusRing>
+            </StatusRing></div>
           }
-          title={hero.title}
+          title={<><span className="mr-2 text-primary @[650px]:hidden">{runningCount}/{totalServices}</span>{hero.title}</>}
           text={heroText}
           extra={
             <>
@@ -674,7 +733,7 @@ const Home: React.FC = () => {
               )}
               <StatChip
                 icon={<Stethoscope />}
-                tone={!layout.has('sites') || !sites || sites.checked === 0 ? 'off' : sites.bad > 0 ? 'off' : 'on'}
+                tone={!layout.has('sites') || !sites || sites.checked === 0 ? 'off' : sites.bad > 0 || sites.partial > 0 ? 'off' : 'on'}
                 label="Сайты"
                 value={
                   !layout.has('sites') || !sites || sites.checked === 0 ? (
@@ -717,6 +776,8 @@ const Home: React.FC = () => {
             disabled={isZapretTesting}
             cancelable={zapretWaiting}
             live={zapretStrategy ? <StrategyScore result={strategyScore} on={zapretOn} testing={isZapretTesting} /> : undefined}
+            compact={scoreLabel}
+            expanded={checks.length ? ['YouTube · ' + groupScore('YouTube'), 'Discord · ' + groupScore('Discord'), score?.testedAt ? ago(score.testedAt) : null] : undefined}
             chips={[
               ...(zapretStrategy
                 ? [{ icon: <Layers />, label: 'Стратегия', value: isLinux ? zapretStrategy.replace(/-/g, ' ').toUpperCase() : zapretStrategy.replace(/\.bat$/i, '') }]
@@ -759,6 +820,12 @@ const Home: React.FC = () => {
             checked={pending.tgws ?? tgwsOn}
             onToggle={(v) => void toggleTgws(v)}
             live={<ProxyPath port={appConfig?.tgws?.port || 1443} on={tgwsOn} />}
+            compact={'Порт ' + (appConfig?.tgws?.port || 1443)}
+            expanded={[
+              appConfig?.tgws?.routeMode === 'worker' ? 'Маршрут · свой Worker' : 'Маршрут · авто',
+              appConfig?.tgws?.viaIncy ? 'Через INCY при подключении' : null,
+              tgwsOn && tgws.startedAt ? 'Запуск · ' + new Date(tgws.startedAt).toLocaleTimeString() : null
+            ]}
             chips={[
               {
                 icon: <Package />,
@@ -789,6 +856,8 @@ const Home: React.FC = () => {
             checked={pending.incy ?? incyOn}
             onToggle={(v) => void toggleIncy(v)}
             live={nodes.length ? <PingMeter node={incyNode?.name ?? null} ping={nodePing} on={incyOn} /> : undefined}
+            compact={nodePing == null ? incyMode : 'Пинг · ' + delay(nodePing)}
+            expanded={nodes.length ? ['Протокол · ' + protocol, 'С замером · ' + measured, fastest != null ? 'Минимум · ' + delay(fastest) : null] : undefined}
             chips={[
               { icon: <Route />, label: 'Режим', value: incyMode },
               ...(nodes.length ? [{ icon: <Server />, label: 'Серверов', value: `Серверов: ${nodes.length}` }] : [])

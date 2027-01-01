@@ -23,17 +23,17 @@
  */
 import { hubDisabled } from '../utils/test-env'
 import { BrowserWindow, app, dialog, ipcMain } from 'electron'
-import { createHash, randomBytes } from 'node:crypto'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { getAppConfig } from '../config'
-import { dataDir } from '../utils/dirs'
+import { installId, installationFile } from './installation'
 import { writeFileAtomic } from '../utils/atomic-write'
 import { notifyKindEnabled, showSystemNotification } from '../utils/notifications'
-import { logToFile } from '../utils/file-logger'
+import { appLog } from '../utils/app-logger'
 import { getOnlineCount, getSavedInstallNum } from './online-counter'
-import { sessionDiagnostics, buildReport, getIspNote, maskForReport, osLabel, type BuiltReport } from './support-report'
+import { sessionDiagnostics, buildReport, getIspNote, maskForReport, maskSessionLines, readLogHistory, osLabel, type BuiltReport } from './support-report'
 import { captureThemePreview, clearSharePreview, galleryInstall, galleryList, galleryPreview, prepareShare, type ShareInput } from './theme-gallery'
 import { HUB_URL, POLL_FIRST_MS, POLL_MS, humanizeHubError, parsePending, pollDue, type HubKind, type PendingTheme } from './hub-pure'
 import {
@@ -93,26 +93,6 @@ export type HubSendResult =
   | { ok: true; code?: string; warnings?: string[] }
   | { ok: false; error: string; message: string; retryAfterSec?: number; offerSave: boolean }
 
-// ---- Идентификатор установки (тот же, что у счётчика онлайна) -----------------------------------
-
-function installId(): string {
-  const file = path.join(dataDir(), 'online-id')
-  try {
-    const v = readFileSync(file, 'utf-8').trim()
-    if (/^[0-9a-f]{32}$/.test(v)) return v
-  } catch {
-    /* создадим */
-  }
-  const id = randomBytes(16).toString('hex')
-  try {
-    mkdirSync(path.dirname(file), { recursive: true })
-    writeFileSync(file, id, 'utf-8')
-  } catch {
-    /* не сохранили — пойдёт как новая установка */
-  }
-  return id
-}
-
 async function counterEnabled(): Promise<boolean> {
   try {
     return (await getAppConfig()).onlineStats !== false
@@ -147,13 +127,14 @@ interface HubState {
 }
 
 let state: HubState | null = null
-const stateFile = (): string => path.join(dataDir(), 'hub-state.json')
+const stateFile = (): string => installationFile('hub-state.json')
 
 function loadState(): HubState {
   if (state) return state
+  const file = stateFile()
   const s: HubState = { lastShownId: 0, dismissed: [], notified: [], pendingViews: [], sentViews: [], voted: [], announces: [], notes: [], idUntil: 0, pending: [], claims: [], claimNick: '' }
   try {
-    const raw = JSON.parse(readFileSync(stateFile(), 'utf-8')) as Partial<HubState> & {
+    const raw = JSON.parse(readFileSync(file, 'utf-8')) as Partial<HubState> & {
       replies?: unknown
       notifiedId?: unknown
       announce?: unknown
@@ -188,8 +169,10 @@ function loadState(): HubState {
     s.notes = pruneNotes(s.notes)
     s.claims = pruneClaims(Array.isArray(raw.claims) ? raw.claims.map(cleanLocalClaim).filter((c): c is LocalClaim => c !== null) : [])
     s.claimNick = clip(raw.claimNick, 32).trim()
-  } catch {
-    /* первый запуск или повреждённый файл — начнём с чистого */
+  } catch (e) {
+    // Never overwrite an unreadable inbox with an empty state after a temporary I/O error.
+    if (!(e instanceof SyntaxError) && (e as NodeJS.ErrnoException).code !== 'ENOENT')
+      throw new Error('Входящие временно недоступны. Проверьте доступ к папке данных LAZEYKA.', {cause:e})
   }
   state = s
   return s
@@ -198,7 +181,6 @@ function loadState(): HubState {
 function saveState(): void {
   if (!state) return
   try {
-    mkdirSync(path.dirname(stateFile()), { recursive: true })
     writeFileAtomic(stateFile(), JSON.stringify(state))
   } catch {
     /* не критично */
@@ -222,6 +204,7 @@ function receiveCard(raw: unknown, install: string, revision: number): void {
 }
 
 function snapshot(): HubInbox {
+  const scope = cardScope(installId())
   const s = loadState()
   const current = visibleAnnounces(s.announces, []).map(a => a.poll && s.voted.includes(a.id) ? { ...a, voted:true } : a)
   const announces = current.filter(a => !s.dismissed.includes(a.id))
@@ -231,7 +214,7 @@ function snapshot(): HubInbox {
     const ballot = current.find(a => a.poll && a.id === n.id.slice(1))
     return ballot || n.title === 'Опрос' ? { ...n, ballot: ballot ?? null } : n
   })
-  return { announce: announces[0] ?? null, announces, notes, unread: unreadCount(notes), claims: s.claims, claimNick: s.claimNick, supporter: supporter && supporter.scope === cardScope(installId()) ? supporter : null }
+  return { announce: announces[0] ?? null, announces, notes, unread: unreadCount(notes), claims: s.claims, claimNick: s.claimNick, supporter: supporter && supporter.scope === scope ? supporter : null }
 }
 
 /** Окно на экране (не свёрнуто и не в трее)? */
@@ -340,7 +323,7 @@ async function hubPost(route: string, body: FormData | string, json: boolean, tr
       }
     }
   }
-  logToFile({ time: Date.now(), type: 'warn', source: 'app', payload: `Hub: сервер недоступен (${lastErr instanceof Error ? lastErr.message : String(lastErr)})` })
+  appLog('warn', `Hub: сервер недоступен (${lastErr instanceof Error ? lastErr.message : String(lastErr)})`)
   throw new NetworkError('network')
 }
 
@@ -406,10 +389,11 @@ const pollInbox = singleFlight(async (): Promise<boolean> => {
   lastPollAt = Date.now()
   try {
     const s = loadState()
-    const counter = await counterEnabled()
+    const config = await getAppConfig().catch(() => undefined)
+    const counter = !!config && config.onlineStats !== false
     // Пока тема ждёт решения, идентификатор отправляется и при выключенном счётчике:
     // человек сам отправил тему с ним, а без него решение не придёт.
-    const withId = counter || s.pending.length > 0 || s.claims.some((c) => c.status === 'wait') || Date.now() < s.idUntil
+    const withId = counter || config?.privateInbox === true || s.pending.length > 0 || s.claims.some((c) => c.status === 'wait') || Date.now() < s.idUntil
     const q = new URLSearchParams()
     if (!counter && s.pendingViews.length) {
       s.pendingViews = []
@@ -435,7 +419,8 @@ const pollInbox = singleFlight(async (): Promise<boolean> => {
     const res = await hubFetch(`${HUB_URL}/inbox?${q.toString()}`, { method: 'GET' }, INBOX_TIMEOUT_MS)
     if (!res.ok) return false
     const data = (await res.json().catch(() => null)) as { announce?: unknown; announces?: unknown; replies?: unknown; pending?: unknown; viewed?: unknown; restoredGifts?: unknown; supporter?:unknown; cardGifts?:unknown } | null
-    if (!data || typeof data !== 'object') return false
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return false
+    if (withId && cardOwner !== installId()) return false
     if (withId) receiveCard(data.supporter,cardOwner,revision)
     s.announces = parseAnnounces(data)
     const received = cleanIdList(data.viewed).filter(id => views.includes(id))
@@ -794,7 +779,7 @@ const readGifts = singleFlight(async (): Promise<GiftEntry[]> => {
   const install = installId(), revision = ++cardRequest
   const r = await hubPost('/donations/gift', JSON.stringify({ install, action: 'list', card:true }), true, 1)
   if (giftRevision !== version) return []
-  if ((!r.ok || !Array.isArray(r.gifts)) && r.error !== 'unsupported') throw new Error('Подарки недоступны')
+  if (!r.ok || !Array.isArray(r.gifts)) throw new Error('Подарки недоступны')
   if(install!==installId() || revision!==cardRequest)return giftCache?.install===installId()?giftCache.list:[]
   const list = parseGiftEntries(r.gifts)
   receiveCard(r.supporter,install,revision)
@@ -931,8 +916,11 @@ export function registerHubIpc(): void {
   handle('hub:openGifts', async (manual) => {
     if (hubDisabled()) return []
     const state = loadState()
-    // С выключенной статистикой не отправляем ID за пределами окна ответов без отдельного нажатия.
-    if (manual !== true && Date.now() >= state.idUntil && !state.claims.some(c => c.status === 'wait') && !(await counterEnabled())) return null
+    // Вне окна ответов без счётчика нужна отдельная подписка на входящие или ручной запрос.
+    if (manual !== true && Date.now() >= state.idUntil && !state.claims.some(c => c.status === 'wait')) {
+      const config = await getAppConfig().catch(() => undefined)
+      if (!config || (config.onlineStats === false && !config.privateInbox)) return null
+    }
     const linked=await linkAdminRewards().catch(()=>false)
     if (!linked && manual !== true && giftCache && giftCache.install === installId() && Date.now() < giftCache.until) return giftCache.list
     return readGifts()
@@ -950,8 +938,12 @@ export function registerHubIpc(): void {
       if (!ans.ok) return { error: clip(ans.error, 30) || 'network' }
       if (ans.saved === true) {
         receiveCard(ans.supporter,install,++cardRequest)
+        const card = ans.supporter as {owner?: unknown; cardGifts?: unknown} | undefined
+        if (card?.owner === install && Array.isArray(card.cardGifts)) {
+          giftCache = { install, list: parseGiftEntries(card.cardGifts), until: Date.now() + 10 * 60_000 }
+        }
         broadcastInbox()
-        if(!ans.personal)invalidateDonations()
+        invalidateDonations(ans.personal === true)
         return { saved: true, personal:ans.personal===true }
       }
       if (!ans.nick || style) return { error: 'network' }
@@ -967,9 +959,10 @@ export function registerHubIpc(): void {
     broadcastInbox()
     return snapshot()
   })
-  handle('hub:maskSessionReport', (text) => {
+  handle('hub:logHistory', readLogHistory)
+  handle('hub:maskSessionReport', (text, selectionOnly) => {
     if (typeof text !== 'string' || text.length > 1_500_000) throw new Error('Слишком большой журнал сеанса')
-    return maskForReport(text + '\n' + sessionDiagnostics())
+    return maskSessionLines(selectionOnly === true ? text : text + '\n' + sessionDiagnostics())
   })
   handle('hub:buildReport', async (full, lines) => {
     // Без аргумента (старое окно) — полный отчёт, как раньше.

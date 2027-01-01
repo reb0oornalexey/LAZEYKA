@@ -449,6 +449,7 @@ export const previewEdition=(draft:EditionDraft):Promise<{proof:string;eligible:
 export const issueEdition=(draft:EditionDraft,proof:string):Promise<DonationsAdmin>=>invoke('hubAdmin:edition',draft,proof)
 export type Honor = 3 | 4 | 5 | 6 | 7
 export interface RewardAccess {
+  picks?: string[]
   honor?: Honor | 0
   styleMode?: 0|1|2
   styleVersion?:number
@@ -470,6 +471,8 @@ export interface RewardTarget {
 }
 export const rewardAdmins=(): Promise<RewardTarget[]> => invoke('hubAdmin:rewardAccess','admins')
 export const findRewardTarget=(query:string): Promise<RewardTarget> => invoke('hubAdmin:rewardAccess','find',{query})
+export const setRewardPick=(access:RewardAccess,key:string,add:boolean):Promise<RewardAccess> =>
+  invoke('hubAdmin:rewardAccess','pick',{person:access.person,...(access.pendingId?{pendingId:access.pendingId}:{}),version:access.version,key,add})
 export const setStyleGrant=(access:RewardAccess,mode:0|1|2):Promise<RewardAccess> =>
   invoke('hubAdmin:rewardAccess','style',{person:access.person,...(access.pendingId?{pendingId:access.pendingId}:{}),mode,styleVersion:access.styleVersion})
 export const setRewardAccess=(access:RewardAccess,mode:'all'|'collection'|'off'|Honor):Promise<RewardAccess> =>

@@ -13,6 +13,7 @@ import { AdminAnnounceSection } from '@renderer/components/hub/admin-announce'
 import { AdminDonationsSection, type DonTab } from '@renderer/components/hub/admin-donations'
 import { AdminWarnSection, type WarnTab } from '@renderer/components/hub/admin-warn'
 import { AdminReports } from '@renderer/components/hub/admin-reports'
+import { AdminMessages } from '@renderer/components/hub/admin-message'
 import { AdminCloudflarePanel, AdminStatsPanel, cfMaxPct, share20 } from '@renderer/components/hub/admin-stats'
 import { AdminNav, isAdminTab, type AdminNavStatus, type AdminTab } from '@renderer/components/hub/admin-nav'
 import { AdminHero } from '@renderer/components/hub/admin-hero'
@@ -175,6 +176,11 @@ const Admin: React.FC = () => {
   }
 
   const nav: Partial<Record<AdminTab, AdminNavStatus>> = {
+    rewards: { text: 'стиль ника и награды', tone: 'off' },
+    messages: { text: 'по номеру или коду', tone: 'off' },
+    reports: stats?.pendingReports
+      ? { text: 'без ответа', tone: 'warn', badge: stats.pendingReports }
+      : { text: 'обращения за 60 дней', tone: 'off' },
     overview: { text: claimsWait ? 'есть что решить' : 'главное на одном экране', tone: claimsWait ? 'warn' : 'on' },
     polls: { text: pollN ? 'активных ' + pollN : 'создание и итоги', tone: pollN ? 'on' : 'off' },
     announce: annN == null ? { text: loading ? 'загружаю…' : 'нет данных', tone: 'off' } : { text: annN ? `показываются ${annN}` : 'сейчас нет', tone: annN ? 'on' : 'off' },
@@ -222,14 +228,22 @@ const Admin: React.FC = () => {
     case 'announce':
       body = <AdminAnnounceSection who={who} loading={loading} onChanged={() => void load()} onWho={setWho} focusKey={focusNew} />
       break
+    case 'rewards':
+      body = <AdminDonationsSection key="grants" data={don} loading={loading} onData={setDon} standalone />
+      break
     case 'donations':
-      body = <AdminDonationsSection data={don} loading={loading} onData={setDon} tab={donTab} onTab={setDonTab} />
+      body = <AdminDonationsSection key="donations" data={don} loading={loading} onData={setDon} tab={donTab} onTab={setDonTab} onGrants={() => open('rewards')} />
       break
     case 'warn':
       body = <AdminWarnSection key={`warn-${rk}`} tab={warnTab} onTab={setWarnTab} warns={warns} onWarns={setWarns} />
       break
+    case 'messages':
+      body = <AdminMessages />
+      break
     case 'reports':
-      body = <AdminReports />
+      body = <AdminReports tracking={stats?.pendingReports != null} onAnswered={() => setStats(prev =>
+        prev?.pendingReports ? {...prev, pendingReports: prev.pendingReports - 1} : prev
+      )} />
       break
     case 'stats':
       body = <AdminStatsPanel stats={stats} loading={loading} />

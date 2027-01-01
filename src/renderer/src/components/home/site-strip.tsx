@@ -160,7 +160,7 @@ export const SiteStrip: React.FC<{ onSummary?: (s: SiteSummary) => void }> = ({ 
     onSummary({
       ok: checked.filter((r) => r.state === 'ok' || r.state === 'slow').length,
       partial: checked.filter((r) => r.state === 'partial').length,
-      bad: checked.filter((r) => r.state !== 'ok').length,
+      bad: checked.filter((r) => !['ok','slow','partial'].includes(r.state)).length,
       checked: checked.length,
       total: SERVICE_META.length
     })
@@ -214,9 +214,10 @@ export const SiteStrip: React.FC<{ onSummary?: (s: SiteSummary) => void }> = ({ 
                     <span className={cn('block truncate text-[12.5px] font-semibold leading-tight', t.muted ? 'text-muted-foreground' : 'text-foreground')}>
                       {m.name}
                     </span>
-                    {(
-                      <span className={cn(m.id==='github'?'block text-[10.5px] leading-tight':'block truncate text-[10.5px] leading-tight', t.text)}>{!r && at ? 'Нет данных' : r?.note || t.label}</span>
-                    )}
+                    <span className={cn('block text-[10.5px] leading-tight wrap-anywhere', t.text)}>
+                      <span className="@[920px]:hidden">{!r && at ? 'Нет данных' : t.label}</span>
+                      <span className="hidden @[920px]:inline">{!r && at ? 'Нет данных' : r?.note || t.label}</span>
+                    </span>
                   </span>
                 </button>
               </TooltipTrigger>

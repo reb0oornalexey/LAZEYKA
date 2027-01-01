@@ -98,6 +98,7 @@ export interface HotspotInfo {
 }
 
 export const lanCheckYouTubeProxy = (): Promise<{ label: string; ok: boolean; detail: string }[]> => invoke('lan:checkYouTubeProxy')
+export const lanActivity = (): Promise<ReturnType<typeof import('../../../main/core/lan-diagnostics').lanDiagnostics.snapshot>> => invoke('lan:activity')
 export const lanGetState = (): Promise<LanState> => invoke('lan:getState')
 export const lanSetEnabled = (on: boolean): Promise<LanState> => invoke('lan:setEnabled', on)
 export const lanSetSettings = (patch: Partial<LanSettings>): Promise<LanState> => invoke('lan:setSettings', patch)

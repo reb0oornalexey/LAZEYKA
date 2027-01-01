@@ -33,6 +33,7 @@ function RewardTour() {
   const streaming = useStreamerStore(s=>s.state?.active)
   const unlocked = useHubStore(s=>!!s.supporter?.unlocked) && !streaming
   const minimum = useHubStore(s => s.supporter?.minimum)
+  const total = useHubStore(s => s.supporter?.total ?? 0)
   const [amount, setAmount] = useState<number>()
   useEffect(() => {
     if (minimum) return
@@ -51,7 +52,11 @@ function RewardTour() {
 
     </div>
     <p className="text-[13px] font-bold text-primary" data-tour-reward-limit>
-      {unlocked ? 'Ваша коллекция уже открыта' : limit ? 'Награды за поддержку от ' + money(limit) + ' в сумме' : 'Порог поддержки смотрите в разделе «Награды»'}
+      {unlocked ? 'Ваша коллекция уже открыта' :
+        !limit ? 'Условия открытия — в разделе «Награды»' :
+        !streaming && total > 0 && total < limit
+          ? 'До открытия осталось ' + money(limit - total) + ' из ' + money(limit)
+          : 'Награды за поддержку от ' + money(limit) + ' в сумме'}
     </p>
   </>
 }
@@ -371,9 +376,9 @@ export default function FeatureTour(): React.ReactElement | null {
             <X className="size-4" />
           </button>
         </div>
-        <div className="text-[15px] font-black tracking-tight">{step.title}</div>
+        <div className="text-[15px] font-black tracking-tight">{step.nickPreview && rewarded ? 'Спасибо за поддержку LAZEYKA!' : step.title}</div>
         {step.nickPreview && <RewardTour />}
-        <p className="mt-1 text-[13px] leading-relaxed text-muted-foreground">{step.nickPreview && rewarded ? 'Спасибо, что вы с нами! Выберите иллюстрированную нашивку для ника и добавьте до трёх значков. Планируем пополнять коллекцию новыми наградами и вариантами оформления.' : step.text}</p>
+        <p className="mt-1 text-[13px] leading-relaxed text-muted-foreground">{step.nickPreview && rewarded ? 'Выберите нашивку для ника и добавьте до трёх значков. Если ждёте новый подарок, нажмите «Обновить награды» в своей коллекции.' : step.text}</p>
         {step.nickPreview && (
           <div className="mt-3 flex flex-wrap gap-1.5">
             <Button size="sm" className="flex-1 px-2" onClick={() => {
@@ -387,7 +392,7 @@ export default function FeatureTour(): React.ReactElement | null {
               navigate('/support', {replace: true})
               scrollToDonations()
             }}>
-              Посмотреть сбор
+              Поддержать проект
             </Button>}
           </div>
         )}

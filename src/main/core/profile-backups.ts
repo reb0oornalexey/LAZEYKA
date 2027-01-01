@@ -248,6 +248,7 @@ const titles: Record<string, string> = {
   backupLimit: 'Лимит копий',
   windowAlwaysOnTop: 'Поверх других окон',
   onlineStats: 'Статистика онлайна',
+  privateInbox: 'Личные уведомления без счётчика',
   launchTelegram: 'Запуск Telegram',
   launchDiscord: 'Запуск Discord',
   tgws: 'Прокси Telegram',

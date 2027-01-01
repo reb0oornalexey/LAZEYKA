@@ -10,12 +10,12 @@
  */
 import { isTestEnvironment } from '../utils/test-env'
 import { BrowserWindow } from 'electron'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import path from 'node:path'
-import { randomBytes } from 'node:crypto'
+import { existsSync, readFileSync } from 'node:fs'
+import { writeFileAtomic } from '../utils/atomic-write'
+import { installId, installationFile, InstallationError } from './installation'
 import { dataDir } from '../utils/dirs'
 import { getAppConfig } from '../config'
-import { logToFile } from '../utils/file-logger'
+import { appLog } from '../utils/app-logger'
 
 /**
  * Адрес развёрнутого счётчика (README в cloudflare/online-counter).
@@ -33,7 +33,7 @@ let zapretHintDone = false
 let failures = 0
 
 function numFile(): string {
-  return path.join(dataDir(), 'online-num')
+  return installationFile('online-num')
 }
 
 /** Номер установки, сохранённый с прошлых запусков (виден до первой отметки сессии). */
@@ -48,29 +48,10 @@ function savedNum(): number | undefined {
 
 function saveNum(n: number): void {
   try {
-    mkdirSync(path.dirname(numFile()), { recursive: true })
-    writeFileSync(numFile(), String(n), 'utf-8')
+    writeFileAtomic(numFile(), String(n))
   } catch {
     /* не критично */
   }
-}
-
-function installId(): string {
-  const file = path.join(dataDir(), 'online-id')
-  try {
-    const v = readFileSync(file, 'utf-8').trim()
-    if (/^[0-9a-f]{32}$/.test(v)) return v
-  } catch {
-    /* создадим */
-  }
-  const id = randomBytes(16).toString('hex')
-  try {
-    mkdirSync(path.dirname(file), { recursive: true })
-    writeFileSync(file, id, 'utf-8')
-  } catch {
-    /* не сохранили — посчитаемся новым ID, не страшно */
-  }
-  return id
 }
 
 function broadcast(): void {
@@ -135,7 +116,9 @@ async function ping(): Promise<boolean> {
     return true
   }
   try {
-    const data = await postPing(`${ONLINE_COUNTER_URL.replace(/\/+$/, '')}/ping`, JSON.stringify({ id: installId() }))
+    const id = installId()
+    const data = await postPing(`${ONLINE_COUNTER_URL.replace(/\/+$/, '')}/ping`, JSON.stringify({ id }))
+    if (installId() !== id) return false
     const online = count(data?.online)
     if (data && online !== undefined) {
       lastOnline = {
@@ -170,15 +153,11 @@ async function ping(): Promise<boolean> {
     }
     const answered = Boolean((e as { serverAnswered?: boolean } | null)?.serverAnswered)
     const cause = e instanceof Error && (e as Error & { cause?: { code?: string } }).cause?.code
-    logToFile({
-      time: Date.now(),
-      type: 'warn',
-      source: 'app',
-      payload: `счётчик онлайна недоступен: ${e instanceof Error ? e.message : String(e)}${cause ? ` (${cause})` : ''}` +
+    appLog('warn', `счётчик онлайна недоступен: ${e instanceof Error ? e.message : String(e)}${cause ? ` (${cause})` : ''}` +
         (failures <= 3 ? ' — повтор через минуту' : '')
-    })
+    )
     // Подсказка Zapret нужна, только если до сервера не достучаться: на ответ «занят» не перезапускаем Zapret.
-    if (!answered) void hintZapret()
+    if (!answered && !(e instanceof InstallationError)) void hintZapret()
     return false
   }
 }

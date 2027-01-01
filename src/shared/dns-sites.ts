@@ -13,7 +13,7 @@ export const dnsSites = [
 ] as const
 export const defaultDnsSites = ['chatgpt', 'claude', 'gemini']
 export const customSiteLimit = 10
-export type DnsSelection = { enabled: string[]; custom: string[] }
+export type DnsSelection = { enabled: string[]; custom: string[]; includePlain?: boolean }
 export const dnsSelectionKey = 'lazeyka.dns.sites.v1'
 
 /** Сохраняем только имя сайта. Пути, параметры и фрагменты никогда не передаются. */
@@ -64,5 +64,5 @@ export function normalizeSelection(input: unknown): DnsSelection {
     ids.add(site)
   }
   if (x.enabled.some((id) => !ids.has(id))) throw new Error('Неизвестный сервис')
-  return { enabled: [...new Set(x.enabled)], custom }
+  return { enabled: [...new Set(x.enabled)], custom, ...(x.includePlain === true ? {includePlain:true} : {}) }
 }

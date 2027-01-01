@@ -169,7 +169,6 @@ export function redactConnectionLinks(line: string): string {
  */
 export function maskLogLine(line: string, opts: MaskOptions = {}): string {
   let t = redactConnectionLinks(String(line ?? ''))
-  if (t.length > 600) t = t.slice(0, 600) + '…'
   const m = /^((?:\d{4}-\d\d-\d\d )?\d{2}:\d{2}:\d{2} \[[a-z]+\] \[)([a-z]+)(\] )/.exec(t)
   const source = m?.[2] ?? ''
   t = t.replace(/«[^»\n]*»/g, '«***»')
@@ -181,7 +180,9 @@ export function maskLogLine(line: string, opts: MaskOptions = {}): string {
     const body = t.slice(head.length)
     t = head + body.replace(HOST_RE, (h) => (SAFE_HOST_RE.test(h) || /^\d+(\.\d+)+$/.test(h) || /\.(exe|dll|json|log|txt|dat|conf|yaml|yml|zip|bat)$/i.test(h) ? h : '***'))
   }
-  return maskText(t, opts)
+  // Redact the entire value first so a length limit cannot expose half a key.
+  t = maskText(t, opts)
+  return t.length > 600 ? t.slice(0, 600) + '…' : t
 }
 
 // ---- Ошибки сервера ----------------------------------------------------------------

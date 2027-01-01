@@ -5,6 +5,7 @@ import React, { useEffect, useState } from 'react'
 import { Button } from '@renderer/components/ui/button'
 import { giftStyle, emojiOk, type GiftResult } from '@renderer/utils/hub-donations-api'
 import { NickContrast } from './nick-contrast'
+import { PersonalSignaturePreview, PersonalSignatureSaved } from './supporter'
 import { NickEditor, activeDecor, toStyle, asSave, type Form } from './nick-editor'
 
 const messages: Record<string, string> = {
@@ -122,7 +123,7 @@ function GiftEditor({
       <>
         {!result.personal && wall}
         <p role="status" className="text-st-ok-text">
-          {result.personal?'Личный ник сохранён. Выберите места для показа в разделе «Награды».':'Стиль сохранён. Теперь он виден на стене благодарностей.'}
+          {result.personal?<PersonalSignatureSaved/>:'Стиль сохранён. Теперь он виден на стене благодарностей.'}
         </p>
       </>
     )
@@ -204,6 +205,7 @@ function GiftEditor({
       </label>}
       <NickEditor
         f={form}
+        personalPreview={result.personal ? PersonalSignaturePreview : undefined}
         change={(f) => {
           drafts.set(id, f)
           setForm(f)

@@ -19,21 +19,21 @@ interface LastSpeed {
   error?: string
 }
 
-function readLast(): LastSpeed | null {
+export function readLast(): LastSpeed | null {
   try {
     const v = JSON.parse(localStorage.getItem(LAST_KEY) ?? 'null') as LastSpeed | null
-    return v && typeof v.at === 'number' ? v : null
+    return v && Number.isFinite(v.at) && typeof v.via==='string' && [v.up,v.down,v.ping].every(n=>n==null || Number.isFinite(n)) ? v : null
   } catch {
     return null
   }
 }
 
-function fmt(v: number | null): string {
+export function fmt(v: number | null): string {
   if (v == null) return '—'
   return (v >= 100 ? String(Math.round(v)) : v.toFixed(1)).replace('.', ',')
 }
 
-function ago(at: number): string {
+export function ago(at: number): string {
   const min = Math.round((Date.now() - at) / 60000)
   if (min < 1) return 'только что'
   if (min < 60) return `${min} мин назад`
@@ -46,6 +46,12 @@ function ago(at: number): string {
  * Тест скорости на Главной INCY: итог последнего замера крупно и одна кнопка.
  * Само окно замера — то же, что на главной программы (NetSpeedDialog).
  */
+export function saveSpeed(r: NetSpeedResult, via: string): LastSpeed {
+  const value = {at: Date.now(),down:r.downloadMbps,up:r.uploadMbps,ping:r.pingMs,via,error:r.error}
+  try { localStorage.setItem(LAST_KEY,JSON.stringify(value)) } catch { /* local storage unavailable */ }
+  return value
+}
+
 export const SpeedTile: React.FC<{
   nodes: IncyNode[]
   vpnOn: boolean
@@ -59,20 +65,7 @@ export const SpeedTile: React.FC<{
 
   const onResult = useCallback(
     (r: NetSpeedResult, nodeId: string): void => {
-      const v: LastSpeed = {
-        at: Date.now(),
-        down: r.downloadMbps,
-        up: r.uploadMbps,
-        ping: r.pingMs,
-        via: nodeId ? nodeLabel(nodeId) : r.viaVpn ? 'текущее подключение' : 'напрямую',
-        error: r.error
-      }
-      setLast(v)
-      try {
-        localStorage.setItem(LAST_KEY, JSON.stringify(v))
-      } catch {
-        /* noop */
-      }
+      setLast(saveSpeed(r, nodeId ? nodeLabel(nodeId) : r.viaVpn ? 'текущее подключение' : 'напрямую'))
     },
     [nodeLabel]
   )

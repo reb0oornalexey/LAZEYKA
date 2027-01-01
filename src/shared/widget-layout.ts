@@ -29,7 +29,8 @@ export type Slot = {
   align?: 'center' | 'right' | 'left'
   inset?: number
   padding?: number
-  actions?: 'left' | 'right'
+  actions?: 'left' | 'right' | 'top' | 'bottom'
+  actionX?: number
   position?: { x: number; y: number }
 }
 export const liteLayoutKey = 'lazeyka.home.lite-layout.v1'
@@ -97,7 +98,9 @@ export function normalizeLayout(value: unknown, linux: boolean): Slot[] {
               }
             }
           : {}),
-        ...(slot.actions === 'left' ? { actions: 'left' as const } : {}),
+        ...(slot.actions === 'top' || slot.actions === 'bottom'
+          ? { actions: slot.actions, actionX: Number.isFinite(slot.actionX) ? Math.min(100, Math.max(0, Math.round(slot.actionX))) : 50 }
+          : slot.actions === 'left' ? { actions: 'left' as const } : {}),
         ...(slot.align === 'center' || slot.align === 'right' ? { align: slot.align } : {}),
         ...(Number.isFinite(slot.inset) && slot.inset > 0 && slot.inset < 12
           ? { inset: slot.inset }

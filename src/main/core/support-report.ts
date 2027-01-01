@@ -7,7 +7,7 @@ import { diagnosticSummary,limitReport } from './diagnostic-summary'
  * сервера INCY в отчёт не попадают. Отправляет отчёт только сама кнопка
  * «Отправить» в окне предпросмотра.
  */
-import { groupEvents, parseLogRecord, recentProblems } from '../../shared/log-events'
+import { groupEvents, parseLogRecord, recentProblems, groupOf, logNames, describeEvent } from '../../shared/log-events'
 import { app } from 'electron'
 import os from 'node:os'
 import path from 'node:path'
@@ -220,19 +220,54 @@ async function tailOfFile(file: string, lines: number): Promise<string[]> {
   }
 }
 
+// Fixed location, bounded reads, on demand only. Never accept a path over IPC.
+async function journalFiles(): Promise<string[]> {
+  const dir = logDir()
+  if (!existsSync(dir)) return []
+  return (await readdir(dir, { withFileTypes: true }))
+    .filter(f => f.isFile() && /^\d{4}-\d{2}-\d{2}\.log$/.test(f.name))
+    .map(f => f.name).sort().reverse().slice(0, 3)
+}
+
+export async function readLogHistory(): Promise<ControllerLog[]> {
+  await flushLogsNow()
+  const rows: ControllerLog[] = []
+  const opts = maskOptions()
+  for (const file of await journalFiles()) {
+    const lines = await tailOfFile(path.join(logDir(), file), 6000)
+    for (let i = lines.length - 1; i >= 0; i--) {
+      if (isRoutineTelegramRecord(lines[i])) continue
+      const line = file.slice(0, 10) + ' ' + lines[i]
+      const record = parseLogRecord(maskLogLine(line, opts))
+      if (record) rows.push(record)
+      if (rows.length === 2000) return rows.reverse()
+    }
+  }
+  return rows.reverse()
+}
+
+export function maskSessionLines(text: string): string {
+  const opts = maskOptions()
+  return text.split('\n').map(line =>
+    /^(?:\d{4}-\d\d-\d\d )?\d\d:\d\d:\d\d \[\w+\] \[\w+\] /.test(line)
+      ? maskLogLine(line, opts)
+      : maskText(line, opts)
+  ).join('\n')
+}
+
 async function logSection(limit: number): Promise<string[]> {
   const out: string[] = [`== Лог (последние ~${limit} строк) ==`]
   try {
     await flushLogsNow()
     const dir = logDir()
     if (!existsSync(dir)) return [...out, 'Папка логов не найдена.']
-    const files = (await readdir(dir)).filter((f) => /^\d{4}-\d{2}-\d{2}\.log$/.test(f)).sort().reverse()
+    const files = await journalFiles()
     if (!files.length) return [...out, 'Файлов лога нет.']
     // Search farther back for failures than for routine context. A burst of
     // normal events should not push the most recent error out of the report.
     const history: string[] = []
     const collected: string[] = []
-    for (const f of files.slice(0, 3)) {
+    for (const f of files) {
       const remaining = limit - collected.length
       const chunk = (await tailOfFile(path.join(dir, f), limit * 3))
         .filter(line => !isRoutineTelegramRecord(line))
@@ -248,10 +283,27 @@ async function logSection(limit: number): Promise<string[]> {
     const summary = recentProblems(incidents).map(e => {
       const date = new Date(e.time)
       const stamp = date.toLocaleTimeString('ru-RU', { hour12: false })
-      const detail = maskLogLine(stamp + ' [' + e.type + '] [' + e.source + '] ' + e.payload, opts)
-      return date.toLocaleDateString('ru-RU') + ' ' + detail + (e.count > 1 ? ' × ' + e.count : '')
+      const prefix = stamp + ' [' + e.type + '] [' + e.source + '] '
+      const detail = maskLogLine(prefix + e.payload, opts)
+      const payload = detail.slice(prefix.length)
+      const label = describeEvent({ ...e, payload })
+      const title = label && label !== payload ? ' · ' + label : ''
+      return date.toLocaleDateString('ru-RU') + ' · ' + logNames[groupOf(e)] + title + ' · ' + detail + (e.count > 1 ? ' × ' + e.count : '')
     })
+    const sources = new Map<string, { errors: number; warnings: number }>()
+    for (const event of incidents) {
+      if (event.type !== 'error' && event.type !== 'warn') continue
+      const name = logNames[groupOf(event)]
+      const counts = sources.get(name) ?? { errors: 0, warnings: 0 }
+      if (event.type === 'error') counts.errors++
+      else counts.warnings++
+      sources.set(name, counts)
+    }
+    const bySource = [...sources].sort((a,b) => b[1].errors - a[1].errors || b[1].warnings - a[1].warnings)
     out.unshift('== Последние ошибки и предупреждения в журнале ==',
+      ...(bySource.length ? ['В последних файлах после объединения повторов, проверено строк ' + history.length,
+        ...bySource.map(([name, counts]) => name + ' · ошибок ' + counts.errors + ' · предупреждений ' + counts.warnings),
+        'Последние примеры по источникам'] : []),
       ...(summary.length ? summary : ['В выбранном фрагменте нет записей с уровнем error или warn.']), '')
     out[out.length - 1] = `== Лог (собрано ${collected.length} строк, лимит ${limit}) ==`
     out.push(...collected.map((l) => maskLogLine(l, opts)))

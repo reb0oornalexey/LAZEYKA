@@ -122,8 +122,10 @@ export function NickEditor({
   f,
   change,
   levels,
+  personalPreview: Preview = React.Fragment,
   level
 }: {
+  personalPreview?: React.ComponentType<{children:React.ReactNode}>
   f: Form
   change: (v: Form) => void
   levels: DonLevel[]
@@ -144,14 +146,14 @@ export function NickEditor({
       <div className="nick-preview isolate flex flex-col items-center gap-2 overflow-hidden rounded-xl border border-primary/20 bg-black/50 px-4 py-4">
         <LandscapeArt theme={landscapes[2]}/>
         <span className="text-[11px] font-medium text-white/85">
-          На стене благодарностей
+          {Preview === React.Fragment ? 'На стене благодарностей' : 'На личной карточке'}
         </span>
-        <DonorChip
+        <Preview><DonorChip
           nick={f.nick.trim() || 'Ник'}
           levels={levels}
           level={level}
           st={toStyle({ ...f, emoji: emojiOk(f.emoji) ? f.emoji.trim() : null })}
-        />
+        /></Preview>
       </div>
       <NickContrast nick={f.nick.trim() || 'Ник'} levels={levels} level={level}
         st={toStyle({ ...f, emoji: emojiOk(f.emoji) ? f.emoji.trim() : null })} />

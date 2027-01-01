@@ -8,6 +8,7 @@ import {
   type DnsSelection
 } from '../../../shared/dns-sites'
 import { Input } from './ui/input'
+import { Switch } from './ui/switch'
 import { ServiceIcon } from './service-icons'
 import React, { useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
@@ -54,7 +55,7 @@ const AiDnsCheckCard: React.FC = () => {
   const cancelled = useRef(false)
   const active = useRef(false)
   const [running, setRunning] = useState(false)
-  const [providers, setProviders] = useState<{ id: string; name: string }[]>([])
+  const [providers, setProviders] = useState<AiDnsResult['providers']>([])
   const [services, setServices] = useState<{ id: string; name: string }[]>([])
   const [cells, setCells] = useState<Record<string, CellView>>({})
   const [result, setResult] = useState<AiDnsResult | null>(null)
@@ -75,6 +76,7 @@ const AiDnsCheckCard: React.FC = () => {
   )
   const change = (next: DnsSelection) => {
     if (running || applying) return
+    next = {includePlain: selection.includePlain, ...next}
     setSelection(next)
     setError('')
     setProviders([])
@@ -200,7 +202,7 @@ const AiDnsCheckCard: React.FC = () => {
     <LzPanel data-tour="dns-ai-check" tone={best ? 'on' : 'off'} glow={8} className="p-4">
       <LzSectionHead
         title="Какие сайты проверить"
-        hint="Каждый сервер с DoH получает запрос адреса сайта. Затем LAZEYKA проверяет HTTPS по полученному IPv4. Используется текущая сеть, включая работающий VPN. Вход в аккаунт, игры и воспроизведение видео не проверяются."
+        hint="Сначала каждый сервер получает запрос адреса сайта. Затем LAZEYKA проверяет HTTPS по полученному IPv4. Используется текущая сеть, включая работающий VPN. Вход в аккаунт, игры и воспроизведение видео не проверяются."
         sub="Выбор сохраняется на этом устройстве. Проверка не меняет системный DNS."
         right={
           <Button
@@ -217,6 +219,13 @@ const AiDnsCheckCard: React.FC = () => {
         }
       />
       <fieldset disabled={running || applying} className="mt-4 min-w-0 space-y-3">
+        <label className="flex cursor-pointer items-center justify-between gap-4 rounded-xl border border-border bg-muted/20 px-3 py-2">
+          <span className="text-xs font-semibold">Включить серверы без DoH
+            <span className="mt-1 block font-normal leading-relaxed text-muted-foreground">Обычный DNS передаёт домены без шифрования. Проверяем только основной публичный IPv4. При сбое DoH на обычный DNS не переключаемся.</span>
+          </span>
+          <Switch aria-label="Включить серверы без DoH" checked={!!selection.includePlain}
+            onCheckedChange={includePlain=>change({...selection,includePlain})}/>
+        </label>
         <div className="flex flex-wrap items-center gap-1.5">
           {(
             [
@@ -353,7 +362,7 @@ const AiDnsCheckCard: React.FC = () => {
           )}
           <p className="text-[11.5px] leading-relaxed text-muted-foreground">
             Проверяется главная страница по HTTPS. Из ссылки сохраняется только домен. При запуске
-            он отправится каждому DNS-серверу с DoH.
+            он отправится {selection.includePlain ? 'серверам DoH и обычным DNS из списка.' : 'только серверам с DoH.'}
           </p>
         </div>
       </fieldset>
@@ -418,7 +427,9 @@ const AiDnsCheckCard: React.FC = () => {
                         : 'bg-card text-foreground'
                     )}
                   >
-                    <span className="truncate">{p.name}</span>
+                    <span className="min-w-0 truncate" title={p.name + ' · ' + p.transport}>{p.name}
+                      <span className="block truncate text-[11px] font-normal text-muted-foreground">{p.transport}</span>
+                    </span>
                     {isBest && (
                       <span className="shrink-0 rounded-md bg-primary px-1.5 py-px text-[10px] font-bold text-primary-foreground">
                         лучший

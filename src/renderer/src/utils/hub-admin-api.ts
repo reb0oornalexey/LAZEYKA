@@ -22,6 +22,7 @@ export interface AdminState {
 }
 
 export interface AdminReport {
+  answered?: number | null
   id: number
   label: string
   at: number
@@ -35,8 +36,10 @@ export interface AdminReport {
   hasFile: boolean
 }
 
-export const adminReports = (before?: number): Promise<AdminReport[]> => invoke('hubAdmin:reports', before)
+export const adminReports = (before?: number, pending = false): Promise<AdminReport[]> => invoke('hubAdmin:reports', before, pending)
 export const adminReportFile = (id: number): Promise<string> => invoke('hubAdmin:reportFile', id)
+export const adminMessage = (person: number, prefix: string, text: string, nonce: string): Promise<number> =>
+  invoke('hubAdmin:message', person, prefix, text, nonce)
 export const adminReportReply = (id: number, text: string, nonce: string): Promise<number> =>
   invoke('hubAdmin:reportReply', id, text, nonce)
 
@@ -104,6 +107,7 @@ export interface AdminStats {
   theme: number
   idea: number
   pendingThemes: number
+  pendingReports?: number
   banned: number
   newSincePrev: number | null
   /** Старый Hub этого блока не присылает. */

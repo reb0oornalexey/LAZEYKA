@@ -411,8 +411,22 @@ export function getServicesReport(force = false): Promise<ServicesReport> {
       const rep: ServicesReport = { at: cache.at, results, cached: false }
       noteServiceResults(rep)
       const other = results.filter(r => r.state !== 'ok')
-      appLog('info', '[Диагностика] Сервисы · проверено ' + results.length +
-        (other.length ? ' · требуют внимания ' + other.map(r => r.id).join(', ') : ' · все ответили'))
+      const labels: Record<TileState, string> = {
+        ok: 'ответ получен', slow: 'медленно', down: 'нет ответа', partial: 'частичный ответ',
+        region: 'ограничение региона', unchecked: 'нет данных'
+      }
+      const summary = other.map(r => {
+        const missing = r.points.filter(p => p.state === 'down').map(p => p.label)
+        const uncertain = r.points.filter(p => p.state === 'unverified').map(p => p.label)
+        return [
+          r.name + (r.via === 'proxy' ? ' через прокси' : '') + ' — ' + labels[r.state],
+          missing.length && 'без ответа ' + missing.join(', '),
+          uncertain.length && 'нужна проверка ' + uncertain.join(', ')
+        ].filter(Boolean).join(' · ')
+      })
+      const failed = other.some(r => r.state === 'down' || r.points.some(p => p.state === 'down'))
+      appLog(failed ? 'warn' : 'info', '[Диагностика] Сервисы · проверено ' + results.length +
+        (summary.length ? ' · ' + summary.join(' / ') : ' · все ответили'))
       broadcast('diag:servicesUpdated', rep)
       return rep
     })

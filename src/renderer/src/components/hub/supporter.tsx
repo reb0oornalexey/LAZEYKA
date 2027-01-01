@@ -72,9 +72,13 @@ function useCard() {
   }
   if (!profile) return null
   const personal = profile.signature?.nick ? {key:'private',id:-1,nick:profile.signature.nick,style:profile.signature.style} : null
-  const names = [...(personal?[personal]:[]),...(profile.unlocked?profile.names:[])]
+  // 2.1.0 stored a local alias against a synthetic "Участник" entry. Once a
+  // signature exists that entry is no longer a second, unstyled identity.
+  const replacesGuest = !!personal && !!profile.privateOnly
+  const names = [...(personal?[personal]:[]),...(profile.unlocked && !replacesGuest ? profile.names : [])]
   if(!names.length)return null
-  const chosen = names.find((n) => n.key === prefs.name)
+  const chosen = replacesGuest && profile.names.some(n => n.key === prefs.name)
+    ? personal : names.find((n) => n.key === prefs.name)
   const source = chosen ?? names[0]
   const name = source.key!=='private' && profile.privateOnly && typeof prefs.alias==='string' && prefs.alias.trim()
     ? {...source,nick:prefs.alias.trim().slice(0,32)}
@@ -136,7 +140,7 @@ type Card = NonNullable<ReturnType<typeof useCard>>
 const date = (n: number) =>
   new Date(n).toLocaleDateString('ru-RU', { year: 'numeric', month: 'long', day: 'numeric' })
 function inkOf(card:Card) {
-  const value=card.name.style?.color ?? card.profile.levels[card.profile.level]?.color
+  const value=card.name.style?.color ?? (card.name.key==='private'?undefined:card.profile.levels[card.profile.level]?.color)
   return value?levelHex(value):card.accent
 }
 const colors = (c: Card) => ({
@@ -163,8 +167,8 @@ function Signature({ card, small = false }: { card: Card; small?: boolean }) {
       <StitchedNick scene={card.scene} items={card.insignia}>
       <DonorChip
         nick={name.nick}
-        levels={profile.levels}
-        level={profile.level}
+        levels={name.key==='private'?[]:profile.levels}
+        level={name.key==='private'?-1:profile.level}
         st={name.style}
         size={small ? 'sm' : 'md'}
         className="min-w-0"
@@ -174,6 +178,24 @@ function Signature({ card, small = false }: { card: Card; small?: boolean }) {
   )
 }
 
+export function PersonalSignaturePreview({children}:{children:React.ReactNode}) {
+  const card = useCard()
+  return card ? <StitchedNick scene={card.scene} items={card.insignia}>{children}</StitchedNick> : <>{children}</>
+}
+
+export function PersonalSignatureSaved() {
+  const card = useCard()
+  if (!card?.profile.signature?.nick) return <>Личный ник сохранён. Места для показа можно выбрать в «Наградах».</>
+  if (card.name.key !== 'private') return <>
+    Личный ник сохранён. На карточке пока выбран ник за поддержку.
+    <Button className="mt-2 block" size="sm" onClick={()=>card.update({name:'private'})}>
+      Показывать личный ник в этом режиме
+    </Button>
+  </>
+  return <>{card.selected.length
+    ? 'Оформление обновлено на карточке и во всех выбранных местах.'
+    : 'Личный ник сохранён. Выберите места для показа в разделе «Награды».'}</>
+}
 
 function ArtCard({ card }: { card: Card }) {
   const { badge, landscape, profile, prefs } = card
@@ -313,8 +335,16 @@ async function makePostcard(card: Card, reply?: string) {
   const seal = root.querySelector('.lz-art-seal svg')
   const patches = root.querySelectorAll('.lz-art-body .lz-stitches svg')
   const scene=root.querySelector<HTMLImageElement>('.lz-art-body .lz-stitched > img')
-  const font = root.querySelector('.lz-nick')
-  const face = font ? getComputedStyle(font).fontFamily : 'sans-serif'
+  const font = root.querySelector<HTMLElement>('.lz-nick')
+  if (!font?.parentElement) throw new Error('nickname')
+  const css = getComputedStyle(font)
+  const style = card.name.style
+  const primary = getComputedStyle(font.parentElement).color
+  const letterColors = Array.from(font.children, el=>getComputedStyle(el).color)
+  const badge = font.parentElement.querySelector('svg')
+  const emoji = font.parentElement.querySelector('.lz-emoji')?.textContent
+  const x = patches.length ? 164 : scene ? 58 : 42
+  const width = scene ? patches.length ? 243 : 338 : 460
   const img = new Image()
   img.src =
     'data:image/svg+xml;charset=utf-8,' +
@@ -339,14 +369,34 @@ async function makePostcard(card: Card, reply?: string) {
     await stamp.decode()
     ctx.drawImage(stamp, 795, 195, 84, 84)
   }
-  ctx.font = 'bold 52px ' + face
-  const text=(card.name.style?.emoji ? card.name.style.emoji + ' ' : '') + card.name.nick
   if(scene){
     await scene.decode()
+    ctx.save()
+    ctx.beginPath()
+    ctx.roundRect(36,75,600,120,18)
+    ctx.clip()
     ctx.drawImage(scene,36,75,600,120)
+    ctx.restore()
+  }
+  let labelX=x
+  if (badge) {
+    const icon = new Image()
+    const svg = badge.cloneNode(true) as SVGElement
+    svg.style.color = primary
+    icon.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(new XMLSerializer().serializeToString(svg))
+    await icon.decode()
+    ctx.drawImage(icon,labelX,93,22,22)
+    labelX+=28
+  }
+  if (emoji) {
+    ctx.font='20px sans-serif'
+    ctx.fillText(emoji,labelX,112)
+    labelX+=30
+  }
+  if (scene) {
     ctx.font='bold 17px sans-serif'
     ctx.fillStyle='#ffedc5'
-    ctx.fillText(card.scene!.title.toUpperCase(),patches.length ? 164 : 60,115)
+    ctx.fillText(card.scene!.title.toUpperCase(),labelX,111,width-(labelX-x))
   }
   for (const [i, svg] of Array.from(patches).entries()) {
     const patch = new Image()
@@ -364,26 +414,44 @@ async function makePostcard(card: Card, reply?: string) {
   ctx.fillStyle = '#fff'
   ctx.font = 'bold 17px sans-serif'
   ctx.fillText('✦   L A Z E Y K A', 44, 57)
-  ctx.font = 'bold '+(card.prefs.scale===3?66:card.prefs.scale===2?59:52)+'px ' + face
-  const color = levelHex(card.name.style?.color ?? card.profile.levels[card.profile.level]?.color)
-  const gradient = ctx.createLinearGradient(
-    42,
-    0,
-    42 + Math.min(460, ctx.measureText(card.name.nick).width),
-    0
-  )
-  gradient.addColorStop(0, color)
-  gradient.addColorStop(1, card.name.style?.tint || color)
-  ctx.fillStyle = gradient
-  ctx.shadowColor = '#080c22'
-  ctx.shadowBlur = 8
-  ctx.fillText(
-    text,
-    patches.length ? 164 : scene ? 58 : 42,
-    scene ? 164 : 154,
-    scene ? patches.length ? 243 : 338 : 460
-  )
-  ctx.shadowBlur = 0
+  // Freeze animated styles for the PNG. Lay out graphemes as one line so
+  // personalised colours, combining marks and spacing survive the export.
+  ctx.save()
+  const size=card.prefs.scale===3?66:card.prefs.scale===2?59:52
+  ctx.font = css.fontStyle+' '+css.fontWeight+' '+size+'px '+css.fontFamily
+  ctx.letterSpacing = (parseFloat(css.letterSpacing)||0)*size/parseFloat(css.fontSize)+'px'
+  const text=card.name.nick
+  const length=Math.max(1,ctx.measureText(text).width)
+  ctx.translate(x,scene||emoji||badge?164:154)
+  ctx.scale(Math.min(1,width/length),1)
+  const direction=style?.decor?.direction
+  const gradient=direction==='down'?ctx.createLinearGradient(0,-size,0,0):
+    direction==='back'?ctx.createLinearGradient(length,0,0,0):
+      ctx.createLinearGradient(0,direction==='diagonal'?-size:0,length,0)
+  const end=style?.tint||'#69e1ea'
+  const middle=style?.decor?.middle||'#c397ff'
+  const palette=style?.effect==='rainbow'?['#ea68a2','#efb647','#42c989','#38bcee','#b080fa','#ea68a2']:
+    style?.effect==='aurora'?[primary,middle,end,middle,primary]:
+    style?.effect==='shine'?[primary,end,'#ffffff',end,primary]:
+    style?.effect==='gradient'?[primary,end]:[primary,primary]
+  palette.forEach((v,i)=>gradient.addColorStop(i/(palette.length-1),v))
+  ctx.fillStyle=gradient
+  if (letterColors.length) {
+    for (const [i,{segment,index}] of [...nickLetters(text)].entries()) {
+      ctx.fillStyle=letterColors[i]||primary
+      ctx.fillText(segment,ctx.measureText(text.slice(0,index)).width,0)
+    }
+  } else ctx.fillText(text,0,0)
+  if (style?.decor?.underline) {
+    ctx.lineWidth=2
+    ctx.strokeStyle=primary
+    if (style.decor.underline==='dotted') ctx.setLineDash([2,4])
+    ctx.beginPath()
+    ctx.moveTo(0,8)
+    ctx.lineTo(length,8)
+    ctx.stroke()
+  }
+  ctx.restore()
   ctx.fillStyle = '#ffffff'
   ctx.font = 'bold 20px sans-serif'
   ctx.fillText(
@@ -490,7 +558,8 @@ export function TourCard() {
 }
 
 // The nickname comes from the wall setting. Never publish a private alias or card data.
-export function WallDecoration({nick,decorated,busy,change,sent}:{
+export function WallDecoration({nick,team,decorated,busy,change,sent}:{
+  team:boolean
   sent:boolean;
   nick:string;decorated:boolean;busy:boolean;change:(look:import('@renderer/utils/hub-donations-api').PublicLook|null)=>void
 }){
@@ -500,7 +569,8 @@ export function WallDecoration({nick,decorated,busy,change,sent}:{
     <strong className="block text-sm">Оформление на стенах</strong>
     <p className="text-xs leading-relaxed text-muted-foreground">Отдельно от публикации ника. Выбранные в «Наградах» нашивка и значки будут видны у ваших переводов и на общей стене, если вы на ней есть. При смене рисунка нажмите «Обновить».</p>
     {ready && <StitchedNick scene={card.scene} items={card.insignia}>
-      <DonorChip nick={nick} levels={[]} level={-1} st={card.names.find(n=>n.nick===nick)?.style}/>
+      <DonorChip nick={nick} levels={[]} level={-1}
+        st={card.names.find(n=>n.nick===nick && (n.key==='private')===team)?.style}/>
     </StitchedNick>}
     <div className="flex flex-wrap gap-2">
       {ready && <Button data-publish-look size="sm" disabled={busy||sent&&decorated} onClick={()=>{
@@ -635,7 +705,7 @@ function Panel({ card }: { card: Card }) {
                   onClick={() => update({ name: n.key })}
                 >
                   {n.key === card.name.key && <Check />}
-                  {n.nick}{n.key==='private'?' · личный':''}
+                  {n.nick}{n.key==='private'?' · личный':profile.signature?.nick?' · за поддержку':''}
                 </Button>
               ))}
             </div>

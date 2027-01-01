@@ -79,6 +79,7 @@ export const StylesPanel: React.FC<{ data: DonationsAdmin; onSaved: (d: Donation
 
   return (
     <div className="space-y-3" data-tour="admin-don-styles">
+      <p className="text-xs leading-relaxed text-muted-foreground">Здесь меняется оформление на публичной стене. Чтобы человек сам настроил личный ник на своей установке, откройте «Выдача → По установке».</p>
       {(data.styles.length > 50 || query) && <input className={inputClass} aria-label="Поиск стиля по нику" placeholder="Поиск по нику" value={query} onChange={e => { setQuery(e.target.value); setLimit(50) }} />}
       {data.styles.length ? (
         <div className="divide-y divide-foreground/[0.06] overflow-hidden rounded-xl border border-foreground/[0.08]">

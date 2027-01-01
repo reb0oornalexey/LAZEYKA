@@ -30,6 +30,8 @@ interface Props {
   cancelable?: boolean
   /** «Служба дышит»: живой элемент из реальных данных раздела. */
   live?: React.ReactNode
+  compact?: string
+  expanded?: (string | null)[]
   /** Вторичные сведения компактными чипами. */
   chips: ModuleChip[]
   /** Текст ошибки или пояснение фазы. */
@@ -60,6 +62,8 @@ export const ServiceTile: React.FC<Props> = ({
   disabled,
   cancelable,
   live,
+  compact,
+  expanded,
   chips,
   note,
   footer,
@@ -123,6 +127,7 @@ export const ServiceTile: React.FC<Props> = ({
 
       {/* Шапка: значок и название — тихо; кнопка питания — главная. */}
       <div data-service-heading className="flex items-start gap-2.5">
+        <div data-service-name className="contents">
         <div
           className={cn(
             'mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-[10px] transition-colors duration-300 [&_svg]:size-[18px]',
@@ -132,8 +137,9 @@ export const ServiceTile: React.FC<Props> = ({
           {icon}
         </div>
         <div className="flex min-w-0 flex-1 items-center gap-1 pt-1.5 text-[14px] font-semibold text-foreground/85">
-          <span className="truncate">{title}</span>
+          <span className="wrap-anywhere">{title}</span>
           <ChevronRight className="size-3.5 shrink-0 text-muted-foreground opacity-0 transition-[opacity,transform] duration-200 group-hover:translate-x-0.5 group-hover:opacity-100" />
+        </div>
         </div>
         <PowerButton
           checked={checked}
@@ -146,16 +152,17 @@ export const ServiceTile: React.FC<Props> = ({
 
       {/* Главное состояние крупно */}
       <div className="mt-3 flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1">
-        <span className={cn('truncate text-[22px] font-extrabold leading-none tracking-[-0.01em]', on || busy ? 'text-[color:var(--text-title)]' : TONE_TEXT[tone])}>
+        <span className={cn('wrap-anywhere text-base @[210px]:text-[22px] font-extrabold leading-tight tracking-[-0.01em]', on || busy ? 'text-[color:var(--text-title)]' : TONE_TEXT[tone])}>
           {statusText}
         </span>
         {uptime && <LiveNumber value={uptime} className="shrink-0 text-[13px] font-semibold text-primary" />}
       </div>
 
-      {live && <div className="mt-3">{live}</div>}
+      {compact && <div className="mt-1 text-xs text-muted-foreground @[210px]:hidden">{compact}</div>}
+      {live && <div className="mt-3 hidden @[210px]:block">{live}</div>}
 
       {chips.length > 0 && (
-        <div className="mt-3 flex flex-wrap gap-1.5">
+        <div className="mt-3 hidden flex-wrap gap-1.5 @[210px]:flex">
           {chips.map((c) => (
             <span
               key={c.label}
@@ -169,7 +176,7 @@ export const ServiceTile: React.FC<Props> = ({
               )}
             >
               {c.icon && <span className="flex shrink-0 text-muted-foreground [&_svg]:size-3.5">{c.icon}</span>}
-              <span data-sensitive={c.sensitive} className="truncate">
+              <span data-sensitive={c.sensitive} className="wrap-anywhere">
                 {c.value}
               </span>
             </span>
@@ -177,7 +184,10 @@ export const ServiceTile: React.FC<Props> = ({
         </div>
       )}
 
-      {note && <div className={cn('mt-2.5 line-clamp-2 text-[11.5px] leading-snug', err ? 'text-st-err-text' : 'text-muted-foreground')}>{note}</div>}
+      {expanded && <div className="mt-3 hidden flex-wrap gap-x-4 gap-y-1 border-t border-border pt-2 text-xs tabular-nums @[400px]:flex">
+        {expanded.map(fact => fact && <span key={fact}>{fact}</span>)}
+      </div>}
+      {note && <div className={cn('mt-2.5 wrap-anywhere text-[11.5px] leading-snug', err ? 'text-st-err-text' : 'text-muted-foreground')}>{note}</div>}
       {footer && (
         <div className="mt-3" onClick={(e) => e.stopPropagation()}>
           {footer}

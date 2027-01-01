@@ -116,7 +116,9 @@ export function interfaceChanges(now: ProfileUi, next: ProfileUi) {
         '%' +
         placement +
         spacing +
-        (item.actions === 'left' ? ' · кнопки слева' : '') +
+        (item.actions === 'left' ? ' · кнопки слева' :
+          item.actions === 'top' || item.actions === 'bottom' ?
+            ' · кнопки ' + (item.actions === 'top' ? 'сверху' : 'снизу') + ' ' + (item.actionX ?? 50) + '%' : '') +
         align +
         (item.newRow ? ' · новый ряд' : '') +
         (item.inset ? ' · отступ ' + Math.round((item.inset * 100) / 12) + '%' : '')

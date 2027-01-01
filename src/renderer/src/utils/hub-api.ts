@@ -165,7 +165,8 @@ export const hubNotesClear = (): Promise<HubInbox> => invoke('hub:notesClear')
 /** «Понятно» у предупреждения: плашка уходит, сервер узнаёт, что прочитано. */
 export const hubAck = (id: string): Promise<HubInbox> => invoke('hub:ack', id)
 /** full = false — без служб и журнала: только версия и система. */
-export const maskSessionReport = (text: string): Promise<string> => invoke('hub:maskSessionReport', text)
+export const readLogHistory = (): Promise<ControllerLog[]> => invoke('hub:logHistory')
+export const maskSessionReport = (text: string, selectionOnly = false): Promise<string> => invoke('hub:maskSessionReport', text, selectionOnly)
 export const hubBuildReport = (full = true, lines = 1000): Promise<BuiltReport> => invoke('hub:buildReport', full, lines)
 export const hubSendReport = (note: string): Promise<HubSendResult> => invoke('hub:sendReport', note)
 export const hubSaveReport = (note: string): Promise<{ saved: boolean; path?: string }> => invoke('hub:saveReport', note)

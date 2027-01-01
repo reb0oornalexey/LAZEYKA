@@ -344,8 +344,9 @@ html:not(.streamer-mode) [data-home-accents] {
 [data-donor-strip] .lz-stitched[data-scene],
 [data-all-time-wall] .lz-stitched[data-scene],
 [data-wall-list] .lz-stitched[data-scene] {width:164px}
-[data-donor-strip] .lz-stitched[data-scene] {max-width:calc(100% - 3.5rem)}
-[data-donor-strip] > div:nth-child(2) {gap:8px 14px}
+[data-donor-strip] .lz-stitched[data-scene] {min-width:0}
+[data-donor-strip] > div:nth-child(2) {gap:10px 24px}
+[data-donor-strip] [data-donation-amount] {font-size:clamp(16px,1.08rem,19px);line-height:1.2}
 [data-all-time-wall] {container-type:inline-size}
 .lz-wall-grid {display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:8px}
 @container (width < 1010px) {

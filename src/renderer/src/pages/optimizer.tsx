@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react'
+import { rememberGameMeasurement } from '@renderer/lib/game-measurement'
 import { toast } from 'sonner'
 import { platform } from '@renderer/utils/init'
 import BasePage from '@renderer/components/base/base-page'
@@ -272,6 +273,7 @@ export default function OptimizerPage(): React.ReactElement {
       // (или кнопкой «В Zapret»), а не при каждом замере.
       const res = await incyPingGameServer(targetToMeasure)
       setGamePingResult(res)
+      rememberGameMeasurement(res)
       const best = res.nodes.find((n) => n.isBest)
       // Автоподключение выбирает лучший из РАЗРЕШЁННЫХ узлов — он может не
       // совпадать с общим лучшим, если тот исключён правилами автовыбора.
