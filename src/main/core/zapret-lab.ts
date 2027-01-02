@@ -26,6 +26,7 @@ import { appLog } from '../utils/app-logger'
 import { createConsoleDecoder } from '../utils/console-decode'
 import { getAppConfig, patchAppConfig } from '../config'
 import { physicalSourceIp } from './core-probe'
+import { spawnZapretBat } from './zapret-bat'
 import { getGameFilterVars } from './zapret-service-settings'
 import {
   clearOwnWinwsForProbe,
@@ -151,12 +152,7 @@ async function launchProbeBat(bat: string, signal: AbortSignal): Promise<{ ok: t
   } catch {
     /* как у теста стратегий: не критично, winws сам зарегистрирует драйвер */
   }
-  const child = spawn('cmd.exe', ['/c', bat], {
-    cwd: dir,
-    windowsHide: true,
-    detached: false,
-    env: { ...process.env, NO_UPDATE_CHECK: '1', ...getGameFilterVars() }
-  })
+  const child = spawnZapretBat(dir, bat, getGameFilterVars())
   let capturing = false
   let failed: string | null = null
   const dec = createConsoleDecoder()

@@ -1,5 +1,5 @@
 import { trackActivity } from './activity'
-import { spawn, spawnSync, execFile, ChildProcess } from 'child_process'
+import { spawnSync, execFile, ChildProcess } from 'child_process'
 import { emitServiceStatusChanged } from '../utils/status-bus'
 import { existsSync, readdirSync, readFileSync, mkdirSync, rmSync, writeFileSync, statSync, renameSync, realpathSync } from 'fs'
 import os from 'os'
@@ -11,6 +11,7 @@ import { getAppConfig, patchAppConfig } from '../config'
 import { componentNotifier } from '../utils/notifications'
 const showSystemNotification = componentNotifier('zapret')
 import { logToFile } from '../utils/file-logger'
+import { spawnZapretBat } from './zapret-bat'
 import { getGameFilterVars, getZapretWindowsServiceStatus, stopLegacyService } from './zapret-service-settings'
 import { createConsoleDecoder, decodeConsole } from '../utils/console-decode'
 import { mergeLazeykaIpset, addHostsToZapretUserList } from './zapret-iplist'
@@ -27,6 +28,7 @@ import {
   hasUsableNetwork,
   isBootReady,
   needsFullReset,
+  isAccessViolation,
   nextAutoStep,
   scDeleteOutcome,
   stillAlive,
@@ -740,6 +742,9 @@ function runCmd(file: string, args: string[], timeoutMs: number): Promise<RunRes
         { windowsHide: true, timeout: timeoutMs, encoding: 'buffer', maxBuffer: 4 * 1024 * 1024 },
         (err, stdout, stderr) => {
           const e = err as (NodeJS.ErrnoException & { killed?: boolean }) | null
+          if (typeof e?.code === 'number' && isAccessViolation(e.code)) {
+            log('error', `${file} ${args[0]} завершился с кодом 0xC0000005`)
+          }
           resolve({
             code: !e ? 0 : typeof e.code === 'number' ? e.code : null,
             stdout: stdout ? decodeConsole(stdout) : '',
@@ -1164,23 +1169,16 @@ async function attemptStart(dir: string, batPath: string, opts: AttemptOpts): Pr
   if (abortStart) return { ok: false, reason: 'cancelled' }
 
   resetWinwsHealth()
-  const gameVars = getGameFilterVars()
 
   // .bat patched at install time to drop `start /min`: winws.exe is a direct child of cmd,
   // so the whole tree can be killed via taskkill /F /T /PID.
-  const me = spawn('cmd.exe', [ '/c', batPath ], {
-    cwd: dir,
-    windowsHide: true,
-    detached: false,
-    env: {
-      ...process.env,
-      // Skip the .bat's network update check — it can hang for several seconds on cold boot.
-      NO_UPDATE_CHECK: '1',
-      ...gameVars
-    }
-  })
+  const me = spawnZapretBat(dir, batPath, getGameFilterVars())
   child = me
   let exitCode: number | null | undefined
+  const crashResult = async (): Promise<AttemptResult> => {
+    await dropLaunch(me)
+    return { ok: false, reason: 'bat-crash' }
+  }
   attemptActive = true
   const decodeOut = createConsoleDecoder()
   const decodeErr = createConsoleDecoder()
@@ -1202,7 +1200,10 @@ async function attemptStart(dir: string, batPath: string, opts: AttemptOpts): Pr
     if (!attemptActive) setStatus({ state: 'error', phase: undefined, detail: undefined, lastError: err.message })
   })
   me.on('exit', (code, signal) => {
-    log('info', `zapret ${stopRequested ? 'остановлен по запросу' : 'exited'} code=${code} signal=${signal ?? 'none'}`)
+    const crash = isAccessViolation(code)
+    const action = stopRequested ? 'остановлен по запросу' : 'exited'
+    log(crash ? 'error' : 'info',
+      `Zapret BAT (cmd.exe PID ${me.pid}) ${action} code=${code}${crash ? ' (0xC0000005)' : ''} signal=${signal ?? 'none'}`)
     // Процесс уже заменён или остановлен нами (stop/сброс) — состоянием занимается тот, кто его убил.
     if (child !== me) return
     child = null
@@ -1219,7 +1220,7 @@ async function attemptStart(dir: string, batPath: string, opts: AttemptOpts): Pr
         pid: undefined,
         phase: undefined,
         detail: undefined,
-        lastError: code && code !== 0 ? `winws.exe exited with code ${code}` : undefined
+        lastError: crash ? reasonText('bat-crash') : code ? `Сценарий Zapret завершился с кодом ${code}` : undefined
       })
     }
   })
@@ -1233,8 +1234,9 @@ async function attemptStart(dir: string, batPath: string, opts: AttemptOpts): Pr
         await dropLaunch(me)
         return { ok: false, reason: 'cancelled' }
       }
+      if (isAccessViolation(exitCode)) return crashResult()
       if (health() === 'failed') {
-        log('error', `winws.exe reported a fatal error: ${winwsLastError ?? '(no detail)'}`)
+        log('error', `Ошибка при запуске Zapret: ${winwsLastError ?? '(no detail)'}`)
         await dropLaunch(me)
         return { ok: false, reason: 'winws-error', detail: winwsLastError ?? undefined }
       }
@@ -1271,6 +1273,7 @@ async function attemptStart(dir: string, batPath: string, opts: AttemptOpts): Pr
         waitedForSignalMs: Date.now() - v0,
         signalGraceMs: SIGNAL_GRACE_MS
       })
+      if (isAccessViolation(exitCode)) return crashResult()
       if (v.verdict === 'wait') {
         await sleep(500)
         continue
@@ -1296,6 +1299,7 @@ async function attemptStart(dir: string, batPath: string, opts: AttemptOpts): Pr
       waitedForSignalMs: 0,
       signalGraceMs: SIGNAL_GRACE_MS
     })
+    if (isAccessViolation(exitCode)) return crashResult()
     if (v2.verdict !== 'ok') {
       const reason: StartFailReason = v2.verdict === 'fail' ? v2.reason : 'no-capture-signal'
       log('warn', `Zapret не удержался после запуска: ${reasonText(reason)}`)
@@ -1347,8 +1351,14 @@ async function startZapretImpl(): Promise<void> {
 
   let attempts = 1
   let res = await attemptStart(dir, batPath, { force: false, auto: false })
-  // Самопроверка не прошла — один раз делаем то же, что кнопка «Перезагрузить службы».
-  if (!res.ok && needsFullReset(res.reason) && !abortStart) {
+  if (!res.ok && res.reason === 'bat-crash' && !abortStart) {
+    // An access violation alone gives no evidence that the driver needs reinstallation.
+    attempts = 2
+    log('warn', '0xC0000005 — повторяю запуск без принудительной перерегистрации WinDivert')
+    await sleep(500)
+    if (abortStart) return
+    res = await attemptStart(dir, batPath, { force: false, auto: false })
+  } else if (!res.ok && needsFullReset(res.reason) && !abortStart) {
     attempts = 2
     log('warn', `первая попытка не удалась (${reasonText(res.reason)}) — полная очистка и повторный запуск`)
     setStatus({ state: 'starting', phase: 'retrying', detail: 'Проверка не прошла — перезапускаю драйвер…' })

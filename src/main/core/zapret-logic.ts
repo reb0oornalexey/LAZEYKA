@@ -230,6 +230,10 @@ export interface ScDeleteOutcome {
   proceed: true
 }
 
+export function isAccessViolation(code: number | null | undefined): boolean {
+  return code != null && (code >>> 0) === 0xc0000005
+}
+
 /** Итог `sc delete`: неудача перерегистрации — предупреждение, а не ошибка запуска. */
 export function scDeleteOutcome(code: number | null, timedOut: boolean): ScDeleteOutcome {
   if (timedOut) return { level: 'warn', text: 'sc delete не ответил вовремя — продолжаю со службой как есть', proceed: true }
@@ -239,6 +243,7 @@ export function scDeleteOutcome(code: number | null, timedOut: boolean): ScDelet
   if (code === ERROR_ACCESS_DENIED) {
     return { level: 'warn', text: 'нет прав на перерегистрацию службы (код 5) — оставляю драйвер как есть', proceed: true }
   }
+  if (isAccessViolation(code)) return { level: 'warn', text: 'sc.exe delete завершился с ошибкой 0xC0000005', proceed: true }
   return { level: 'warn', text: `sc delete вернул код ${code ?? '?'} — продолжаю со службой как есть`, proceed: true }
 }
 
@@ -295,11 +300,11 @@ export function decideVerification(i: VerifyInput): Verdict {
 }
 
 /** Нужна ли полная очистка служб (то, что делает «Перезагрузить службы») после такой неудачи. */
-export type StartFailReason = VerifyFailReason | 'launch-timeout' | 'bat-exited' | 'foreign' | 'no-admin' | 'cancelled'
+export type StartFailReason = VerifyFailReason | 'launch-timeout' | 'bat-exited' | 'bat-crash' | 'foreign' | 'no-admin' | 'cancelled'
 
 /** Очистка и повтор не помогут, если мешает чужой winws или у LAZEYKA нет прав администратора. */
 export function needsFullReset(reason: StartFailReason): boolean {
-  return reason !== 'foreign' && reason !== 'cancelled' && reason !== 'no-admin'
+  return reason !== 'bat-crash' && reason !== 'foreign' && reason !== 'cancelled' && reason !== 'no-admin'
 }
 
 // ---------------------------------------------------------------- повторы автозапуска
@@ -373,6 +378,7 @@ const REASON_TEXT: Record<StartFailReason, string> = {
   'driver-not-running': 'драйвер WinDivert не загрузился',
   'no-capture-signal': 'winws.exe запущен, но не подтвердил перехват трафика',
   'launch-timeout': 'winws.exe не появился в системе',
+  'bat-crash': 'при запуске Zapret произошла ошибка доступа к памяти (0xC0000005)',
   'bat-exited': 'сценарий запуска завершился без winws.exe',
   foreign: 'уже работает другой winws.exe',
   'no-admin': 'у LAZEYKA нет прав администратора',
@@ -385,6 +391,7 @@ export function reasonText(r: StartFailReason): string {
 
 /** Короткое сообщение на время повтора (без «админ/антивирус», если права есть). */
 export function retryText(c: FailTextCtx): string {
+  if (c.reason === 'bat-crash') return 'Ошибка доступа к памяти (0xC0000005). Повторяю запуск Zapret…'
   if (!c.adminOk) {
     return 'Zapret не запустился: у LAZEYKA нет прав администратора. Пробую ещё раз…'
   }
@@ -394,6 +401,9 @@ export function retryText(c: FailTextCtx): string {
 
 /** Итоговое сообщение об ошибке после всех попыток. */
 export function finalErrorText(c: FailTextCtx, attempts: number): string {
+  if (c.reason === 'bat-crash') {
+    return 'Не удалось запустить Zapret из-за ошибки доступа к памяти (0xC0000005). Проверьте журнал Windows «Приложение» в момент сбоя.'
+  }
   if (c.reason === 'foreign') {
     return (
       `Уже работает другой winws.exe${c.foreignPath ? ` (${c.foreignPath})` : ''} — вероятно, другая копия LAZEYKA ` +

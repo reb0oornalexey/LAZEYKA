@@ -23,6 +23,7 @@ import {
   withZapretLock
 } from './zapret'
 import { getAppConfig, getAppConfigSync, patchAppConfig } from '../config'
+import { spawnZapretBat } from './zapret-bat'
 import { getGameFilterVars } from './zapret-service-settings'
 import { macApplyStrategyForTest, macStopForTest, requireZapretMacInstalled } from './zapret-mac'
 import { cancelTuningProbe, probeBlockcheck } from './zapret-blockcheck'
@@ -203,18 +204,7 @@ async function killChildTree(pid: number | undefined): Promise<void> {
 
 async function spawnStrategy(batPath: string): Promise<ChildProcess> {
   const dir = zapretBundleDir()
-  const gameVars = getGameFilterVars()
-  const c = spawn('cmd.exe', ['/c', batPath], {
-    cwd: dir,
-    windowsHide: true,
-    detached: false,
-    env: {
-      ...process.env,
-      // Same flags startZapretImpl uses
-      NO_UPDATE_CHECK: '1',
-      ...gameVars
-    }
-  })
+  const c = spawnZapretBat(dir, batPath, getGameFilterVars())
   // Drain stdio so the child process buffer doesn't fill up and stall
   // winws.exe — we don't care about test-time logs in main's logs UI.
   c.stdout?.on('data', () => void 0)
